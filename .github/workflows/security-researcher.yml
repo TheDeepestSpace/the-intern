@@ -1,19 +1,21 @@
+# GENERATED FILE — DO NOT EDIT.
+# Source: agentic.yaml agent `security_researcher` + scripts/templates/scheduled-llm-session.yml
+# Regenerate with: node scripts/generate-schedule-workflows.js
+
 name: security researcher
 
-# Daily scheduled LLM session (agentic.yaml `security_researcher`): audits one
-# project — picked statelessly from the agent's `projects` list by a date hash —
-# and reports its single best finding to the admin Telegram chat. Read-only by
-# construction: the token is minted with explicit read permissions, so the
-# session cannot push, comment or open issues/PRs. Cron, timeout, concurrency
-# and secrets are kept in sync with agentic.yaml by
-# scripts/__tests__/schedule-sync.test.js.
+# Scheduled LLM session for agentic.yaml agent `security_researcher`. If the agent
+# has `projects`, one is picked statelessly by a date hash. The session's only
+# output channel is Telegram. Read-only by construction: the token is minted
+# with explicit read permissions, so the session cannot push, comment or open
+# issues/PRs.
 on:
   schedule:
     - cron: '30 5 * * *'
   workflow_dispatch:
     inputs:
       project:
-        description: "Project to audit instead of the daily pick (a repos: alias or owner/repo from the agent's projects list)"
+        description: "Project to use instead of the scheduled pick (a repos: alias or owner/repo from the agent's projects list)"
         required: false
 
 permissions:
@@ -129,7 +131,7 @@ jobs:
           PROMPT_PATH: ${{ needs.resolve.outputs.prompt_path }}
           OUT_FILE: prompt_file.txt
 
-      - name: Checkout the repository under audit
+      - name: Checkout the picked repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ needs.resolve.outputs.target_repo }}
@@ -223,7 +225,7 @@ jobs:
               echo "::warning::No Telegram send detected during the session; sending its final answer as a fallback."
               MESSAGE_TEXT="$RESULT_TEXT" node "$GITHUB_WORKSPACE/scripts/send-telegram.js"
             else
-              echo "::error::Security researcher session failed and sent no Telegram report."
+              echo "::error::security researcher session failed and sent no Telegram report."
               exit 1
             fi
           fi

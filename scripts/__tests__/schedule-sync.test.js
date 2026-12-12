@@ -18,6 +18,7 @@ const WORKFLOWS = {
   usage_limit_poller: 'usage-limit-poller.yml',
   security_researcher: 'security-researcher.yml',
 };
+const { generateAll } = require('../generate-schedule-workflows');
 const spec = loadSpecFile();
 const scheduled = Object.entries(spec.agents).filter(([, a]) => a.trigger.schedule);
 
@@ -25,6 +26,15 @@ function load(file) {
   const text = fs.readFileSync(path.join(ROOT, '.github', 'workflows', file), 'utf8');
   return { text, doc: YAML.parse(text) };
 }
+
+// Scheduled LLM agents' workflows are generated collateral, not hand-written.
+describe('generated schedule workflows are up to date', () => {
+  for (const { file, text } of generateAll(spec)) {
+    it(`${file} (run: node scripts/generate-schedule-workflows.js)`, () => {
+      expect(fs.readFileSync(path.join(ROOT, '.github', 'workflows', file), 'utf8')).toBe(text);
+    });
+  }
+});
 
 describe('scheduled workflows match agentic.yaml', () => {
   it('every schedule agent has a workflow and vice versa', () => {

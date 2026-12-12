@@ -413,7 +413,8 @@ agents:
     settings:
       retry_lock_minutes: 25     # re-fire lock window (env RETRY_LOCK_MINUTES overrides)
 
-  # Daily scheduled LLM session (security-researcher.yml): picks ONE project
+  # Daily scheduled LLM session (security-researcher.yml, GENERATED from this
+  # entry by scripts/generate-schedule-workflows.js — never edit it): picks ONE project
   # from `projects` — stateless, a date hash indexes the list, so re-runs on
   # the same day audit the same repo; the workflow's `project` input overrides
   # the pick for dry-runs — audits it deeply and sends the single best finding

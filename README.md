@@ -79,6 +79,11 @@ Telegram is its only output channel, and the workflow fails (and pings) if no
 message was sent. Onboarding another project = adding its alias to `repos:`
 and to the agent's `projects` list (the app must be installed on it).
 
+Workflow files for scheduled LLM agents are generated, not hand-written:
+`node scripts/generate-schedule-workflows.js` renders them from `agentic.yaml`
+plus `scripts/templates/scheduled-llm-session.yml` (each carries a "GENERATED —
+DO NOT EDIT" header), and `schedule-sync.test.js` fails CI if one is stale.
+
 
 Params (`key=value`) are only recognised when declared: a leading run after
 the mention for comments (`@the-intern-bot codex model=x effort=high …`), or
