@@ -64,8 +64,8 @@ describe('scheduled workflows match agentic.yaml', () => {
       it('explicit job timeouts', () => {
         const minutes = Object.values(doc.jobs).map((j) => j['timeout-minutes']).filter((m) => typeof m === 'number');
         if (!minutes.length) return;
-        expect(agent.timeout).toBeDefined();
-        expect(new Set(minutes)).toEqual(new Set([parseDuration(agent.timeout) / 60]));
+        const timeout = agent.timeout ?? spec.defaults?.timeout ?? '360m';
+        expect(new Set(minutes)).toEqual(new Set([parseDuration(timeout) / 60]));
       });
 
       it('uses no secret the agent does not declare', () => {

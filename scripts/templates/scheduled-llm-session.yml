@@ -33,6 +33,7 @@ jobs:
       prompt_repo: ${{ steps.parse.outputs.prompt_repo }}
       prompt_ref: ${{ steps.parse.outputs.prompt_ref }}
       prompt_path: ${{ steps.parse.outputs.prompt_path }}
+      date: ${{ steps.date.outputs.date }}
     steps:
       - name: Checkout agent-infra
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -42,12 +43,19 @@ jobs:
       - name: Install script dependencies
         run: npm ci --omit=dev --include=prod --no-audit --no-fund
 
+      # Pinned once and handed to the session job, so the daily project pick
+      # can't change if the run crosses UTC midnight between the two resolves.
+      - name: Pin selection date
+        id: date
+        run: echo "date=$(date -u +%F)" >> "$GITHUB_OUTPUT"
+
       - name: Resolve agent from agentic.yaml
         id: parse
         run: node scripts/resolve-agent.js
         env:
           SCHEDULE_AGENT: __AGENT__
           SCHEDULE_PROJECT: ${{ github.event.inputs.project }}
+          SCHEDULE_DATE: ${{ steps.date.outputs.date }}
 
   research:
     needs: resolve
@@ -85,6 +93,7 @@ jobs:
         env:
           SCHEDULE_AGENT: __AGENT__
           SCHEDULE_PROJECT: ${{ github.event.inputs.project }}
+          SCHEDULE_DATE: ${{ needs.resolve.outputs.date }}
           CLEAN_PROMPT_FILE: clean_prompt.txt
           AGENT_FILE: agent.json
 
@@ -106,6 +115,7 @@ jobs:
           PERMISSIONS: '{"contents":"read","metadata":"read","issues":"read","pull_requests":"read","actions":"read"}'
 
       - name: Mint read-only token for the prompt file repo
+        if: needs.resolve.outputs.prompt_repo != ''
         id: prompt_token
         run: |
           exec >> "$LOG_FILE" 2>&1
@@ -117,6 +127,7 @@ jobs:
           PERMISSIONS: '{"contents":"read","metadata":"read"}'
 
       - name: Fetch prompt file
+        if: needs.resolve.outputs.prompt_repo != ''
         run: |
           exec >> "$LOG_FILE" 2>&1
           node scripts/fetch-prompt-file.js

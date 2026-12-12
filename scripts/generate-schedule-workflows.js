@@ -20,7 +20,7 @@ function isLlmSchedule(agent) {
   return Boolean(agent.trigger.schedule) && !agent.job && Boolean(agent.prompt || agent.prompt_file);
 }
 
-function render(name, agent, template) {
+function render(name, agent, template, defaults = {}) {
   if (!agent.concurrency) throw new Error(`${name}: scheduled LLM agents must set \`concurrency\``);
   const slug = name.replace(/_/g, '-');
   const vars = {
@@ -28,7 +28,7 @@ function render(name, agent, template) {
     SLUG: slug,
     TITLE: name.replace(/_/g, ' '),
     CRON: agent.trigger.schedule.cron,
-    TIMEOUT_MINUTES: String(parseDuration(agent.timeout) / 60),
+    TIMEOUT_MINUTES: String(parseDuration(agent.timeout ?? defaults.timeout ?? '360m') / 60),
     CONCURRENCY: agent.concurrency,
   };
   const body = template.replace(/__([A-Z_]+)__/g, (m, k) => {
@@ -41,7 +41,7 @@ function render(name, agent, template) {
 
 function generateAll(spec = loadSpecFile()) {
   const template = fs.readFileSync(TEMPLATE, 'utf8');
-  return Object.entries(spec.agents).filter(([, a]) => isLlmSchedule(a)).map(([n, a]) => render(n, a, template));
+  return Object.entries(spec.agents).filter(([, a]) => isLlmSchedule(a)).map(([n, a]) => render(n, a, template, spec.defaults));
 }
 
 if (require.main === module) {

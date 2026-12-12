@@ -1107,7 +1107,10 @@ function matchAgent(spec, name, event) {
   }
   if (kind === 'schedule') {
     if (event.agent !== name) return null;
-    if (!def.projects) return { kind, values: {} };
+    if (!def.projects) {
+      if (event.project) return { error: `project '${event.project}' given but trigger.schedule.projects is not set` };
+      return { kind, values: {} };
+    }
     let alias;
     if (event.project) {
       // Explicit override (manual dry-run): still only a listed project, given
