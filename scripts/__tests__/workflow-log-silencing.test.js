@@ -47,6 +47,7 @@ describe.each([
   { file: 'dispatcher.yml', job: 'handle', label: 'dispatcher.yml handle job' },
   { file: 'specage.yml', job: 'handle', label: 'specage.yml handle job' },
   { file: 'telegram-session.yml', job: 'respond', label: 'telegram-session.yml respond job' },
+  { file: 'security-researcher.yml', job: 'research', label: 'security-researcher.yml research job' },
 ])('$label', ({ file, job }) => {
   const yamlText = readWorkflow(file);
   const jobBody = extractJobBody(yamlText, job);

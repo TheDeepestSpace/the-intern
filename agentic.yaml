@@ -362,8 +362,10 @@ agents:
         - { name: specage_data, scope: read }
     prompt_file: { repo: specage, path: protocol/PROTOCOL.md }
 
-  # Scheduled jobs (no LLM session here: `job` names the script, see JOBS in
-  # scripts/lib/agentic.js). GitHub Actions needs `on.schedule` crons, job
+  # Scheduled jobs (`job` names an LLM-less script, see JOBS in
+  # scripts/lib/agentic.js; a schedule agent with `prompt`/`prompt_file`
+  # instead runs a full LLM session — see security_researcher at the end).
+  # GitHub Actions needs `on.schedule` crons, job
   # `timeout-minutes`, `concurrency` groups and `secrets.*` as literals in the
   # workflow files, so scripts/__tests__/schedule-sync.test.js fails CI unless
   # each workflow matches its agent below (cron, timeout, concurrency, and no
@@ -410,3 +412,31 @@ agents:
     permissions: { contents: write, actions: write }
     settings:
       retry_lock_minutes: 25     # re-fire lock window (env RETRY_LOCK_MINUTES overrides)
+
+  # Daily scheduled LLM session (security-researcher.yml, GENERATED from this
+  # entry by scripts/generate-schedule-workflows.js — never edit it): picks ONE project
+  # from `projects` — stateless, a date hash indexes the list, so re-runs on
+  # the same day audit the same repo; the workflow's `project` input overrides
+  # the pick for dry-runs — audits it deeply and sends the single best finding
+  # to the admin Telegram chat. Read-only by construction: the pick resolves to
+  # `scope: read` and the workflow mints the token with explicit read-only
+  # permissions (no issue/PR comment fallback), so the agent cannot push,
+  # comment or open issues/PRs anywhere. Onboarding another project = adding
+  # its alias to `repos:` and listing it here. Cron offset from the other
+  # nightly jobs (04:30 crawl, 06:00 ci, 07:00 cleanup, 08:00 model list).
+  security_researcher:
+    trigger:
+      schedule:
+        cron: '30 5 * * *'
+        projects: [the_intern, specage, specage_data, calculator, combien]
+    access:
+      repos:
+        - { name: $trigger.schedule.project, scope: read }
+    prompt_file: { repo: the_intern, path: instructions/security-researcher.md }
+    prompt_append: [safety]
+    request: |-
+      Repository to audit today: $repo. Audit only this repository; report via Telegram only.
+    timeout: 90m
+    concurrency: security-researcher
+    secrets: [APP_ID, APP_PRIVATE_KEY, CLAUDE_CODE_OAUTH_TOKEN, TG_BOT_TOKEN, TG_ADMIN_CHAT_ID, DATA_REPO_TOKEN]
+    permissions: { contents: read }
