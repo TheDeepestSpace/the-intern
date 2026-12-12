@@ -454,7 +454,9 @@ jobs:
           exec >> "$LOG_FILE" 2>&1
           TARGET_DIR="$(pwd)"
           # Ensure dev user exists and owns the workspace so it has write access
-          id -u dev >/dev/null 2>&1 || (useradd -m -s /bin/bash dev && echo '%sudo ALL=(ALL) NOPASSWD:ALL' >> /etc/sudoers)
+          id -u dev >/dev/null 2>&1 || useradd -m -s /bin/bash dev
+          # The agent runs as dev; it must not be able to sudo to root (issue #350).
+          bash "$GITHUB_WORKSPACE/scripts/revoke-dev-sudo.sh"
 
           if ! chown -R dev:dev "$TARGET_DIR" /tmp /home/dev; then
             echo "::error::chown failed to grant the dev user write access to workspace directories"
