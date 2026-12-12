@@ -31,7 +31,7 @@ const AGENT_KEYS = ['trigger', 'access', 'prompt', 'prompt_file', 'prompt_append
   'effort', 'timeout', 'limits', 'actions', 'permissions', 'secrets', 'network', 'tools',
   'request', 'job', 'concurrency', 'settings'];
 const DEFAULT_KEYS = ['backend', 'model', 'effort', 'timeout', 'limits'];
-const TOP_KEYS = ['version', 'bot', 'defaults', 'repos', 'allowed_owners', 'prompt_repos', 'snippets', 'dispatch', 'relays', 'agents'];
+const TOP_KEYS = ['version', 'bot', 'owner', 'defaults', 'repos', 'allowed_owners', 'prompt_repos', 'snippets', 'dispatch', 'relays', 'agents'];
 const REPO_RE = /^[\w.-]+\/[\w.-]+$/;
 const VAR_RE = /\$([a-z_][a-z0-9_]*(?:\.[a-z_][a-z0-9_]*)*)/gi;
 const ONLY_VAR_RE = /^\$([a-z_][a-z0-9_]*(?:\.[a-z_][a-z0-9_]*)*)$/i;
@@ -39,6 +39,20 @@ const ONLY_VAR_RE = /^\$([a-z_][a-z0-9_]*(?:\.[a-z_][a-z0-9_]*)*)$/i;
 // Default cap on dispatches per PR for a head-branch route.
 const DEFAULT_MAX_ATTEMPTS = 5;
 const BACKEND_KEYWORDS = ['claude', 'codex', 'agy'];
+// Owner-gated secret injection (issue #345): `secrets=NAME,NAME` right after
+// the mention asks for those repo/org Actions secrets in the session's env.
+// Reserved token, never a declarable param; honored only when
+// authorizeSecrets passes (the comment author is the configured human owner,
+// compared by numeric account id).
+const SECRETS_PARAM = 'secrets';
+const SECRET_NAME_RE = /^[A-Z][A-Z0-9_]*$/;
+const MAX_SECRET_NAMES = 20;
+// GITHUB_TOKEN is the workflow's own token, not a repo/org secret; the run
+// deliberately keeps it out of the agent session (issue #145).
+const FORBIDDEN_SECRET_NAMES = ['GITHUB_TOKEN'];
+// Comment "created" actions per forwarded event type; an `edited` action is
+// never honored, so editing an existing comment can't escalate (#345).
+const SECRETS_OK_ACTIONS = ['created', 'submitted'];
 
 const isObj = v => v !== null && typeof v === 'object' && !Array.isArray(v);
 const isVar = v => typeof v === 'string' && ONLY_VAR_RE.test(v);
@@ -214,6 +228,10 @@ function checkRepoRef(ref, spec, ctx, where, errors) {
 function validateParams(params, where, errors) {
   if (!isObj(params)) return errors.push(`${where}: must be a map of name -> type`);
   for (const [k, t] of Object.entries(params)) {
+    // `secrets=` is a reserved control token (owner-gated secret injection,
+    // issue #345) handled by matchAgent/authorizeSecrets, never a declarable
+    // param — declaring it would expose it as $trigger.*.param.secrets.
+    if (k === SECRETS_PARAM) errors.push(`${where}.${k}: reserved name ('secrets=' is handled by the system)`);
     if (!PARAM_TYPES.includes(t)) errors.push(`${where}.${k}: type must be one of ${PARAM_TYPES.join('|')}`);
   }
 }
@@ -787,6 +805,7 @@ function loadSpecObject(raw) {
   const spec = {
     version: raw.version,
     bot: raw.bot || 'the-intern-bot',
+    owner: raw.owner ?? null,
     defaults: raw.defaults || {},
     repos: raw.repos || {},
     allowed_owners: raw.allowed_owners || [],
@@ -797,6 +816,17 @@ function loadSpecObject(raw) {
     agents: raw.agents || {},
   };
   if (typeof spec.bot !== 'string' || !/^[\w-]+$/.test(spec.bot)) errors.push('bot: must be a GitHub login');
+  // `owner`: the one human identity that may pass `secrets=` (issue #345).
+  // The numeric id is the comparison that matters — logins can be renamed and
+  // reused; account ids can't.
+  if (spec.owner !== null) {
+    if (!isObj(spec.owner)) { errors.push('owner: must be a map { login, id }'); spec.owner = null; }
+    else {
+      unknownKeys(spec.owner, ['login', 'id'], 'owner', errors);
+      if (typeof spec.owner.login !== 'string' || !/^[\w-]+$/.test(spec.owner.login)) errors.push('owner.login: must be a GitHub login');
+      if (!Number.isInteger(spec.owner.id) || spec.owner.id <= 0) errors.push('owner.id: must be the account\'s positive numeric id');
+    }
+  }
   if (!isObj(spec.defaults)) { errors.push('defaults: must be a map'); spec.defaults = {}; }
   else {
     unknownKeys(spec.defaults, DEFAULT_KEYS, 'defaults', errors);
@@ -986,16 +1016,32 @@ function matchAgent(spec, name, event) {
     // the first undeclared one, which stays prompt text (e.g. `-c model=x`
     // later in the request is never a control token).
     let rest = text;
+    let secretsRequest;
     for (;;) {
       const t = /^([a-z_]\w*)=(\S+)\s*/i.exec(rest);
-      if (!t || !(t[1].toLowerCase() in declared)) break;
+      if (!t) break;
       const k = t[1].toLowerCase();
+      // `secrets=` is reserved (issue #345): always stripped from the request
+      // text, never a param — it is authorized separately (authorizeSecrets)
+      // and the raw value must not reach prompts or $trigger.*.param.*.
+      if (k === SECRETS_PARAM) {
+        secretsRequest = t[2];
+        rest = rest.slice(t[0].length);
+        continue;
+      }
+      if (!(k in declared)) break;
       const v = coerceParam(declared[k], t[2]);
       if (v !== undefined) params[k] = v;
       rest = rest.slice(t[0].length);
     }
     text = rest.replace(/\s+/g, ' ').trim();
-    return { kind, values: { repo: event.repo, author: event.author, issue_number: event.issue_number, params, text } };
+    return {
+      kind,
+      values: {
+        repo: event.repo, author: event.author, issue_number: event.issue_number, params, text,
+        ...(secretsRequest !== undefined ? { secrets_request: secretsRequest } : {}),
+      },
+    };
   }
   if (kind === 'commit') {
     if (repo !== lc(toRepo(spec, def.repo))) return null;
@@ -1327,26 +1373,26 @@ function eventFromWebhook(spec, eventType, payload, { head_ref } = {}) {
     };
   }
   let on;
-  let author;
+  let user;
   let body;
   let issue_number;
   let thread_author;
   let comment_id;
   if (eventType === 'issue_comment') {
     on = payload.issue?.pull_request ? 'pr' : 'issue';
-    author = payload.comment?.user?.login;
+    user = payload.comment?.user;
     body = payload.comment?.body;
     issue_number = payload.issue?.number;
     thread_author = payload.issue?.user?.login;
   } else if (eventType === 'pull_request_review') {
     on = 'pr';
-    author = payload.review?.user?.login;
+    user = payload.review?.user;
     body = payload.review?.body;
     issue_number = payload.pull_request?.number;
     thread_author = payload.pull_request?.user?.login;
   } else if (eventType === 'pull_request_review_comment') {
     on = 'review_thread';
-    author = payload.comment?.user?.login;
+    user = payload.comment?.user;
     body = payload.comment?.body;
     issue_number = payload.pull_request?.number;
     thread_author = payload.pull_request?.user?.login;
@@ -1354,7 +1400,8 @@ function eventFromWebhook(spec, eventType, payload, { head_ref } = {}) {
   } else {
     return null;
   }
-  author = author || payload.sender?.login || '';
+  if (!user?.login) user = payload.sender;
+  const author = user?.login || '';
   const bot = lc(botLogin(spec));
   // A reply on a thread the bot itself opened is an implicit request — unless
   // the bot wrote it (or every status update would re-trigger a dispatch).
@@ -1370,6 +1417,14 @@ function eventFromWebhook(spec, eventType, payload, { head_ref } = {}) {
     implicit,
     head_ref: payload.pull_request?.head?.ref || head_ref || '',
     review_state: eventType === 'pull_request_review' ? lc(payload.review?.state) : '',
+    // Identity facts for authorizeSecrets (issue #345): the author's numeric
+    // id and account type, the webhook action (created/edited/submitted) and
+    // the sender's id — all straight from the payload, never derivable from
+    // comment text.
+    action: payload.action || '',
+    author_id: Number.isInteger(user?.id) ? user.id : null,
+    author_type: user?.type || '',
+    sender_id: Number.isInteger(payload.sender?.id) ? payload.sender.id : null,
     ...(comment_id !== undefined ? { comment_id } : {}),
   };
 }
@@ -1451,6 +1506,44 @@ function systemActors(spec, kind, field) {
   return out;
 }
 
+// Decides whether a `secrets=` request on a comment event may be honored
+// (issue #345). Default-deny: the result is { names, denied } where `denied`
+// is null only when EVERY check passes —
+//   - the request parses to 1..MAX_SECRET_NAMES valid, allowed secret names;
+//   - agentic.yaml configures an `owner` (login + numeric id);
+//   - the event is a freshly created comment/review (never an edit, so
+//     editing an old comment can't escalate);
+//   - the comment author is a human User account whose numeric id AND login
+//     equal the configured owner (id is the real gate: bots — including the
+//     bot's own comments, issue/PR bodies it writes, and any App identity —
+//     always fail it; login is belt-and-braces);
+//   - the event sender (when present) is that same account.
+// Denial reasons are static strings (no comment content), safe for outputs
+// and for echoing back in a public note.
+function authorizeSecrets(spec, event, raw) {
+  const deny = reason => ({ names: [], denied: reason });
+  const names = [...new Set(String(raw || '').split(',').map(s => s.trim()).filter(Boolean))];
+  if (!names.length) return deny('no secret names were given');
+  if (names.length > MAX_SECRET_NAMES) return deny(`more than ${MAX_SECRET_NAMES} secret names were requested`);
+  for (const n of names) {
+    if (!SECRET_NAME_RE.test(n)) return deny('a requested secret name is not a valid secret name');
+    if (FORBIDDEN_SECRET_NAMES.includes(n)) return deny('a requested secret name may never be injected');
+  }
+  const owner = spec?.owner;
+  if (!owner || !Number.isInteger(owner.id) || typeof owner.login !== 'string' || !owner.login) {
+    return deny('no owner identity is configured in agentic.yaml');
+  }
+  if (!event || event.kind !== 'comment') return deny('secrets can only be requested from a comment');
+  if (!SECRETS_OK_ACTIONS.includes(event.action)) return deny('secrets are only honored on newly created comments, never edits');
+  if (event.author_type !== 'User') return deny('the comment author is not a human user account');
+  if (!Number.isInteger(event.author_id) || event.author_id !== owner.id) return deny('the comment author is not the configured owner');
+  if (lc(event.author) !== lc(owner.login)) return deny('the comment author login does not match the configured owner');
+  if (event.sender_id !== undefined && event.sender_id !== null && event.sender_id !== owner.id) {
+    return deny('the event sender is not the configured owner');
+  }
+  return { names, denied: null };
+}
+
 // Normalizes a Telegram message (Bot API `message` object, or the worker's
 // forwarded client_payload) into a trigger event.
 function eventFromTelegram(message) {
@@ -1464,5 +1557,6 @@ function eventFromTelegram(message) {
 
 module.exports = {
   loadSpecObject, matchRelays, explainRelays, matchAgent, route, resolveAgent, resolveAction, explain, accessAllows, branchPattern,
-  parseDuration, eventFromWebhook, eventFromTelegram, eventFromSystem, eventFromDispatch, normalizeDispatch, systemActors, headBranchRoutes, headBranchMatches, botLogin, ALL_REPOS, JOBS,
+  parseDuration, eventFromWebhook, eventFromTelegram, eventFromSystem, eventFromDispatch, normalizeDispatch, systemActors, headBranchRoutes, headBranchMatches, botLogin,
+  authorizeSecrets, SECRET_NAME_RE, FORBIDDEN_SECRET_NAMES, ALL_REPOS, JOBS,
 };

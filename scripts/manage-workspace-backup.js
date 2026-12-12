@@ -16,6 +16,7 @@ const os = require('os');
 const path = require('path');
 const { execSync, execFileSync } = require('child_process');
 const { resolveDataRepoRemoteUrl, redactUrl } = require('./data-repo-remote.js');
+const { redactSecrets } = require('./manage-run-log.js');
 
 const DIFF_FILE = 'diff.patch';
 const COMMITS_FILE = 'commits.patch';
@@ -338,6 +339,19 @@ function collectTranscriptFiles({ homeDir = '/home/dev', codexEventsFile = '/tmp
 // high memory use or ERR_STRING_TOO_LONG just to throw most of it away.
 const TRANSCRIPT_TAIL_BYTES = 8 * 1024 * 1024;
 
+// Owner-injected secret values (issue #345): a transcript can quote whatever
+// the session echoed, so redact the values before the tail is persisted to
+// the-intern-data. Transcripts are debugging artifacts only — never replayed
+// on restore — so redaction can't corrupt anything (unlike diff.patch/
+// commits.patch, which `git am`/`git apply` need byte-exact).
+function loadSecretValues(file = process.env.SECRET_VALUES_FILE || '/tmp/agent-secrets.values.json') {
+  try {
+    return JSON.parse(fs.readFileSync(file, 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
 function copyTranscriptTruncated(srcPath, destPath, maxLines = TRANSCRIPT_MAX_LINES) {
   const { size } = fs.statSync(srcPath);
   const start = Math.max(0, size - TRANSCRIPT_TAIL_BYTES);
@@ -354,7 +368,9 @@ function copyTranscriptTruncated(srcPath, destPath, maxLines = TRANSCRIPT_MAX_LI
   const lines = chunk.split('\n');
   if (start > 0) lines.shift();
   const tail = lines.length > maxLines ? lines.slice(-maxLines) : lines;
-  fs.writeFileSync(destPath, tail.join('\n'));
+  const secretValues = loadSecretValues();
+  const content = secretValues ? redactSecrets(tail.join('\n'), secretValues) : tail.join('\n');
+  fs.writeFileSync(destPath, content);
 }
 
 // Fetches the backup branch, runs `prepare()` to build its new content, and
@@ -693,6 +709,7 @@ module.exports = {
   getBranchName,
   collectWorkspaceState,
   collectTranscriptFiles,
+  copyTranscriptTruncated,
   saveBackup,
   fetchBackup,
   clearBackup,

@@ -47,6 +47,41 @@ function getLogPath(prefix, runId) {
   return path.join(sanitizePrefix(prefix), `${sanitizeSlug(runId)}.log`);
 }
 
+// Redacts owner-injected secret values (issue #345) from the log before it is
+// persisted to the-intern-data: GitHub's automatic `***` masking only covers
+// the live Actions log, not this raw file. `values` is the name -> value map
+// prepare-agent-secrets.js wrote; each value is masked per line (the runner's
+// own masking granularity for multiline secrets) and also in its
+// JSON-escaped form, since agent output often embeds values inside logged
+// JSON. Very short fragments are skipped so a 1-2 character "secret" can't
+// shred the whole log.
+const MIN_REDACT_LENGTH = 4;
+function redactSecrets(content, values) {
+  const fragments = new Set();
+  for (const v of Object.values(values || {})) {
+    if (typeof v !== 'string') continue;
+    for (const line of v.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (trimmed.length < MIN_REDACT_LENGTH) continue;
+      fragments.add(trimmed);
+      const escaped = JSON.stringify(trimmed).slice(1, -1);
+      if (escaped !== trimmed) fragments.add(escaped);
+    }
+  }
+  let out = content;
+  for (const f of fragments) out = out.split(f).join('***');
+  return out;
+}
+
+function readSecretValues(file) {
+  if (!file) return null;
+  try {
+    return JSON.parse(fs.readFileSync(file, 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
 // Args are passed as an array (execFileSync, not a shell) so none of
 // remoteUrl/prefix/runId/commit-message ever go through shell
 // interpretation, however they're generated upstream.
@@ -104,7 +139,7 @@ function pushWithRetry(remoteUrl, gitOpts, prepare, { maxAttempts = 3 } = {}) {
 // handling — the job is already in a failed state, and the Telegram alert
 // (if any) doesn't depend on this succeeding. Every error path here only
 // warns.
-async function saveRunLog({ prefix, runId, logFile = '/tmp/run.log' } = {}) {
+async function saveRunLog({ prefix, runId, logFile = '/tmp/run.log', secretValuesFile = '/tmp/agent-secrets.values.json' } = {}) {
   if (!prefix || !runId) {
     console.log('Skipping run log upload: missing prefix or runId.');
     return;
@@ -125,6 +160,10 @@ async function saveRunLog({ prefix, runId, logFile = '/tmp/run.log' } = {}) {
     console.log('Run log is empty; nothing to save.');
     return;
   }
+  // Redact BEFORE the size cap: truncating first could split a secret value
+  // mid-way and leave an unmatched (unredacted) tail in the kept portion.
+  const secretValues = readSecretValues(secretValuesFile);
+  if (secretValues) content = redactSecrets(content, secretValues);
   const contentBytes = Buffer.from(content, 'utf8');
   if (contentBytes.length > MAX_LOG_BYTES) {
     let start = contentBytes.length - MAX_LOG_BYTES;
@@ -186,6 +225,7 @@ if (require.main === module) {
     prefix: process.env.RUN_LOG_PREFIX,
     runId: process.env.GITHUB_RUN_ID,
     logFile: process.env.LOG_FILE || undefined,
+    secretValuesFile: process.env.SECRET_VALUES_FILE || undefined,
   }).catch(err => {
     // Mirrors the best-effort contract above: log it, but don't flip the
     // step (and thus the already-failed job) into a harder failure over a
@@ -194,4 +234,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { BRANCH_NAME, MAX_LOG_BYTES, getLogPath, saveRunLog };
+module.exports = { BRANCH_NAME, MAX_LOG_BYTES, getLogPath, saveRunLog, redactSecrets };

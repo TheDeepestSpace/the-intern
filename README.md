@@ -56,6 +56,22 @@ Params (`key=value`) are only recognised when declared: a leading run after
 the mention for comments (`@the-intern-bot codex model=x effort=high …`), or
 anywhere in the text for Telegram. Everything else stays request text.
 
+### Owner-requested secrets (`secrets=`)
+
+`@the-intern-bot secrets=FLY_API_TOKEN,OTHER …` (names only, leading token
+run) injects those repo/org Actions secrets into that one session's
+environment — no per-agent allowlist. It is honored only when the comment
+author is the human owner configured as `owner:` in `agentic.yaml`, compared
+by **numeric account id** on a freshly *created* comment (edits never count),
+so the bot commenting on itself — or any other bot/App identity — can never
+trigger a secrets-bearing dispatch (`authorizeSecrets` in
+`scripts/lib/agentic.js`, default-deny). A denied request still runs, without
+secrets, and posts a short note saying so. `dispatch_agent` requests and
+agentic.yaml-driven runs have no `secrets` field at all. Values never appear
+in logs: only this trusted root step reads `toJSON(secrets)`
+(`scripts/prepare-agent-secrets.js`, names-only output), and
+`scripts/manage-run-log.js` redacts the values from the persisted run log.
+
 ### Access and tokens
 
 `access.repos` lists aliases from `repos:`, `$trigger.…` fields that are

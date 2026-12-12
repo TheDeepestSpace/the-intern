@@ -1,7 +1,7 @@
 const fs = require('fs');
 const path = require('path');
 const {
-  loadSpecFile, route, resolveAgent, eventFromWebhook, eventFromTelegram, eventFromSystem, eventFromDispatch, botLogin,
+  loadSpecFile, route, resolveAgent, eventFromWebhook, eventFromTelegram, eventFromSystem, eventFromDispatch, botLogin, authorizeSecrets,
 } = require('./lib/agentic-yaml');
 const { parseTrigger } = require('./parse-trigger');
 
@@ -146,6 +146,21 @@ function resolve(env = process.env) {
   const resolved = resolveAgent(spec, hit.name, hit.match); // throws on a bad/denied repo
   resolved.match_captures = hit.match.values.matcher || {};
 
+  // Owner-gated secret injection (issue #345): `secrets=` only ever comes out
+  // of a comment trigger's leading token run (matchAgent); every other source
+  // — dispatch_agent requests, agentic.yaml-driven runs, bodies the bot
+  // writes — never produces a secrets_request at all. The grant is decided
+  // here, against the identity fields of the forwarded webhook payload
+  // (numeric author id, account type, created-vs-edited action); the
+  // workflow_dispatch fallback path carries no identity, so it always denies.
+  let secretsGranted = [];
+  let secretsDenied = '';
+  if (hit.match.values && hit.match.values.secrets_request !== undefined) {
+    const auth = authorizeSecrets(spec, event, hit.match.values.secrets_request);
+    if (auth.denied) secretsDenied = auth.denied;
+    else secretsGranted = auth.names;
+  }
+
   const targetRepo = resolved.repo || '';
   // The checkout/workspace for runs whose trigger repo is not the repo to
   // work in (a commit on the specage data repo runs against the project):
@@ -169,12 +184,15 @@ function resolve(env = process.env) {
     target_repo: targetRepo,
     workspace_repo: workspaceRepo,
     issue_number: issueNumber,
+    // Names only (validated charset), never values — assemble-prompt.js tells
+    // the agent which env vars to expect.
+    injected_secrets: secretsGranted,
   };
-  return { spec, resolved, agentJson, text };
+  return { spec, resolved, agentJson, text, secrets: { granted: secretsGranted, denied: secretsDenied } };
 }
 
 function main(env = process.env) {
-  const { resolved, agentJson, text } = resolve(env);
+  const { resolved, agentJson, text, secrets } = resolve(env);
 
   if (env.CLEAN_PROMPT_FILE) fs.writeFileSync(env.CLEAN_PROMPT_FILE, text, 'utf8');
   if (env.AGENT_FILE) fs.writeFileSync(env.AGENT_FILE, JSON.stringify(agentJson, null, 2), 'utf8');
@@ -199,6 +217,11 @@ function main(env = process.env) {
     prompt_ref: promptSource ? promptSource.ref || '' : '',
     prompt_path: promptSource ? promptSource.path : '',
     actions_count: resolved.actions.length,
+    // Secret NAMES the workflow may inject (owner-authorized above), and the
+    // static denial reason when a request was refused. Values never appear
+    // anywhere in this process.
+    secrets: secrets.granted.join(','),
+    secrets_denied: secrets.denied,
   };
   for (const [k, v] of Object.entries(outputs)) writeOutput(env, k, v);
   // The request text and prompt are never logged (public Actions log).

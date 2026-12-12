@@ -7,6 +7,12 @@
 # Invalid or missing file = nothing is dispatched (fail closed).
 version: 1
 bot: the-intern-bot
+# The one human identity that may pass `secrets=NAME,...` after a mention to
+# inject repo/org Actions secrets into that session's env (issue #345).
+# Compared by numeric account id (logins can be renamed/reused); every other
+# author — including the bot itself and any App identity — is denied and the
+# run proceeds without secrets.
+owner: { login: TheDeepestSpace, id: 11333378 }
 defaults:
   backend: claude
   model: default

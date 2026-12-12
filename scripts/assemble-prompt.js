@@ -107,6 +107,12 @@ function assemble(env = process.env) {
   let prompt = head.trimEnd() + '\n\n';
   for (const snippet of agent.prompt_append || []) prompt += `${snippet.trim()}\n\n`;
   prompt += `${accessLine(agent.access || [])}\n\n`;
+  // Owner-injected secrets (issue #345): names only, so the agent knows which
+  // env vars to expect. The values reach the session env via run_as_dev.sh
+  // sourcing /tmp/agent-secrets.env, never through the prompt.
+  if (Array.isArray(agent.injected_secrets) && agent.injected_secrets.length) {
+    prompt += `The repository owner injected these secrets into this session as environment variables: ${agent.injected_secrets.join(', ')}. Never print their values, write them to files in the repository, or echo them into commands whose output gets logged or posted.\n\n`;
+  }
   if (workspaceRestored) {
     prompt += `Work from a previous incomplete run on this issue was restored into this checkout. It may be local commits that were never pushed, uncommitted working-tree changes, or both. Run 'git status' and 'git log' first, then continue, commit, or discard as appropriate.\n\n`;
   }

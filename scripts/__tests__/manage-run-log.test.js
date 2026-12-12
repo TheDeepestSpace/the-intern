@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execSync } from 'node:child_process';
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { getLogPath, saveRunLog, BRANCH_NAME, MAX_LOG_BYTES } from '../manage-run-log.js';
+import { getLogPath, saveRunLog, redactSecrets, BRANCH_NAME, MAX_LOG_BYTES } from '../manage-run-log.js';
 
 // Same real-git-against-a-scratch-bare-repo approach as
 // manage-codex-log.test.js/manage-workspace-backup.test.js: the-intern-data
@@ -69,6 +69,47 @@ describe('manage-run-log', () => {
 
     it('supports a prefix with no natural repo/issue scoping', () => {
       expect(getLogPath('telegram-session', '42')).toBe(path.join('telegram-session', '42.log'));
+    });
+  });
+
+  describe('secret redaction (issue #345)', () => {
+    it('redactSecrets masks values, per line for multiline values, plus JSON-escaped forms', () => {
+      const values = { FLY_API_TOKEN: 'fly-12345', PEM: 'BEGINKEY\nline"two\nEND' };
+      const log = 'token fly-12345 used\njson {"k":"line\\"two"}\nshort ok\nBEGINKEY here';
+      const out = redactSecrets(log, values);
+      expect(out).not.toContain('fly-12345');
+      expect(out).not.toContain('BEGINKEY');
+      expect(out).not.toContain('line\\"two');
+      expect(out).toContain('token *** used');
+    });
+
+    it('skips fragments shorter than 4 characters so a tiny value cannot shred the log', () => {
+      expect(redactSecrets('a ok b', { X: 'ok' })).toBe('a ok b');
+    });
+
+    it('saveRunLog redacts injected secret values before persisting', async () => {
+      const work = newWorkDir('save-redacted');
+      process.chdir(work);
+      const logFile = path.join(tmpRoot, 'run.log');
+      fs.writeFileSync(logFile, 'deploy used token fly-12345, done\n');
+      const valuesFile = path.join(tmpRoot, 'agent-secrets.values.json');
+      fs.writeFileSync(valuesFile, JSON.stringify({ FLY_API_TOKEN: 'fly-12345' }));
+
+      await saveRunLog({ prefix: 'dispatcher/acme/widgets/5', runId: '77', logFile, secretValuesFile: valuesFile });
+
+      const persisted = readFromRemote(getLogPath('dispatcher/acme/widgets/5', '77'));
+      expect(persisted).toBe('deploy used token ***, done');
+    });
+
+    it('saveRunLog persists unchanged when there is no values file', async () => {
+      const work = newWorkDir('save-no-values');
+      process.chdir(work);
+      const logFile = path.join(tmpRoot, 'run.log');
+      fs.writeFileSync(logFile, 'plain failure output\n');
+
+      await saveRunLog({ prefix: 'dispatcher/acme/widgets/5', runId: '78', logFile, secretValuesFile: path.join(tmpRoot, 'absent.json') });
+
+      expect(readFromRemote(getLogPath('dispatcher/acme/widgets/5', '78'))).toBe('plain failure output');
     });
   });
 
