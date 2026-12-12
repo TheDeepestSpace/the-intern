@@ -274,3 +274,67 @@ describe('resolve()', () => {
     expect(() => resolve({ GITHUB_EVENT_NAME: 'push' })).toThrow(/unsupported event/);
   });
 });
+
+describe('secrets= comment param (issue #345)', () => {
+  const OWNER = { login: 'TheDeepestSpace', id: 11333378, type: 'User' };
+  const BOT_USER = { login: 'the-intern-bot[bot]', id: 308992161, type: 'Bot' };
+  const commentEvent = (body, { user = OWNER, sender = user, action = 'created' } = {}) => dispatch('issue_comment', {
+    agent: 'default',
+    raw: {
+      action,
+      installation: { id: 4242 },
+      repository: { full_name: INTERN },
+      issue: { number: 7, user: { login: 'bob' } },
+      comment: { user, body },
+      sender,
+    },
+  });
+
+  it('grants an owner-authored created comment: names in outputs and agent.json, stripped from text', () => {
+    const { outputs, text, agent, githubOutput } = run('repository_dispatch',
+      commentEvent('@the-intern-bot secrets=FLY_API_TOKEN,OTHER deploy it'));
+    expect(outputs.secrets).toBe('FLY_API_TOKEN,OTHER');
+    expect(outputs.secrets_denied).toBe('');
+    expect(text).toBe('deploy it');
+    expect(agent.injected_secrets).toEqual(['FLY_API_TOKEN', 'OTHER']);
+    expect(githubOutput).toContain('secrets=FLY_API_TOKEN,OTHER');
+  });
+
+  it('a comment without secrets= emits empty outputs and no denial', () => {
+    const { outputs } = run('repository_dispatch', commentEvent('@the-intern-bot deploy it'));
+    expect(outputs.secrets).toBe('');
+    expect(outputs.secrets_denied).toBe('');
+  });
+
+  it('denies a bot-authored comment asking for secrets (self-trigger can never escalate)', () => {
+    const { outputs, agent } = run('repository_dispatch',
+      commentEvent('@the-intern-bot secrets=FLY_API_TOKEN go', { user: BOT_USER }));
+    expect(outputs.secrets).toBe('');
+    expect(outputs.secrets_denied).toMatch(/not a human user account/);
+    expect(agent.injected_secrets).toEqual([]);
+  });
+
+  it('denies an edited comment even when the author is the owner', () => {
+    const { outputs } = run('repository_dispatch',
+      commentEvent('@the-intern-bot secrets=FLY_API_TOKEN go', { action: 'edited' }));
+    expect(outputs.secrets).toBe('');
+    expect(outputs.secrets_denied).toMatch(/never edits/);
+  });
+
+  it('denies an owner login with a different numeric id (renamed/reused login)', () => {
+    const { outputs } = run('repository_dispatch',
+      commentEvent('@the-intern-bot secrets=FLY_API_TOKEN go', { user: { ...OWNER, id: 999 } }));
+    expect(outputs.secrets).toBe('');
+    expect(outputs.secrets_denied).toMatch(/not the configured owner/);
+  });
+
+  it('denies the workflow_dispatch fallback path (no author identity to verify)', () => {
+    const { outputs } = run('workflow_dispatch', {}, {
+      INPUT_TARGET_REPO: INTERN,
+      INPUT_PR_NUMBER: '7',
+      INPUT_COMMENT_BODY: 'secrets=FLY_API_TOKEN deploy it',
+    });
+    expect(outputs.secrets).toBe('');
+    expect(outputs.secrets_denied).not.toBe('');
+  });
+});

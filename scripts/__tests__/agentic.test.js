@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import YAML from 'yaml';
 import { describe, it, expect } from 'vitest';
-import { loadSpec, loadSpecObject, explain, accessAllows, route, branchPattern, resolveAction, eventFromWebhook, eventFromTelegram } from '../lib/agentic-yaml.js';
+import { loadSpec, loadSpecObject, explain, accessAllows, route, branchPattern, resolveAction, eventFromWebhook, eventFromTelegram, eventFromDispatch, authorizeSecrets } from '../lib/agentic-yaml.js';
 import { main } from '../validate-agentic.js';
 
 const ROOT_FILE = path.join(import.meta.dirname, '..', '..', 'agentic.yaml');
@@ -437,5 +437,115 @@ describe('specage routes can request a re-review after pushing', () => {
   }
   it('specage_pr routes comments on specage/* PR heads', () => {
     expect(raw.specage_pr.trigger.comment.head_branch).toBe('specage/*');
+  });
+});
+
+describe('owner-gated secrets (issue #345)', () => {
+  const spec = loadSpec(rootText).spec;
+  const OWNER = { login: 'TheDeepestSpace', id: 11333378 };
+  const comment = (body, over = {}) => ({
+    kind: 'comment', repo: 'TheDeepestSpace/the-intern', author: OWNER.login, on: 'issue', issue_number: 7, body,
+    action: 'created', author_id: OWNER.id, author_type: 'User', sender_id: OWNER.id, ...over,
+  });
+
+  it('checked-in agentic.yaml configures the owner identity', () => {
+    expect(spec.owner).toEqual({ login: 'TheDeepestSpace', id: 11333378 });
+  });
+
+  it('validates the owner block', () => {
+    const withOwner = owner => loadSpec(`version: 1\nowner: ${owner}\nagents:\n  a:\n    trigger: {manual: {}}\n    prompt: hi\n`).errors;
+    expect(withOwner('{login: x, id: 1}')).toEqual([]);
+    expect(withOwner('{login: x}').join()).toMatch(/owner\.id/);
+    expect(withOwner('{login: x, id: -4}').join()).toMatch(/owner\.id/);
+    expect(withOwner('{login: x, id: 1, extra: y}').join()).toMatch(/unknown key 'extra'/);
+    expect(withOwner('nope').join()).toMatch(/owner: must be a map/);
+    expect(withOwner("{login: 'bad login!', id: 1}").join()).toMatch(/owner\.login/);
+  });
+
+  it('rejects declaring a param named secrets (reserved token)', () => {
+    expect(errs(`  a:\n    trigger: {comment: {verb: go, params: {secrets: string}}}\n    prompt: hi\n`).join()).toMatch(/reserved name/);
+    expect(errs(`  a:\n    trigger: {telegram: {params: {secrets: string}}}\n    prompt: hi\n`).join()).toMatch(/reserved name/);
+  });
+
+  it('parses leading secrets= as a reserved token: stripped from text, never a param', () => {
+    const hit = route(spec, comment('@the-intern-bot secrets=FLY_API_TOKEN,OTHER backend=codex fix it'));
+    expect(hit.name).toBe('default');
+    expect(hit.match.values.secrets_request).toBe('FLY_API_TOKEN,OTHER');
+    expect(hit.match.values.params).toEqual({ backend: 'codex' });
+    expect(hit.match.values.text).toBe('fix it');
+  });
+
+  it('leaves a non-leading secrets= token as plain request text (never authorized)', () => {
+    const hit = route(spec, comment('@the-intern-bot fix it secrets=FLY_API_TOKEN'));
+    expect(hit.match.values.secrets_request).toBeUndefined();
+    expect(hit.match.values.text).toBe('fix it secrets=FLY_API_TOKEN');
+  });
+
+  it('grants the configured owner on a freshly created comment, deduped and trimmed', () => {
+    expect(authorizeSecrets(spec, comment('x'), 'FLY_API_TOKEN, OTHER,FLY_API_TOKEN'))
+      .toEqual({ names: ['FLY_API_TOKEN', 'OTHER'], denied: null });
+  });
+
+  it('accepts a submitted review (pull_request_review has no created action)', () => {
+    expect(authorizeSecrets(spec, comment('x', { action: 'submitted' }), 'FLY_API_TOKEN').denied).toBeNull();
+  });
+
+  it('denies the bot and any other non-owner identity by numeric id, login and sender', () => {
+    const bot = comment('x', { author: 'the-intern-bot[bot]', author_id: 308992161, author_type: 'Bot', sender_id: 308992161 });
+    expect(authorizeSecrets(spec, bot, 'FLY_API_TOKEN').denied).toMatch(/not a human user/);
+    // Right login, wrong id: a renamed/reused login never passes.
+    expect(authorizeSecrets(spec, comment('x', { author_id: 999 }), 'FLY_API_TOKEN').denied).toMatch(/not the configured owner/);
+    expect(authorizeSecrets(spec, comment('x', { author_id: null }), 'FLY_API_TOKEN').denied).toMatch(/not the configured owner/);
+    expect(authorizeSecrets(spec, comment('x', { author: 'SomeoneElse' }), 'FLY_API_TOKEN').denied).toMatch(/login does not match/);
+    expect(authorizeSecrets(spec, comment('x', { sender_id: 999 }), 'FLY_API_TOKEN').denied).toMatch(/sender is not the configured owner/);
+  });
+
+  it('denies edited comments and events with no action at all', () => {
+    expect(authorizeSecrets(spec, comment('x', { action: 'edited' }), 'FLY_API_TOKEN').denied).toMatch(/never edits/);
+    expect(authorizeSecrets(spec, comment('x', { action: '' }), 'FLY_API_TOKEN').denied).toMatch(/never edits/);
+  });
+
+  it('denies non-comment events even for the owner', () => {
+    expect(authorizeSecrets(spec, { ...comment('x'), kind: 'telegram' }, 'FLY_API_TOKEN').denied).toMatch(/only be requested from a comment/);
+  });
+
+  it('denies bad names, forbidden names, too many names and empty requests outright', () => {
+    expect(authorizeSecrets(spec, comment('x'), 'lower_case').denied).toMatch(/not a valid secret name/);
+    expect(authorizeSecrets(spec, comment('x'), 'A;rm').denied).toMatch(/not a valid secret name/);
+    expect(authorizeSecrets(spec, comment('x'), 'GITHUB_TOKEN').denied).toMatch(/never be injected/);
+    expect(authorizeSecrets(spec, comment('x'), 'OK,GITHUB_TOKEN').denied).toMatch(/never be injected/);
+    expect(authorizeSecrets(spec, comment('x'), '').denied).toMatch(/no secret names/);
+    const many = Array.from({ length: 21 }, (_, i) => `S_${i}`).join(',');
+    expect(authorizeSecrets(spec, comment('x'), many).denied).toMatch(/more than 20/);
+  });
+
+  it('denies everything when no owner is configured', () => {
+    const s = loadSpec(`${BASE}  a:\n    trigger: {manual: {}}\n    prompt: hi\n`).spec;
+    expect(authorizeSecrets(s, comment('x'), 'FLY_API_TOKEN').denied).toMatch(/no owner identity/);
+  });
+
+  it('a dispatch_agent request may not carry a secrets field at all', () => {
+    const ev = eventFromDispatch('specage-app[bot]', JSON.stringify({
+      prompt: 'TheDeepestSpace/specage:prompts/plan.md@main', secrets: 'FLY_API_TOKEN',
+    }));
+    const hit = route(spec, ev);
+    expect(hit.match.error).toMatch(/unknown field 'secrets'/);
+  });
+
+  it('eventFromWebhook carries the author identity facts straight from the payload', () => {
+    const ev = eventFromWebhook(spec, 'issue_comment', {
+      action: 'created',
+      repository: { full_name: 'TheDeepestSpace/the-intern' },
+      issue: { number: 7, user: { login: 'bob' } },
+      comment: { user: { login: OWNER.login, id: OWNER.id, type: 'User' }, body: '@the-intern-bot secrets=A_B go' },
+      sender: { login: OWNER.login, id: OWNER.id, type: 'User' },
+    });
+    expect(ev).toMatchObject({ action: 'created', author_id: OWNER.id, author_type: 'User', sender_id: OWNER.id });
+    const noIds = eventFromWebhook(spec, 'issue_comment', {
+      repository: { full_name: 'TheDeepestSpace/the-intern' },
+      issue: { number: 7, user: { login: 'bob' } },
+      comment: { user: { login: 'a' }, body: 'x' },
+    });
+    expect(noIds).toMatchObject({ action: '', author_id: null, author_type: '', sender_id: null });
   });
 });

@@ -7,6 +7,7 @@ import {
   getBranchName,
   collectWorkspaceState,
   collectTranscriptFiles,
+  copyTranscriptTruncated,
   saveBackup,
   fetchBackup,
   clearBackup,
@@ -569,6 +570,39 @@ describe('manage-workspace-backup', () => {
       const home = path.join(tmpRoot, 'no-such-home');
       const files = collectTranscriptFiles({ homeDir: home, codexEventsFile: '/nonexistent/codex-events.jsonl' });
       expect(files).toEqual([]);
+    });
+  });
+
+  describe('transcript secret redaction (issue #345)', () => {
+    it('redacts owner-injected secret values from the persisted transcript tail', () => {
+      const src = path.join(tmpRoot, 'transcript.jsonl');
+      fs.writeFileSync(src, '{"out":"token fly-12345 used"}\n{"out":"fine"}\n');
+      const valuesFile = path.join(tmpRoot, 'secrets.values.json');
+      fs.writeFileSync(valuesFile, JSON.stringify({ FLY_API_TOKEN: 'fly-12345' }));
+      const dest = path.join(tmpRoot, 'transcript-out.jsonl');
+      process.env.SECRET_VALUES_FILE = valuesFile;
+      try {
+        copyTranscriptTruncated(src, dest);
+      } finally {
+        delete process.env.SECRET_VALUES_FILE;
+      }
+      const out = fs.readFileSync(dest, 'utf8');
+      expect(out).not.toContain('fly-12345');
+      expect(out).toContain('token *** used');
+      expect(out).toContain('fine');
+    });
+
+    it('copies unchanged when there is no values file', () => {
+      const src = path.join(tmpRoot, 'transcript2.jsonl');
+      fs.writeFileSync(src, '{"out":"hello"}\n');
+      const dest = path.join(tmpRoot, 'transcript2-out.jsonl');
+      process.env.SECRET_VALUES_FILE = path.join(tmpRoot, 'absent.json');
+      try {
+        copyTranscriptTruncated(src, dest);
+      } finally {
+        delete process.env.SECRET_VALUES_FILE;
+      }
+      expect(fs.readFileSync(dest, 'utf8')).toBe('{"out":"hello"}\n');
     });
   });
 });

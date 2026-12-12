@@ -60,6 +60,10 @@ jobs:
       prompt_path: ${{ steps.parse.outputs.prompt_path }}
       actions_count: ${{ steps.parse.outputs.actions_count }}
       callback_repo: ${{ steps.parse.outputs.callback_repo }}
+      # Owner-authorized secret NAMES to inject (issue #345), and the static
+      # denial reason when a secrets= request was refused. Never values.
+      secrets: ${{ steps.parse.outputs.secrets }}
+      secrets_denied: ${{ steps.parse.outputs.secrets_denied }}
     steps:
       - name: Checkout agent-infra
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -351,6 +355,23 @@ jobs:
           TARGET_REPO: ${{ needs.detect-image.outputs.target_repo }}
           ACCESS: ${{ needs.detect-image.outputs.access }}
 
+      # A secrets= request that failed the owner check (issue #345,
+      # resolve-agent.js/authorizeSecrets): the run proceeds without secrets,
+      # and this step tells the thread so the denial isn't silent. The reason
+      # is one of a fixed set of static strings — never comment content.
+      - name: Post note that a secrets request was denied
+        if: needs.detect-image.outputs.secrets_denied != '' && needs.detect-image.outputs.target_repo != '' && needs.detect-image.outputs.issue_number != ''
+        continue-on-error: true
+        run: |
+          exec >> "$LOG_FILE" 2>&1
+          gh api "repos/$TARGET_REPO/issues/$ISSUE_NUMBER/comments" \
+            -f body="Note: the \`secrets=\` parameter was ignored ($REASON). The session runs without the requested secrets."
+        env:
+          GH_TOKEN: ${{ steps.token.outputs.token }}
+          TARGET_REPO: ${{ needs.detect-image.outputs.target_repo }}
+          ISSUE_NUMBER: ${{ needs.detect-image.outputs.issue_number }}
+          REASON: ${{ needs.detect-image.outputs.secrets_denied }}
+
       # Agents with a `prompt_file` get it fetched here (pinned ref when the
       # file gives one, else the default branch; the resolved sha is logged)
       # with a separate read-only token for just that repo, since prompt_repos
@@ -515,6 +536,27 @@ jobs:
           fi
         env:
           CODEX_AUTH_JSON: ${{ secrets.CODEX_AUTH_JSON }}
+
+      # Owner-requested secrets (issue #345). Reaching this step means
+      # resolve-agent.js already verified the comment author is the configured
+      # human owner by numeric account id (authorizeSecrets) — the `secrets`
+      # output is empty otherwise. `toJSON(secrets)` exposes the repo/org
+      # secrets to this trusted root step only (same trust level as the
+      # APP_PRIVATE_KEY steps above); the script copies exactly the requested
+      # names into /tmp/agent-secrets.env (0600; chowned to dev and sourced by
+      # run_as_dev.sh below) and /tmp/agent-secrets.values.json (0600,
+      # root-only; read back by manage-run-log.js to redact the values from
+      # the persisted run log). Values are never printed — names only.
+      - name: Prepare owner-requested secrets
+        if: needs.detect-image.outputs.secrets != ''
+        run: |
+          exec >> "$LOG_FILE" 2>&1
+          node scripts/prepare-agent-secrets.js
+        env:
+          REQUESTED_SECRETS: ${{ needs.detect-image.outputs.secrets }}
+          SECRETS_CONTEXT: ${{ toJSON(secrets) }}
+          OUT_FILE: /tmp/agent-secrets.env
+          VALUES_FILE: /tmp/agent-secrets.values.json
 
       - name: Run agent (fresh session per trigger, as non-root user)
         working-directory: target
@@ -695,6 +737,10 @@ jobs:
               "set -e",
               "export HOME=\"/home/dev\"",
               "export AGENT_ACTIONS_FILE=\"" + (process.env.AGENT_ACTIONS_FILE || "/tmp/agent-actions.jsonl") + "\"",
+              // Owner-requested secrets (issue #345): written by the "Prepare
+              // owner-requested secrets" step as export lines; absent on runs
+              // without an authorized secrets= request.
+              "if [ -f /tmp/agent-secrets.env ]; then . /tmp/agent-secrets.env; fi",
               "cd \"$TARGET_DIR\"",
               "git config --global --add safe.directory \"$TARGET_DIR\"",
               "git config user.name \"the-intern-bot[bot]\"",
@@ -721,6 +767,9 @@ jobs:
             fs.writeFileSync("/tmp/run_as_dev.sh", script, { mode: 0o755 });
           '
           chown dev:dev /tmp/run_as_dev.sh /tmp/extract-result.js /tmp/normalize-codex-result.js
+          # The values.json companion stays root-owned 0600 on purpose: only
+          # manage-run-log.js (root) needs it, for log redaction.
+          if [ -f /tmp/agent-secrets.env ]; then chown dev:dev /tmp/agent-secrets.env; fi
 
           # Authenticate the dev user's gh/git credential store once with the
           # token minted above (issue #145) — separate from GH_TOKEN/GITHUB_TOKEN,
@@ -757,6 +806,7 @@ jobs:
             wait "$REFRESHER_PID" 2>/dev/null || true
           fi
           trap - EXIT
+          rm -f /tmp/agent-secrets.env
 
           # the agent's own gh calls are how it normally reports back; if the session
           # crashed or produced nothing usable, that never happens, so detect that
@@ -888,6 +938,9 @@ jobs:
           # Lets manage-run-log.js authenticate to the-intern-data (issue
           # #124), same pattern as manage-summaries.js/manage-workspace-backup.js.
           DATA_REPO_TOKEN: ${{ secrets.DATA_REPO_TOKEN }}
+          # Owner-injected secret values (issue #345) get redacted from the
+          # log before it is persisted; absent on runs without secrets.
+          SECRET_VALUES_FILE: /tmp/agent-secrets.values.json
 
   # Fires the callback requested through dispatch_agent, whatever happened
   # (success, failure, cancelled) so the caller's UI never stays "in progress".
