@@ -77,8 +77,8 @@ jobs:
     env:
       # Every `run:` step below redirects its own stdout/stderr into this file
       # instead of streaming to the public Actions log (issue #224); the
-      # "Upload run log on failure" step at the end of the job is the only
-      # thing that ever reads it back out, and only when the job failed.
+      # "Upload run log" step at the end of the job is the only
+      # thing that ever reads it back out, and to private the-intern-data (#335).
       LOG_FILE: /tmp/run.log
     steps:
       - name: Checkout agent-infra
@@ -243,15 +243,16 @@ jobs:
 
       # Pushes whatever accumulated in $LOG_FILE (issue #224) to the-intern-data
       # (private) so a post-mortem is possible after the public log was silenced
-      # above — only runs when something in this job actually failed.
-      - name: Upload run log on failure
-        if: failure()
+      # above — runs on success, failure and cancel.
+      - name: Upload run log
+        if: always()
         continue-on-error: true
         run: |
           exec >> "$LOG_FILE" 2>&1
           node "$GITHUB_WORKSPACE/scripts/manage-run-log.js"
         env:
-          RUN_LOG_PREFIX: security-researcher/${{ needs.resolve.outputs.target_repo }}
+          RUN_LOG_TARGET: security-researcher
+          RUN_LOG_STATUS: ${{ job.status }}
           DATA_REPO_TOKEN: ${{ secrets.DATA_REPO_TOKEN }}
 
   notify-failure:
