@@ -29,7 +29,7 @@ node scripts/validate-agentic.js --explain event.json # dry-run: which agent, ac
 | `ci_failure` | A check suite failed on a PR whose author is in `pr_authors` (the worker; no per-commit dedup — loops are bounded by a per-PR attempts cap and `max_runs_per_hour`; `skip_preexisting` = not when every failing check already fails on the base). With `branches: [default]` it instead routes PR-less failures on the default branch, gated by the commit's author/committer in `pr_authors`; `skip_preexisting` compares with the previous commit, and `max_consecutive` (default 3) caps auto-fix dispatches until a green run. | `dispatcher.yml` (`ci_failure` dispatch) |
 | `merge_conflict` | A default-branch push (worker) or the nightly crawl's sweep left a PR by a `pr_authors` author `dirty`. | `dispatcher.yml` (`merge_conflict` dispatch) |
 | `review` | A review by one of `reviewers` (CodeRabbit) was `submitted` (`actions`) on a PR by a `pr_authors` author. | `dispatcher.yml` (`coderabbit_review` dispatch) |
-| `schedule` | A cron; the agent has `job:` instead of a prompt (see below). | its own workflow |
+| `schedule` | A cron; the agent runs either a `job:` script or, with `prompt`/`prompt_file`, a full LLM session (see below). | its own workflow |
 
 The three system triggers have no human text: the agent's `request` template is
 the "New request:" (only `$trigger.<kind>.*` structural fields and `$repo` /
@@ -50,6 +50,34 @@ old name, e.g. `MAX_REVIEWS`, still overrides). GitHub Actions needs the cron,
 workflow file, so `scripts/__tests__/schedule-sync.test.js` fails CI when a
 scheduled workflow drifts from its agent (cron, concurrency, timeouts, and any
 secret used but not declared or declared but unused).
+
+### Scheduled LLM agents
+
+A `schedule` agent without `job:` is a full LLM session (the usual
+`prompt`/`prompt_file`, `prompt_append`, `backend`/`model`/`effort`, `timeout`
+and an optional `request` apply). Because nobody watches a cron run, its reach
+is locked down harder than event-triggered agents: `access` may never use
+`'*'`, only declared `repos:` aliases or `$trigger.schedule.project`, and that
+pick is always `scope: read` (the validator rejects anything wider).
+
+`trigger.schedule.projects` lists the `repos:` aliases the run picks its target
+from — statelessly: a hash of the date indexes the list, so re-runs on the same
+day pick the same project and no KV state is involved. The pick is exposed as
+`$trigger.schedule.project` (alias) and `$repo` (owner/repo) for `access`,
+`prompt` and `request`. The runner workflow names its agent via the
+`SCHEDULE_AGENT` env of `scripts/resolve-agent.js`; a manual
+`workflow_dispatch` is a dry-run of the same trigger, and its `project` input
+(alias or owner/repo, still only from the list) overrides the daily pick.
+
+`security_researcher` (`security-researcher.yml`, daily at 05:30 UTC) is the
+first of these: it audits the picked project in depth
+(`instructions/security-researcher.md`) and sends its single best finding — or
+an honest "nothing found" — to the admin Telegram chat
+(`scripts/send-telegram.js`). Its token is minted with explicit read-only
+permissions, so the session cannot push, comment or open issues/PRs anywhere;
+Telegram is its only output channel, and the workflow fails (and pings) if no
+message was sent. Onboarding another project = adding its alias to `repos:`
+and to the agent's `projects` list (the app must be installed on it).
 
 
 Params (`key=value`) are only recognised when declared: a leading run after

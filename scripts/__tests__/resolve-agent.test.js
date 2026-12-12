@@ -269,6 +269,38 @@ describe('telegram trigger (telegram_message)', () => {
   });
 });
 
+describe('schedule trigger (security_researcher)', () => {
+  const env = { SCHEDULE_AGENT: 'security_researcher', SCHEDULE_DATE: '2026-12-12' };
+
+  it('resolves the daily pick: one repo, read-only, request names it, 90m timeout', () => {
+    const { outputs, text, githubOutput } = run('schedule', { schedule: '30 5 * * *' }, env);
+    const access = JSON.parse(outputs.access);
+    expect(access).toHaveLength(1);
+    expect(access[0].scope).toBe('read');
+    expect(access[0].repo).toMatch(/^TheDeepestSpace\//);
+    expect(outputs).toMatchObject({
+      agent: 'security_researcher', target_repo: access[0].repo, issue_number: '', event_type: 'schedule',
+      backend: 'claude', timeout_minutes: 90, prompt_repo: INTERN, prompt_path: 'instructions/security-researcher.md',
+    });
+    expect(text).toContain(`Repository to audit today: ${access[0].repo}.`);
+    expect(githubOutput).toContain('agent=security_researcher');
+    // Same date, same pick (stateless re-runs).
+    expect(run('schedule', { schedule: '30 5 * * *' }, env).outputs.target_repo).toBe(outputs.target_repo);
+  });
+
+  it('honors a project override on workflow_dispatch, refusing unlisted ones', () => {
+    const { outputs } = run('workflow_dispatch', { inputs: { project: 'calculator' } }, { SCHEDULE_AGENT: 'security_researcher' });
+    expect(outputs.target_repo).toBe('TheDeepestSpace/calculator');
+    expect(JSON.parse(outputs.access)).toEqual([{ repo: 'TheDeepestSpace/calculator', scope: 'read' }]);
+    expect(() => run('schedule', { schedule: '30 5 * * *' }, { ...env, SCHEDULE_PROJECT: 'TheDeepestSpace/the-intern-data' }))
+      .toThrow(/not in trigger.schedule.projects/);
+  });
+
+  it('fails closed on a schedule event that names no agent', () => {
+    expect(() => run('schedule', { schedule: '30 5 * * *' })).toThrow(/SCHEDULE_AGENT/);
+  });
+});
+
 describe('resolve()', () => {
   it('rejects unsupported events', () => {
     expect(() => resolve({ GITHUB_EVENT_NAME: 'push' })).toThrow(/unsupported event/);

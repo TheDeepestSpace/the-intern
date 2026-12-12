@@ -16,6 +16,7 @@ const WORKFLOWS = {
   cleanup_data_branches: 'cleanup-data-branches.yml',
   update_model_list: 'update-model-list.yml',
   usage_limit_poller: 'usage-limit-poller.yml',
+  security_researcher: 'security-researcher.yml',
 };
 const spec = loadSpecFile();
 const scheduled = Object.entries(spec.agents).filter(([, a]) => a.trigger.schedule);

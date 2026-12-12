@@ -133,6 +133,11 @@ function triggerContext(kind, def, values) {
       // validated against the top-level `dispatch` allowlist (matchAgent).
       t = { ...base, issue_number: ph('issue_number') };
       break;
+    case 'schedule':
+      // A schedule with `projects` picks one per run (matchAgent): `project`
+      // is the picked alias, `repo` its owner/repo. Job agents get no vars.
+      t = def.projects ? { repo: ph('repo'), project: ph('project') } : {};
+      break;
     case 'manual': {
       const parameters = {};
       for (const p of Object.keys(def.parameters || {})) parameters[p] = v ? (v.parameters || {})[p] : true;
@@ -168,7 +173,7 @@ function lookup(ctx, dotted) {
 // Vars allowed inside `access`: only trusted trigger fields (repo, branch
 // captures, typed manual parameters) — never free-form comment params or text.
 function trustedForAccess(dotted) {
-  return /^(repo|trigger\.(comment|commit|pull_request|issue|ci_failure|merge_conflict|review)\.repo|trigger\.commit\.matcher\.[a-z_]\w*|trigger\.manual\.parameters\.[a-z_]\w*)$/i.test(dotted);
+  return /^(repo|trigger\.(comment|commit|pull_request|issue|ci_failure|merge_conflict|review)\.repo|trigger\.commit\.matcher\.[a-z_]\w*|trigger\.manual\.parameters\.[a-z_]\w*|trigger\.schedule\.project)$/i.test(dotted);
 }
 
 // Vars allowed as a prompt_file `ref`: the pushed commit/branch of a commit
@@ -306,9 +311,21 @@ function validateTrigger(name, trigger, spec, errors) {
       break;
     }
     case 'schedule':
-      unknownKeys(def, ['cron'], w, errors);
+      unknownKeys(def, ['cron', 'projects'], w, errors);
       if (typeof def.cron !== 'string' || def.cron.trim().split(/\s+/).length !== 5) {
         errors.push(`${w}.cron: 5-field cron expression required`);
+      }
+      // `projects`: the explicit list a scheduled LLM agent picks its target
+      // from (one per run, stateless). Default-deny: every entry must be a
+      // declared `repos:` alias, so free text can never widen the pick.
+      if (def.projects !== undefined) {
+        if (!Array.isArray(def.projects) || !def.projects.length || !def.projects.every(p => typeof p === 'string')) {
+          errors.push(`${w}.projects: non-empty list of repo aliases required`);
+        } else {
+          for (const p of def.projects) {
+            if (!(p in spec.repos)) errors.push(`${w}.projects: undefined repo alias '${p}' (projects are picked from 'repos:')`);
+          }
+        }
       }
       break;
     case 'telegram':
@@ -384,7 +401,9 @@ function validateAgent(name, agent, spec, errors) {
     errors.push(`${where}.secrets: must be a list of secret names`);
   }
 
-  // job (scheduled non-LLM work) vs prompt (an LLM session)
+  // job (scheduled non-LLM work) vs prompt (an LLM session). A schedule
+  // trigger runs either one: `job:` names a script from JOBS, otherwise the
+  // usual prompt|prompt_file rules below make it an LLM session.
   const isJob = agent.job !== undefined;
   if (isJob) {
     if (kind !== 'schedule') errors.push(`${where}.job: only valid with a schedule trigger`);
@@ -392,8 +411,27 @@ function validateAgent(name, agent, spec, errors) {
     for (const k of ['prompt', 'prompt_file', 'prompt_append', 'request', 'actions']) {
       if (agent[k] !== undefined) errors.push(`${where}.${k}: not allowed on a job agent`);
     }
-  } else if (kind === 'schedule') {
-    errors.push(`${where}.job: required for a schedule trigger`);
+    if (kind === 'schedule' && tdef.projects !== undefined) {
+      errors.push(`${where}.trigger.schedule.projects: only valid on a scheduled LLM agent (jobs take no pick)`);
+    }
+  }
+  // Scheduled LLM sessions run with nobody watching, so their reach is locked
+  // down harder than event-triggered agents: never '*', only declared `repos:`
+  // aliases or the trigger's own picked project ($trigger.schedule.project),
+  // and the pick itself is always read-only (the daily audit must not be able
+  // to push to or comment on an arbitrary listed repo).
+  if (kind === 'schedule' && !isJob && isObj(agent.access) && Array.isArray(agent.access.repos)) {
+    agent.access.repos.forEach((r, i) => {
+      if (!isObj(r) || typeof r.name !== 'string') return;
+      const w = `${where}.access.repos[${i}]`;
+      if (r.name === ALL_REPOS) errors.push(`${w}.name: '*' is not allowed on a schedule agent`);
+      else if (!isVar(r.name) && !(r.name in spec.repos)) {
+        errors.push(`${w}.name: a schedule agent may only reach aliases declared in 'repos:' (got '${r.name}')`);
+      }
+      if (isVar(r.name) && r.scope !== 'read') {
+        errors.push(`${w}.scope: the scheduled pick '${r.name}' must be read-only`);
+      }
+    });
   }
   if (agent.concurrency !== undefined) {
     if (kind !== 'schedule') errors.push(`${where}.concurrency: only valid with a schedule trigger`);
@@ -411,12 +449,13 @@ function validateAgent(name, agent, spec, errors) {
   if (SYSTEM_FIELDS[kind]) {
     if (typeof agent.request !== 'string' || !agent.request.trim()) errors.push(`${where}.request: required for a ${kind} trigger`);
     else checkVars(agent.request, ctx, [], `${where}.request`, errors);
-  } else if (agent.request !== undefined && !isJob && kind === 'manual') {
-    // Optional for manual agents: spells out the facts of a run that carries no free text.
+  } else if (agent.request !== undefined && !isJob && (kind === 'manual' || kind === 'schedule')) {
+    // Optional for manual and scheduled LLM agents: spells out the facts of a
+    // run that carries no free text (e.g. the picked project).
     if (typeof agent.request !== 'string' || !agent.request.trim()) errors.push(`${where}.request: must be a non-empty string`);
     else checkVars(agent.request, ctx, [], `${where}.request`, errors);
   } else if (agent.request !== undefined && !isJob) {
-    errors.push(`${where}.request: only valid with a ${Object.keys(SYSTEM_FIELDS).join('|')}|manual trigger`);
+    errors.push(`${where}.request: only valid with a ${Object.keys(SYSTEM_FIELDS).join('|')}|manual|schedule trigger`);
   }
 
   // prompt
@@ -903,6 +942,13 @@ function matchRelays(spec, event) {
 
 const toRepo = (spec, ref) => spec.repos[ref] || ref;
 const lc = s => String(s || '').toLowerCase();
+// Deterministic 32-bit string hash (schedule project pick) — stability across
+// runs matters, cryptographic strength does not.
+function hashString(s) {
+  let h = 0;
+  for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) >>> 0;
+  return h;
+}
 const authorList = a => (a === undefined ? null : [].concat(a).map(lc));
 const botLogin = spec => `${spec.bot}[bot]`;
 
@@ -1059,7 +1105,23 @@ function matchAgent(spec, name, event) {
     const r = normalizeDispatch(spec, event);
     return r.error ? { error: r.error } : { kind, values: r.values };
   }
-  if (kind === 'schedule') return event.agent === name ? { kind, values: {} } : null;
+  if (kind === 'schedule') {
+    if (event.agent !== name) return null;
+    if (!def.projects) return { kind, values: {} };
+    let alias;
+    if (event.project) {
+      // Explicit override (manual dry-run): still only a listed project, given
+      // as its alias or its owner/repo.
+      alias = def.projects.find(p => lc(p) === lc(event.project) || lc(toRepo(spec, p)) === lc(event.project));
+      if (!alias) return { error: `project '${event.project}' is not in trigger.schedule.projects` };
+    } else {
+      // Stateless daily pick: a hash of the date (plus the agent name, so two
+      // picking agents don't move in lockstep) indexes the list. No KV state;
+      // re-runs on the same day pick the same project.
+      alias = def.projects[hashString(`${event.date || ''}:${name}`) % def.projects.length];
+    }
+    return { kind, values: { repo: toRepo(spec, alias), project: alias } };
+  }
   if (kind === 'manual') {
     if (event.agent !== name) return null;
     const parameters = event.parameters || {};
