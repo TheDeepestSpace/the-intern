@@ -34,12 +34,26 @@ async function mintToken(env = process.env) {
     throw new Error('ACCESS (the resolved agentic.yaml access list) is required to refresh the installation token');
   }
 
+  // PERMISSIONS (optional, JSON) mirrors mint-installation-token.js: a caller
+  // that minted the initial token with explicit permissions (e.g. the
+  // security researcher's contents-read-only token) must get the same ones on
+  // every refresh, not the wider set derived from ACCESS.
+  let permissions;
+  if (env.PERMISSIONS) {
+    try {
+      permissions = JSON.parse(env.PERMISSIONS);
+    } catch (e) {
+      throw new Error(`Invalid PERMISSIONS: not valid JSON (${e.message})`);
+    }
+  }
+
   return getInstallationToken({
     appId,
     privateKey,
     installationId: env.INSTALLATION_ID,
     targetRepo: env.TARGET_REPO,
     access,
+    permissions,
   });
 }
 

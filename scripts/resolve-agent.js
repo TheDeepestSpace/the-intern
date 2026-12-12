@@ -38,6 +38,22 @@ function buildEvent(spec, env) {
   const eventType = raw.action || raw.event_type || '';
   const cp = raw.client_payload || {};
 
+  // Scheduled LLM agents: a cron payload names nothing, so the workflow names
+  // its own agent (SCHEDULE_AGENT, a literal in the workflow file). A manual
+  // workflow_dispatch of the same workflow is a dry-run of the same trigger;
+  // SCHEDULE_PROJECT (the workflow's `project` input) overrides the daily pick,
+  // and must still be one of the agent's listed projects.
+  if (env.SCHEDULE_AGENT && (eventName === 'schedule' || eventName === 'workflow_dispatch')) {
+    const event = {
+      kind: 'schedule',
+      agent: env.SCHEDULE_AGENT,
+      date: env.SCHEDULE_DATE || new Date().toISOString().slice(0, 10),
+      project: env.SCHEDULE_PROJECT || (raw.inputs || {}).project || '',
+    };
+    return { event, expectedAgent: env.SCHEDULE_AGENT, shape: null };
+  }
+  if (eventName === 'schedule') throw new Error('schedule events need SCHEDULE_AGENT (the workflow must name its agent)');
+
   if (eventName === 'workflow_dispatch') {
     const inputs = raw.inputs || {};
     // Generic dispatch_agent entrypoint: one JSON input, validated against the
@@ -124,6 +140,7 @@ function requestText(resolved, event) {
     const params = Object.entries(event.parameters || {}).map(([k, v]) => `${k}=${v}`).join(', ');
     return `Manual run of agent ${resolved.agent}${params ? ` with parameters: ${params}` : ''}.`;
   }
+  if (event.kind === 'schedule') return `Scheduled run of agent ${resolved.agent}.`;
   return '';
 }
 
@@ -163,7 +180,7 @@ function resolve(env = process.env) {
     spec_repos: spec.repos,
     match: hit.match,
     event_kind: event.kind,
-    event_type: env.GITHUB_EVENT_NAME === 'workflow_dispatch' ? (event.kind === 'manual' ? 'manual' : 'workflow_dispatch') : (readEvent(env).action || readEvent(env).event_type || ''),
+    event_type: event.kind === 'schedule' ? 'schedule' : env.GITHUB_EVENT_NAME === 'workflow_dispatch' ? (event.kind === 'manual' ? 'manual' : 'workflow_dispatch') : (readEvent(env).action || readEvent(env).event_type || ''),
     comment_id: event.comment_id !== undefined ? String(event.comment_id) : (shape?.comment_id || ''),
     installation_id: shape?.installation_id || '',
     target_repo: targetRepo,

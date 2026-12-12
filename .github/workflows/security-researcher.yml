@@ -1,0 +1,267 @@
+# GENERATED FILE — DO NOT EDIT.
+# Source: agentic.yaml agent `security_researcher` + scripts/templates/scheduled-llm-session.yml
+# Regenerate with: node scripts/generate-schedule-workflows.js
+
+name: security researcher
+
+# Scheduled LLM session for agentic.yaml agent `security_researcher`. If the agent
+# has `projects`, one is picked statelessly by a date hash. The session's only
+# output channel is Telegram. Read-only by construction: the token is minted
+# with explicit read permissions, so the session cannot push, comment or open
+# issues/PRs.
+on:
+  schedule:
+    - cron: '30 5 * * *'
+  workflow_dispatch:
+    inputs:
+      project:
+        description: "Project to use instead of the scheduled pick (a repos: alias or owner/repo from the agent's projects list)"
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  resolve:
+    runs-on: ubuntu-latest
+    # Everything comes from agentic.yaml's `security_researcher` agent via
+    # resolve-agent.js (fail closed: invalid file or no match = no run). The
+    # project pick happens there too, so this job's outputs already name the
+    # one repo the session may read.
+    outputs:
+      target_repo: ${{ steps.parse.outputs.target_repo }}
+      backend: ${{ steps.parse.outputs.backend }}
+      model: ${{ steps.parse.outputs.model }}
+      effort: ${{ steps.parse.outputs.effort }}
+      access: ${{ steps.parse.outputs.access }}
+      prompt_repo: ${{ steps.parse.outputs.prompt_repo }}
+      prompt_ref: ${{ steps.parse.outputs.prompt_ref }}
+      prompt_path: ${{ steps.parse.outputs.prompt_path }}
+    steps:
+      - name: Checkout agent-infra
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install script dependencies
+        run: npm ci --omit=dev --include=prod --no-audit --no-fund
+
+      - name: Resolve agent from agentic.yaml
+        id: parse
+        run: node scripts/resolve-agent.js
+        env:
+          SCHEDULE_AGENT: security_researcher
+          SCHEDULE_PROJECT: ${{ github.event.inputs.project }}
+
+  research:
+    needs: resolve
+    runs-on: ubuntu-latest
+    # The agent's `timeout` from agentic.yaml (literal — GitHub Actions can't
+    # take it from an expression at job level for a scheduled run; the
+    # schedule-sync test keeps it honest).
+    timeout-minutes: 90
+    concurrency:
+      group: security-researcher
+      cancel-in-progress: false
+    container:
+      image: ghcr.io/thedeepestspace/the-intern-dev:latest
+      options: --user root
+    env:
+      # Every `run:` step below redirects its own stdout/stderr into this file
+      # instead of streaming to the public Actions log (issue #224); the
+      # "Upload run log on failure" step at the end of the job is the only
+      # thing that ever reads it back out, and only when the job failed.
+      LOG_FILE: /tmp/run.log
+    steps:
+      - name: Checkout agent-infra
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Re-resolves the same trigger (rather than passing the request text
+      # through a job output) and writes it straight to files — same issue
+      # #226 pattern as telegram-session.yml.
+      - name: Write request text and resolved agent to files
+        run: |
+          exec >> "$LOG_FILE" 2>&1
+          npm ci --omit=dev --include=prod --no-audit --no-fund
+          node scripts/resolve-agent.js
+        env:
+          SCHEDULE_AGENT: security_researcher
+          SCHEDULE_PROJECT: ${{ github.event.inputs.project }}
+          CLEAN_PROMPT_FILE: clean_prompt.txt
+          AGENT_FILE: agent.json
+
+      # Scoped to exactly the one picked repo (ACCESS), with explicit
+      # read-only permissions: unlike the derived `scope: read` set (which
+      # keeps issues/PRs writable so issue agents can report back), this
+      # session's only output channel is Telegram, so the token gets no write
+      # permission of any kind.
+      - name: Mint read-only installation token for the picked repo
+        id: token
+        run: |
+          exec >> "$LOG_FILE" 2>&1
+          node scripts/mint-installation-token.js
+        env:
+          APP_ID: ${{ secrets.APP_ID }}
+          APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
+          TARGET_REPO: ${{ needs.resolve.outputs.target_repo }}
+          ACCESS: ${{ needs.resolve.outputs.access }}
+          PERMISSIONS: '{"contents":"read","metadata":"read","issues":"read","pull_requests":"read","actions":"read"}'
+
+      - name: Mint read-only token for the prompt file repo
+        id: prompt_token
+        run: |
+          exec >> "$LOG_FILE" 2>&1
+          node scripts/mint-installation-token.js
+        env:
+          APP_ID: ${{ secrets.APP_ID }}
+          APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
+          ACCESS: '[{"repo":"${{ needs.resolve.outputs.prompt_repo }}","scope":"read"}]'
+          PERMISSIONS: '{"contents":"read","metadata":"read"}'
+
+      - name: Fetch prompt file
+        run: |
+          exec >> "$LOG_FILE" 2>&1
+          node scripts/fetch-prompt-file.js
+        env:
+          GH_TOKEN: ${{ steps.prompt_token.outputs.token }}
+          PROMPT_REPO: ${{ needs.resolve.outputs.prompt_repo }}
+          PROMPT_REF: ${{ needs.resolve.outputs.prompt_ref }}
+          PROMPT_PATH: ${{ needs.resolve.outputs.prompt_path }}
+          OUT_FILE: prompt_file.txt
+
+      - name: Checkout the picked repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ needs.resolve.outputs.target_repo }}
+          token: ${{ steps.token.outputs.token }}
+          fetch-depth: 0
+          path: target
+
+      - name: Run security researcher session (as non-root user)
+        working-directory: target
+        env:
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          CHAT_ID: ${{ secrets.TG_ADMIN_CHAT_ID }}
+          GH_TOKEN: ${{ steps.token.outputs.token }}
+          # Let the background token refresher re-mint with the same ACCESS and
+          # the same explicit read-only PERMISSIONS the initial mint used, once
+          # the token expires past GitHub's fixed 1hr cap (issue #145).
+          APP_ID: ${{ secrets.APP_ID }}
+          APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
+          TARGET_REPO: ${{ needs.resolve.outputs.target_repo }}
+          ACCESS: ${{ needs.resolve.outputs.access }}
+          PERMISSIONS: '{"contents":"read","metadata":"read","issues":"read","pull_requests":"read","actions":"read"}'
+          MODEL: ${{ needs.resolve.outputs.model }}
+          EFFORT: ${{ needs.resolve.outputs.effort }}
+        run: |
+          exec >> "$LOG_FILE" 2>&1
+          export TARGET_DIR="$(pwd)"
+
+          # Prompt = the fetched prompt_file + snippets from agentic.yaml, the
+          # token's access line, then "New request:" + the request text (the
+          # picked repo). Assembled in the trusted root context; it reaches the
+          # agent only through /tmp/prompt.txt.
+          node -e '
+            const fs = require("fs");
+            const agent = JSON.parse(fs.readFileSync("../agent.json", "utf8"));
+            let instructions = agent.prompt || "";
+            if (agent.prompt_file) instructions = fs.readFileSync("../prompt_file.txt", "utf8");
+            for (const snippet of agent.prompt_append || []) instructions += `\n\n${snippet}`;
+            const access = (agent.access || []).map((a) => `${a.repo} (${a.scope})`).join(", ");
+            const accessLine = `Repositories your token can access: ${access}. The token is read-only (it cannot push, comment, or open issues/PRs). Anything else is out of reach by design; do not try to widen it.`;
+            const request = fs.readFileSync("../clean_prompt.txt", "utf8").trim();
+            fs.writeFileSync("/tmp/prompt.txt", `${instructions}\n\n${accessLine}\n\nNew request:\n${request}`);
+          '
+
+          id -u dev >/dev/null 2>&1 || (useradd -m -s /bin/bash dev && echo '%sudo ALL=(ALL) NOPASSWD:ALL' >> /etc/sudoers)
+          chown -R dev:dev "$TARGET_DIR" /home/dev /tmp/prompt.txt
+
+          # Reset the sentinel send-telegram.js writes on a successful send
+          # (issue #201) so the check below reflects this run only.
+          rm -f /tmp/telegram-sent
+
+          # Authenticate the dev user's gh/git credential store once with the
+          # read-only token, then keep it fresh via the background refresher
+          # (issue #145) — GH_TOKEN/GITHUB_TOKEN are stripped from the agent's
+          # own env below so its gh/git calls read this on-disk store.
+          if command -v gh >/dev/null 2>&1; then
+            INIT_TOKEN="$GH_TOKEN" env -u GH_TOKEN -u GITHUB_TOKEN su dev -c 'echo "$INIT_TOKEN" | gh auth login --with-token && gh auth setup-git'
+          fi
+
+          # Runs as this step's own (root) user, not as dev, so
+          # APP_ID/APP_PRIVATE_KEY never reach the agent's context.
+          node "$GITHUB_WORKSPACE/scripts/refresh-gh-token.js" &
+          REFRESHER_PID=$!
+          trap 'kill "$REFRESHER_PID" 2>/dev/null || true; wait "$REFRESHER_PID" 2>/dev/null || true' EXIT
+
+          env -u APP_ID -u APP_PRIVATE_KEY -u GH_TOKEN -u GITHUB_TOKEN su dev -c '
+            export HOME="/home/dev"
+            export CLAUDE_CODE_OAUTH_TOKEN="$CLAUDE_CODE_OAUTH_TOKEN"
+            export TG_BOT_TOKEN="$TG_BOT_TOKEN"
+            export CHAT_ID="$CHAT_ID"
+            cd "$TARGET_DIR"
+            git config --global --add safe.directory "$TARGET_DIR"
+            PROMPT="$(cat /tmp/prompt.txt)"
+            claude -p "$PROMPT" --append-system-prompt "This is a one-shot headless run: no later turn will ever re-invoke you. Any background or async tool result you need must be polled to completion within this same turn, or it and the original request are permanently lost." --disallowedTools "Monitor,ScheduleWakeup,CronCreate,CronList,CronDelete" --output-format json --dangerously-skip-permissions > /tmp/result.json 2>&1 || true
+          '
+
+          kill "$REFRESHER_PID" 2>/dev/null || true
+          wait "$REFRESHER_PID" 2>/dev/null || true
+          trap - EXIT
+
+          # The Telegram message is this agent's only output channel, so "no
+          # send happened" is a failure, not a quiet success. Mirror
+          # telegram-session.yml's safety net (issue #201): if the session
+          # computed an answer but never called send-telegram.js, send its
+          # final answer as a fallback; if it produced nothing usable, fail
+          # (notify-failure below then pings the admin).
+          IS_ERROR="$(jq -r 'if .is_error then "true" else "false" end' /tmp/result.json 2>/dev/null || echo true)"
+          RESULT_TEXT="$(jq -r '.result // empty' /tmp/result.json 2>/dev/null || true)"
+          if [ ! -f /tmp/telegram-sent ]; then
+            if [ "$IS_ERROR" = "false" ] && [ -n "$RESULT_TEXT" ]; then
+              echo "::warning::No Telegram send detected during the session; sending its final answer as a fallback."
+              MESSAGE_TEXT="$RESULT_TEXT" node "$GITHUB_WORKSPACE/scripts/send-telegram.js"
+            else
+              echo "::error::security researcher session failed and sent no Telegram report."
+              exit 1
+            fi
+          fi
+
+      # Pushes whatever accumulated in $LOG_FILE (issue #224) to the-intern-data
+      # (private) so a post-mortem is possible after the public log was silenced
+      # above — only runs when something in this job actually failed.
+      - name: Upload run log on failure
+        if: failure()
+        continue-on-error: true
+        run: |
+          exec >> "$LOG_FILE" 2>&1
+          node "$GITHUB_WORKSPACE/scripts/manage-run-log.js"
+        env:
+          RUN_LOG_PREFIX: security-researcher/${{ needs.resolve.outputs.target_repo }}
+          DATA_REPO_TOKEN: ${{ secrets.DATA_REPO_TOKEN }}
+
+  notify-failure:
+    needs: [resolve, research]
+    if: always() && (needs.resolve.result == 'failure' || needs.research.result == 'failure')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout agent-infra
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Notify maintainer via Telegram
+        run: node scripts/notify-failure.js
+        env:
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          TG_ADMIN_CHAT_ID: ${{ secrets.TG_ADMIN_CHAT_ID }}
+          REPO: ${{ github.repository }}
+          WORKFLOW_NAME: security researcher
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          TARGET_REPO: ${{ needs.resolve.outputs.target_repo }}
+          FAILED_JOBS: >-
+            ${{ needs.resolve.result == 'failure' && 'resolve' || '' }}
+            ${{ needs.research.result == 'failure' && 'research' || '' }}

@@ -141,12 +141,44 @@ describe('validation', () => {
 `;
     expect(errs(ok)).toEqual([]);
     expect(errs(ok.replace('job: cleanup-data-branches', 'job: rm-rf')).join()).toMatch(/job: must be one of/);
-    expect(errs(ok.replace('    job: cleanup-data-branches\n', '    prompt: hi\n')).join()).toMatch(/job: required for a schedule trigger/);
+    // A schedule agent without `job:` is an LLM session and needs the prompt
+    // rules (here: it has none of prompt|prompt_file but keeps job-only keys).
+    expect(errs(ok.replace('    job: cleanup-data-branches\n', '')).join()).toMatch(/prompt\|prompt_file/);
     expect(errs(ok + '    prompt: hi\n').join()).toMatch(/prompt: not allowed on a job agent/);
     expect(errs(ok.replace("'0 7 * * *'", "'0 7 *'")).join()).toMatch(/5-field cron/);
     expect(errs(ok.replace('{n: 3, flag: true}', '{n: [1]}')).join()).toMatch(/settings.n: must be a scalar/);
     expect(errs(`  a:\n    trigger: {manual: {}}\n    prompt: hi\n    job: update-model-list\n`).join()).toMatch(/job: only valid with a schedule trigger/);
     expect(errs(ok.replace('agents:', '') + `  k:\n    trigger: {schedule: {cron: '0 7 * * *'}}\n    job: update-model-list\n`).join()).toMatch(/ambiguous trigger/);
+    // A job takes no project pick.
+    expect(errs(ok.replace("{cron: '0 7 * * *'}", "{cron: '0 7 * * *', projects: [proj]}")).join()).toMatch(/projects: only valid on a scheduled LLM agent/);
+  });
+
+  it('validates scheduled LLM agents (prompt + projects pick, read-only)', () => {
+    const ok = `  s:
+    trigger:
+      schedule:
+        cron: '15 9 * * *'
+        projects: [proj, data]
+    access:
+      repos:
+        - { name: \$trigger.schedule.project, scope: read }
+    prompt: 'audit \$repo (picked: \$trigger.schedule.project)'
+    request: 'Repository to audit today: \$repo.'
+    concurrency: grp
+    secrets: [TG_BOT_TOKEN]
+`;
+    expect(errs(ok)).toEqual([]);
+    // Default-deny: every pickable project must be a declared alias.
+    expect(errs(ok.replace('[proj, data]', '[proj, ghost]')).join()).toMatch(/undefined repo alias 'ghost'/);
+    expect(errs(ok.replace('[proj, data]', '[]')).join()).toMatch(/projects: non-empty list/);
+    // The pick itself is always read-only, and a schedule agent never gets '*'
+    // or a repo outside `repos:`.
+    expect(errs(ok.replace('scope: read', 'scope: read/write')).join()).toMatch(/must be read-only/);
+    expect(errs(ok.replace('$trigger.schedule.project', "'*'")).join()).toMatch(/'\*' is not allowed on a schedule agent/);
+    expect(errs(ok.replace('$trigger.schedule.project', 'Acme/other')).join()).toMatch(/may only reach aliases declared in 'repos:'/);
+    // $trigger.schedule.project exists only when the trigger declares projects.
+    expect(errs(ok.replace('        projects: [proj, data]\n', '')).join()).toMatch(/unknown variable/);
+    expect(errs(ok.replace('$repo.', '$trigger.schedule.nope.')).join()).toMatch(/unknown variable/);
   });
 
   it('flags ambiguous triggers', () => {
@@ -243,6 +275,32 @@ describe('trigger matching and resolution', () => {
   it('reports ambiguity at runtime instead of guessing', () => {
     const s = loadSpec(`${BASE}  a:\n    trigger: {issue: {events: [opened]}}\n    prompt: hi\n  b:\n    trigger: {issue: {events: [opened]}}\n    prompt: hi\n`).spec;
     expect(explain(s, { kind: 'issue', repo: 'Acme/x', author: 'u', action: 'opened', number: 1 }).reason).toMatch(/ambiguous/);
+  });
+
+  it('picks a scheduled project deterministically from the date, read-only', () => {
+    const projects = spec.agents.security_researcher.trigger.schedule.projects;
+    const day = explain(spec, { kind: 'schedule', agent: 'security_researcher', date: '2026-12-12' });
+    expect(day.matched).toBe(true);
+    const alias = projects.find(p => spec.repos[p] === day.access[0].repo);
+    expect(alias).toBeDefined();
+    expect(day.access).toEqual([{ repo: spec.repos[alias], scope: 'read' }]);
+    expect(day.request).toContain(day.access[0].repo);
+    // Same date, same pick (stateless; re-runs audit the same repo).
+    expect(explain(spec, { kind: 'schedule', agent: 'security_researcher', date: '2026-12-12' }).access).toEqual(day.access);
+    expect(accessAllows(day, day.access[0].repo, 'write')).toBe(false);
+    expect(accessAllows(day, 'TheDeepestSpace/the-intern-data')).toBe(false);
+  });
+
+  it('takes a schedule project override only from the listed projects', () => {
+    const byAlias = explain(spec, { kind: 'schedule', agent: 'security_researcher', project: 'calculator' });
+    expect(byAlias.access).toEqual([{ repo: 'TheDeepestSpace/calculator', scope: 'read' }]);
+    const byRepo = explain(spec, { kind: 'schedule', agent: 'security_researcher', project: 'TheDeepestSpace/calculator' });
+    expect(byRepo.access).toEqual(byAlias.access);
+    const bad = explain(spec, { kind: 'schedule', agent: 'security_researcher', project: 'TheDeepestSpace/the-intern-data' });
+    expect(bad.matched).toBe(false);
+    expect(bad.reason).toMatch(/not in trigger.schedule.projects/);
+    // Job agents keep matching with no pick.
+    expect(explain(spec, { kind: 'schedule', agent: 'nightly_crawl', date: '2026-12-12' }).matched).toBe(true);
   });
 
   it('applies pr/issue label filters and agent overrides of defaults', () => {
