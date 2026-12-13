@@ -57,8 +57,18 @@ function prepare(env = process.env) {
     values[name] = v;
     injected.push(name);
   }
-  fs.writeFileSync(outFile, lines.length ? `${lines.join('\n')}\n` : '', { mode: 0o600 });
-  fs.writeFileSync(valuesFile, JSON.stringify(values), { mode: 0o600 });
+  // Exclusive create: unlink any pre-existing path (dev may have planted a
+  // file or symlink in /tmp), then 'wx' fails rather than writing through one.
+  for (const [f, data] of [[outFile, lines.length ? `${lines.join('\n')}\n` : ''], [valuesFile, JSON.stringify(values)]]) {
+    fs.rmSync(f, { force: true });
+    fs.writeFileSync(f, data, { mode: 0o600, flag: 'wx' });
+  }
+  // Record only the names actually injected for the prompt (assemble-prompt.js).
+  if (env.AGENT_FILE && fs.existsSync(env.AGENT_FILE)) {
+    const agent = JSON.parse(fs.readFileSync(env.AGENT_FILE, 'utf8'));
+    agent.injected_secrets = injected;
+    fs.writeFileSync(env.AGENT_FILE, JSON.stringify(agent));
+  }
   if (injected.length) console.log(`Prepared secrets for the agent session: ${injected.join(', ')}`);
   if (missing.length) console.warn(`::warning::Requested secrets not present in this repository/org: ${missing.join(', ')}`);
   return { injected, missing };

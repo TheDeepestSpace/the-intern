@@ -148,8 +148,14 @@ describe('manage-run-log', () => {
       expect(out).toContain('token *** used');
     });
 
-    it('skips fragments shorter than 4 characters so a tiny value cannot shred the log', () => {
-      expect(redactSecretValues('a ok b', { X: 'ok' })).toBe('a ok b');
+    it('masks complete short values but not short lines of a multiline value', () => {
+      expect(redactSecretValues('a 739 b', { X: '739' })).toBe('a *** b');
+      expect(redactSecretValues('a ok b', { X: 'ok\nlonger-line' })).toBe('a ok b');
+    });
+
+    it('masks longer values first so a shorter overlapping one cannot leave a suffix', () => {
+      const vals = { A: 'flyv1', B: 'flyv1-sensitive-suffix' };
+      expect(redactSecretValues('x flyv1-sensitive-suffix y', vals)).toBe('x *** y');
     });
 
     it('saveRunLog redacts injected secret values before persisting', async () => {

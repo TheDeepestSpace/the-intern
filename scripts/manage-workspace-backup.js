@@ -16,7 +16,7 @@ const os = require('os');
 const path = require('path');
 const { execSync, execFileSync } = require('child_process');
 const { resolveDataRepoRemoteUrl, redactUrl } = require('./data-repo-remote.js');
-const { redactSecrets } = require('./manage-run-log.js');
+const { redactSecrets, redactSecretValues } = require('./manage-run-log.js');
 
 const DIFF_FILE = 'diff.patch';
 const COMMITS_FILE = 'commits.patch';
@@ -369,7 +369,8 @@ function copyTranscriptTruncated(srcPath, destPath, maxLines = TRANSCRIPT_MAX_LI
   if (start > 0) lines.shift();
   const tail = lines.length > maxLines ? lines.slice(-maxLines) : lines;
   const secretValues = loadSecretValues();
-  const content = secretValues ? redactSecrets(tail.join('\n'), secretValues) : tail.join('\n');
+  const text = tail.join('\n');
+  const content = secretValues ? redactSecretValues(redactSecrets(text, {}), secretValues) : text;
   fs.writeFileSync(destPath, content);
 }
 

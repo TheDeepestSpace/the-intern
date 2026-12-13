@@ -45,7 +45,9 @@ const BACKEND_KEYWORDS = ['claude', 'codex', 'agy'];
 // authorizeSecrets passes (the comment author is the configured human owner,
 // compared by numeric account id).
 const SECRETS_PARAM = 'secrets';
-const SECRET_NAME_RE = /^[A-Z][A-Z0-9_]*$/;
+// Actions secret names are case-insensitive and may start with an underscore;
+// requested names are normalized to uppercase before this check.
+const SECRET_NAME_RE = /^[A-Z_][A-Z0-9_]*$/;
 const MAX_SECRET_NAMES = 20;
 // GITHUB_TOKEN is the workflow's own token, not a repo/org secret; the run
 // deliberately keeps it out of the agent session (issue #145).
@@ -1587,7 +1589,7 @@ function systemActors(spec, kind, field) {
 // and for echoing back in a public note.
 function authorizeSecrets(spec, event, raw) {
   const deny = reason => ({ names: [], denied: reason });
-  const names = [...new Set(String(raw || '').split(',').map(s => s.trim()).filter(Boolean))];
+  const names = [...new Set(String(raw || '').split(',').map(s => s.trim().toUpperCase()).filter(Boolean))];
   if (!names.length) return deny('no secret names were given');
   if (names.length > MAX_SECRET_NAMES) return deny(`more than ${MAX_SECRET_NAMES} secret names were requested`);
   for (const n of names) {

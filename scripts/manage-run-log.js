@@ -117,9 +117,15 @@ function redactSecretValues(content, values) {
       const escaped = JSON.stringify(trimmed).slice(1, -1);
       if (escaped !== trimmed) fragments.add(escaped);
     }
+    // A complete value is always masked, however short.
+    if (v !== '') {
+      fragments.add(v);
+      const escaped = JSON.stringify(v).slice(1, -1);
+      if (escaped !== v) fragments.add(escaped);
+    }
   }
   let out = content;
-  for (const f of fragments) out = out.split(f).join('***');
+  for (const f of [...fragments].sort((x, y) => y.length - x.length)) out = out.split(f).join('***');
   return out;
 }
 

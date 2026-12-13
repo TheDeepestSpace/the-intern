@@ -557,6 +557,7 @@ jobs:
           SECRETS_CONTEXT: ${{ toJSON(secrets) }}
           OUT_FILE: /tmp/agent-secrets.env
           VALUES_FILE: /tmp/agent-secrets.values.json
+          AGENT_FILE: agent.json
 
       - name: Run agent (fresh session per trigger, as non-root user)
         working-directory: target

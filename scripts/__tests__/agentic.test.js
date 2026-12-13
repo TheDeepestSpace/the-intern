@@ -568,7 +568,8 @@ describe('owner-gated secrets (issue #345)', () => {
   });
 
   it('denies bad names, forbidden names, too many names and empty requests outright', () => {
-    expect(authorizeSecrets(spec, comment('x'), 'lower_case').denied).toMatch(/not a valid secret name/);
+    expect(authorizeSecrets(spec, comment('x'), 'bad-name').denied).toMatch(/not a valid secret name/);
+    expect(authorizeSecrets(spec, comment('x'), 'lower_case,_deploy').names).toEqual(['LOWER_CASE', '_DEPLOY']);
     expect(authorizeSecrets(spec, comment('x'), 'A;rm').denied).toMatch(/not a valid secret name/);
     expect(authorizeSecrets(spec, comment('x'), 'GITHUB_TOKEN').denied).toMatch(/never be injected/);
     expect(authorizeSecrets(spec, comment('x'), 'OK,GITHUB_TOKEN').denied).toMatch(/never be injected/);
