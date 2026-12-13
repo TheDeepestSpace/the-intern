@@ -876,12 +876,29 @@ jobs:
       # continue-on-error like the backup step above: a failed upload of a
       # debugging aid must not mask, or pile onto, the real failure that
       # triggered it.
+      # Best-effort by construction (issue #354): the step always exits 0 and
+      # reports its own exit code and redacted stderr to the public Actions
+      # log — a crash here used to hide its cause inside $LOG_FILE, the very
+      # file it then failed to upload.
       - name: Upload run log
         if: always()
         continue-on-error: true
         run: |
-          exec >> "$LOG_FILE" 2>&1
-          node "$GITHUB_WORKSPACE/scripts/manage-run-log.js"
+          set +e
+          : "${LOG_FILE:=/tmp/run.log}"
+          STDERR_FILE="$(mktemp)"
+          node "$GITHUB_WORKSPACE/scripts/manage-run-log.js" >> "$LOG_FILE" 2> "$STDERR_FILE"
+          CODE=$?
+          if [ "$CODE" -ne 0 ]; then
+            echo "::warning::manage-run-log.js exited with code $CODE; the run log may not have been saved."
+          fi
+          # Only the script's own diagnostics reach the public log — $LOG_FILE
+          # itself stays private (issue #335). The sed is belt-and-braces for
+          # anything the script could not redact itself (e.g. raw stderr after
+          # node crashed outright).
+          sed -E -e 's#://[^/@[:space:]]+@#://***@#g' \
+                 -e 's#\b(gh[pousr]_|github_pat_)[A-Za-z0-9_]+#***#g' "$STDERR_FILE"
+          exit 0
         env:
           RUN_LOG_TARGET: ${{ needs.detect-image.outputs.target_repo }}
           RUN_LOG_ISSUE: ${{ needs.detect-image.outputs.issue_number }}
