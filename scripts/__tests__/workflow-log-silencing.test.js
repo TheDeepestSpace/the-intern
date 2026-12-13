@@ -126,13 +126,13 @@ describe.each([
   { file: 'specage.yml', job: 'handle', stepName: 'Upload run log', gate: /\n {8}if: always\(\)\n/ },
   { file: 'telegram-session.yml', job: 'respond', stepName: 'Upload run log', gate: /\n {8}if: always\(\)\n/ },
   { file: 'nightly-crawl.yml', job: 'review', stepName: 'Upload run log', gate: /\n {8}if: always\(\)\n/ },
-  { file: 'security-researcher.yml', job: 'research', stepName: 'Upload run log on failure', gate: /\n {8}if: failure\(\)\n/ },
+  { file: 'security-researcher.yml', job: 'research', stepName: 'Upload run log', gate: /\n {8}if: always\(\)\n/ },
   {
     file: path.join('..', '..', 'scripts', 'templates', 'scheduled-llm-session.yml'),
     label: 'scripts/templates/scheduled-llm-session.yml',
     job: 'research',
-    stepName: 'Upload run log on failure',
-    gate: /\n {8}if: failure\(\)\n/,
+    stepName: 'Upload run log',
+    gate: /\n {8}if: always\(\)\n/,
   },
 ])('$file upload run log step', ({ file, job, stepName, gate }) => {
   const yamlText = fs.readFileSync(path.resolve(WORKFLOWS_DIR, file), 'utf8');
