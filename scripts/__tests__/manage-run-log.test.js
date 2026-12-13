@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { execSync } from 'node:child_process';
+import { execSync, spawnSync } from 'node:child_process';
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import {
   getLogPath, saveRunLog, pruneRunLogs, redactSecrets, redactSecretValues, buildHeader, isExpiredDir, BRANCH_NAME, MAX_LOG_BYTES,
@@ -261,6 +261,71 @@ describe('manage-run-log', () => {
       const before = sh(`git rev-parse ${BRANCH_NAME}`, dataRemoteDir);
       expect((await pruneRunLogs({ now: NOW })).deleted).toEqual([]);
       expect(sh(`git rev-parse ${BRANCH_NAME}`, dataRemoteDir)).toBe(before);
+    });
+  });
+
+  // issue #354: the CLI entry is called from a workflow step whose contract is
+  // best-effort — whatever goes wrong, the process must exit 0 and put the
+  // reason on stderr (the step echoes stderr, redacted, to the public Actions
+  // log), instead of dying with a bare exit code and no visible cause.
+  describe('CLI entry (never-fail / error-surfacing contract)', () => {
+    const SCRIPT = path.join(__dirname, '..', 'manage-run-log.js');
+
+    function runCli({ cwd, env = {} }) {
+      const res = spawnSync(process.execPath, [SCRIPT], {
+        cwd,
+        encoding: 'utf8',
+        env: { ...process.env, GITHUB_RUN_ID: '999', GITHUB_RUN_ATTEMPT: '2', ...env },
+      });
+      if (res.error) throw res.error;
+      return res;
+    }
+
+    it('exits 0 and saves the log on the happy path', () => {
+      const dir = newWorkDir('cli-happy');
+      const res = runCli({ cwd: dir, env: { LOG_FILE: writeLog('cli.log', 'hello\n'), RUN_LOG_TARGET: 'acme/widgets', RUN_LOG_ISSUE: '5' } });
+      expect(res.status).toBe(0);
+      expect(readFromRemote(`action-logs/${new Date().toISOString().slice(0, 10)}/999-2-acme-widgets-5.log`)).toMatch(/hello/);
+    });
+
+    it('exits 0 and explains itself on stderr when the push fails', () => {
+      const dir = newWorkDir('cli-bad-remote');
+      const res = runCli({
+        cwd: dir,
+        env: { LOG_FILE: writeLog('cli2.log', 'content\n'), DATA_REPO_REMOTE_URL: path.join(tmpRoot, 'nonexistent.git') },
+      });
+      expect(res.status).toBe(0);
+      expect(res.stderr).toMatch(/::warning::Failed to push run log/);
+    });
+
+    it('exits 0 and explains itself on stderr when the log file is unreadable', () => {
+      const dir = newWorkDir('cli-unreadable');
+      const logDir = path.join(tmpRoot, 'log-is-a-dir');
+      fs.mkdirSync(logDir);
+      const res = runCli({ cwd: dir, env: { LOG_FILE: logDir } });
+      expect(res.status).toBe(0);
+      expect(res.stderr).toMatch(/::warning::Could not read run log/);
+    });
+
+    it('exits 0 even when run from a directory that is not a git repo', () => {
+      const dir = path.join(tmpRoot, 'cli-not-a-repo');
+      fs.mkdirSync(dir);
+      const res = runCli({ cwd: dir, env: { LOG_FILE: writeLog('cli3.log', 'content\n') } });
+      expect(res.status).toBe(0);
+      expect(res.stderr).toMatch(/::warning::/);
+    });
+
+    it('redacts credential-bearing remote URLs from the stderr it surfaces', () => {
+      const dir = newWorkDir('cli-redact');
+      const res = runCli({
+        cwd: dir,
+        env: {
+          LOG_FILE: writeLog('cli4.log', 'content\n'),
+          DATA_REPO_REMOTE_URL: 'https://x-access-token:ghs_abcdefghij0123456789abcd@github.com/acme/nonexistent-data.git',
+        },
+      });
+      expect(res.status).toBe(0);
+      expect(res.stderr).not.toMatch(/ghs_abcdefghij0123456789abcd/);
     });
   });
 });

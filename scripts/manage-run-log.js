@@ -135,10 +135,14 @@ function readSecretValues(file) {
 // Args are passed as an array (execFileSync, not a shell) so none of
 // remoteUrl/prefix/runId/commit-message ever go through shell
 // interpretation, however they're generated upstream.
+// stderr is always piped, never inherited: git prints the remote URL
+// (token included) in some failure messages, and this process's stderr is
+// echoed to the public Actions log by the workflow's upload step (issue
+// #354) — only the redacted rethrow below may carry git's stderr onward.
 function runGit(args, options = {}) {
   const { allowFailure = false, stdio: callerStdio, ...execOptions } = options;
   try {
-    const stdio = allowFailure ? ['pipe', 'pipe', 'pipe'] : callerStdio;
+    const stdio = callerStdio || ['pipe', 'pipe', 'pipe'];
     return execFileSync('git', args, { encoding: 'utf8', ...execOptions, stdio }).trim();
   } catch (err) {
     if (allowFailure) return '';
@@ -337,7 +341,7 @@ async function pruneRunLogs({ now = new Date(), days = RETENTION_DAYS, maxAttemp
       }
     });
   } catch (err) {
-    console.warn(`::warning::Failed to prune run logs: ${err.message}`);
+    console.warn(`::warning::Failed to prune run logs: ${redactSecrets(err.message)}`);
     return { deleted: [] };
   }
 }
@@ -359,13 +363,24 @@ function infoFromEnv(env = process.env) {
 }
 
 if (require.main === module) {
-  const task = process.argv.includes('--prune')
-    ? pruneRunLogs()
-    : saveRunLog({ logFile: process.env.LOG_FILE || undefined, info: infoFromEnv(), secretValuesFile: process.env.SECRET_VALUES_FILE || undefined });
-  task.catch(err => {
-    // Best-effort contract: never fail the job over a debugging aid.
-    console.warn(`::warning::Unexpected error handling run log: ${err.message}`);
-  });
+  // Best-effort contract (issue #354): never fail the job over a debugging
+  // aid. Sync throws and rejections alike end up here as a redacted public
+  // warning, and the exit code is pinned to 0 so a stray process.exitCode
+  // set anywhere can't fail the step either. (A crash before this block —
+  // e.g. a broken require — still exits non-zero; the workflow step's own
+  // `exit 0` wrapper covers that.)
+  (async () => {
+    try {
+      if (process.argv.includes('--prune')) {
+        await pruneRunLogs();
+      } else {
+        await saveRunLog({ logFile: process.env.LOG_FILE || undefined, info: infoFromEnv(), secretValuesFile: process.env.SECRET_VALUES_FILE || undefined });
+      }
+    } catch (err) {
+      console.warn(`::warning::Unexpected error handling run log: ${redactSecrets(err instanceof Error ? err.message : String(err))}`);
+    }
+    process.exitCode = 0;
+  })();
 }
 
 module.exports = {
