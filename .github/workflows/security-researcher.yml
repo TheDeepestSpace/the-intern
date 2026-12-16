@@ -38,6 +38,8 @@ jobs:
       prompt_ref: ${{ steps.parse.outputs.prompt_ref }}
       prompt_path: ${{ steps.parse.outputs.prompt_path }}
       date: ${{ steps.date.outputs.date }}
+      skip: ${{ steps.empty.outputs.skip }}
+      no_project: ${{ steps.parse.outputs.no_project }}
     steps:
       - name: Checkout agent-infra
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -53,16 +55,29 @@ jobs:
         id: date
         run: echo "date=$(date -u +%F)" >> "$GITHUB_OUTPUT"
 
+      # Repos with no commits can't be checked out; keep them out of the pick
+      # (best effort — a failure here skips nothing).
+      - name: Find empty candidate repos
+        id: empty
+        run: node scripts/find-empty-repos.js
+        env:
+          SCHEDULE_AGENT: security_researcher
+          APP_ID: ${{ secrets.APP_ID }}
+          APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
+
       - name: Resolve agent from agentic.yaml
         id: parse
         run: node scripts/resolve-agent.js
         env:
           SCHEDULE_AGENT: security_researcher
+          SCHEDULE_SKIP: ${{ steps.empty.outputs.skip }}
           SCHEDULE_PROJECT: ${{ github.event.inputs.project }}
           SCHEDULE_DATE: ${{ steps.date.outputs.date }}
 
   research:
     needs: resolve
+    # No eligible project (every candidate repo is empty): nothing to do.
+    if: needs.resolve.outputs.no_project != 'true'
     runs-on: ubuntu-latest
     # The agent's `timeout` from agentic.yaml (literal — GitHub Actions can't
     # take it from an expression at job level for a scheduled run; the
@@ -98,6 +113,7 @@ jobs:
           SCHEDULE_AGENT: security_researcher
           SCHEDULE_PROJECT: ${{ github.event.inputs.project }}
           SCHEDULE_DATE: ${{ needs.resolve.outputs.date }}
+          SCHEDULE_SKIP: ${{ needs.resolve.outputs.skip }}
           CLEAN_PROMPT_FILE: clean_prompt.txt
           AGENT_FILE: agent.json
 
