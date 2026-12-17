@@ -46,7 +46,12 @@ RUN npm install -g @anthropic-ai/claude-code
 
 # Pre-install Codex CLI globally (alternative agent backend)
 ARG CODEX_VERSION=0.178.0
-RUN npm install -g @openai/codex@${CODEX_VERSION}
+ARG CODEX_TARBALL_SHA512=0ee1858b3223242bb483d6c07ecb52060643966023d48c5e9439f35900f4cb3469f4064ffd94989dff13728014037ce79a2fa4bac980bea645fa0ba0781d3801
+RUN cd /tmp && \
+    curl -fsSLO "https://registry.npmjs.org/@openai/codex/-/codex-${CODEX_VERSION}.tgz" && \
+    echo "${CODEX_TARBALL_SHA512}  codex-${CODEX_VERSION}.tgz" | sha512sum -c && \
+    npm install -g "/tmp/codex-${CODEX_VERSION}.tgz" && \
+    rm -f "codex-${CODEX_VERSION}.tgz"
 
 # Pre-install GitHub CLI (gh)
 ARG GH_CLI_VERSION=2.63.2
