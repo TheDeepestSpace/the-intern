@@ -4,7 +4,7 @@ import path from 'node:path';
 import { execSync, spawnSync } from 'node:child_process';
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import {
-  getLogPath, saveRunLog, pruneRunLogs, redactSecrets, buildHeader, isExpiredDir, BRANCH_NAME, MAX_LOG_BYTES,
+  getLogPath, saveRunLog, pruneRunLogs, redactSecrets, redactSecretValues, buildHeader, isExpiredDir, BRANCH_NAME, MAX_LOG_BYTES,
 } from '../manage-run-log.js';
 
 // Same real-git-against-a-scratch-bare-repo approach as
@@ -134,6 +134,50 @@ describe('manage-run-log', () => {
       for (const l of ['# run: https://github.com/o/r/actions/runs/1', '# trigger: issue_comment', '# backend: claude', '# model: m', '# target: a/b#3', '# started: s', '# finished: f', '# status: cancelled']) {
         expect(h).toContain(l);
       }
+    });
+  });
+
+  describe('secret redaction (issue #345)', () => {
+    it('redactSecretValues masks values, per line for multiline values, plus JSON-escaped forms', () => {
+      const values = { FLY_API_TOKEN: 'fly-12345', PEM: 'BEGINKEY\nline"two\nEND' };
+      const log = 'token fly-12345 used\njson {"k":"line\\"two"}\nshort ok\nBEGINKEY here';
+      const out = redactSecretValues(log, values);
+      expect(out).not.toContain('fly-12345');
+      expect(out).not.toContain('BEGINKEY');
+      expect(out).not.toContain('line\\"two');
+      expect(out).toContain('token *** used');
+    });
+
+    it('masks complete short values but not short lines of a multiline value', () => {
+      expect(redactSecretValues('a 739 b', { X: '739' })).toBe('a *** b');
+      expect(redactSecretValues('a ok b', { X: 'ok\nlonger-line' })).toBe('a ok b');
+    });
+
+    it('masks longer values first so a shorter overlapping one cannot leave a suffix', () => {
+      const vals = { A: 'flyv1', B: 'flyv1-sensitive-suffix' };
+      expect(redactSecretValues('x flyv1-sensitive-suffix y', vals)).toBe('x *** y');
+    });
+
+    it('saveRunLog redacts injected secret values before persisting', async () => {
+      newWorkDir('save-redacted');
+      const logFile = writeLog('run.log', 'deploy used token fly-12345, done\n');
+      const valuesFile = path.join(tmpRoot, 'agent-secrets.values.json');
+      fs.writeFileSync(valuesFile, JSON.stringify({ FLY_API_TOKEN: 'fly-12345' }));
+
+      await saveRunLog({ logFile, info: info(), env: {}, now: NOW, secretValuesFile: valuesFile });
+
+      const persisted = readFromRemote('action-logs/2026-11-21/999-2-acme-widgets-5.log');
+      expect(persisted).toContain('deploy used token ***, done');
+      expect(persisted).not.toContain('fly-12345');
+    });
+
+    it('saveRunLog persists unchanged when there is no values file', async () => {
+      newWorkDir('save-no-values');
+      const logFile = writeLog('run.log', 'plain failure output\n');
+
+      await saveRunLog({ logFile, info: info(), env: {}, now: NOW, secretValuesFile: path.join(tmpRoot, 'absent.json') });
+
+      expect(readFromRemote('action-logs/2026-11-21/999-2-acme-widgets-5.log')).toContain('plain failure output');
     });
   });
 

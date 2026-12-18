@@ -112,3 +112,16 @@ describe('assemble-prompt', () => {
     expect(build({ ...baseAgent, access: [{ repo: '*', scope: 'read/write' }] }).prompt).toContain('every repository the app is installed in');
   });
 });
+
+describe('injected secrets note (issue #345)', () => {
+  it('lists injected secret names (never values) with a handling rule', () => {
+    const p = build({ ...baseAgent, injected_secrets: ['FLY_API_TOKEN', 'OTHER'] }).prompt;
+    expect(p).toContain('injected these secrets into this session as environment variables: FLY_API_TOKEN, OTHER');
+    expect(p).toContain('Never print their values');
+  });
+
+  it('adds nothing when no secrets were injected', () => {
+    expect(build(baseAgent).prompt).not.toContain('injected these secrets');
+    expect(build({ ...baseAgent, injected_secrets: [] }).prompt).not.toContain('injected these secrets');
+  });
+});

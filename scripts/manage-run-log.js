@@ -97,6 +97,47 @@ function buildHeader(info = {}) {
   return `${lines.join('\n')}\n${'#'.repeat(40)}\n`;
 }
 
+// Redacts owner-injected secret values (issue #345) from the log before it is
+// persisted to the-intern-data: GitHub's automatic `***` masking only covers
+// the live Actions log, not this raw file. `values` is the name -> value map
+// prepare-agent-secrets.js wrote; each value is masked per line (the runner's
+// own masking granularity for multiline secrets) and also in its
+// JSON-escaped form, since agent output often embeds values inside logged
+// JSON. Very short fragments are skipped so a 1-2 character "secret" can't
+// shred the whole log.
+const MIN_REDACT_LENGTH = 4;
+function redactSecretValues(content, values) {
+  const fragments = new Set();
+  for (const v of Object.values(values || {})) {
+    if (typeof v !== 'string') continue;
+    for (const line of v.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (trimmed.length < MIN_REDACT_LENGTH) continue;
+      fragments.add(trimmed);
+      const escaped = JSON.stringify(trimmed).slice(1, -1);
+      if (escaped !== trimmed) fragments.add(escaped);
+    }
+    // A complete value is always masked, however short.
+    if (v !== '') {
+      fragments.add(v);
+      const escaped = JSON.stringify(v).slice(1, -1);
+      if (escaped !== v) fragments.add(escaped);
+    }
+  }
+  let out = content;
+  for (const f of [...fragments].sort((x, y) => y.length - x.length)) out = out.split(f).join('***');
+  return out;
+}
+
+function readSecretValues(file) {
+  if (!file) return null;
+  try {
+    return JSON.parse(fs.readFileSync(file, 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
 // Args are passed as an array (execFileSync, not a shell) so none of
 // remoteUrl/prefix/runId/commit-message ever go through shell
 // interpretation, however they're generated upstream.
@@ -181,7 +222,7 @@ async function withWorktree(fn) {
 }
 
 // Best-effort: a failure here must never fail the job — it only warns.
-async function saveRunLog({ logFile = '/tmp/run.log', info = {}, env = process.env, now = new Date() } = {}) {
+async function saveRunLog({ logFile = '/tmp/run.log', info = {}, env = process.env, now = new Date(), secretValuesFile = '/tmp/agent-secrets.values.json' } = {}) {
   if (!info.runId) {
     console.log('Skipping run log upload: missing runId.');
     return;
@@ -204,6 +245,10 @@ async function saveRunLog({ logFile = '/tmp/run.log', info = {}, env = process.e
   }
   // Redact before truncating so a token straddling the cut can't survive.
   content = redactSecrets(content, env);
+  // Owner-injected secret values (issue #345): exact-value masking from the
+  // values file prepare-agent-secrets.js wrote.
+  const secretValues = readSecretValues(secretValuesFile);
+  if (secretValues) content = redactSecretValues(content, secretValues);
   const contentBytes = Buffer.from(content, 'utf8');
   if (contentBytes.length > MAX_LOG_BYTES) {
     let start = contentBytes.length - MAX_LOG_BYTES;
@@ -335,7 +380,7 @@ if (require.main === module) {
       if (process.argv.includes('--prune')) {
         await pruneRunLogs();
       } else {
-        await saveRunLog({ logFile: process.env.LOG_FILE || undefined, info: infoFromEnv() });
+        await saveRunLog({ logFile: process.env.LOG_FILE || undefined, info: infoFromEnv(), secretValuesFile: process.env.SECRET_VALUES_FILE || undefined });
       }
     } catch (err) {
       console.warn(`::warning::Unexpected error handling run log: ${redactSecrets(err instanceof Error ? err.message : String(err))}`);
@@ -346,5 +391,5 @@ if (require.main === module) {
 
 module.exports = {
   BRANCH_NAME, LOG_DIR, RETENTION_DAYS, MAX_LOG_BYTES,
-  getLogPath, redactSecrets, buildHeader, isExpiredDir, saveRunLog, pruneRunLogs, infoFromEnv,
+  getLogPath, redactSecrets, redactSecretValues, buildHeader, isExpiredDir, saveRunLog, pruneRunLogs, infoFromEnv,
 };
