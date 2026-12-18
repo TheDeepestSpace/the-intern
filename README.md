@@ -255,6 +255,22 @@ between runs. Verdicts and the plan are also kept as run artifacts.
 | `NIGHTLY_MAX_REVIEWS` | variable | Cap on review agents per night (default 20; the rest wait for the next run) |
 | `NIGHTLY_REVIEW_MODEL` | variable | Optional `--model` for the review agent |
 
+### Worker auth config (required)
+
+The Cloudflare worker **fails closed**: a missing, empty or blank-after-trim
+value rejects the request (HTTP 500, logged as `misconfigured: <NAME>`)
+instead of skipping the check. Set with `wrangler secret put <NAME>`. A `GET`
+to the worker returns 503 listing the missing names (never values), 200 `ok`
+when all are set.
+
+| Name | Purpose |
+| --- | --- |
+| `WEBHOOK_SECRET` | GitHub webhook HMAC secret (every GitHub POST is verified) |
+| `ALLOWED_USERS` | Comma-separated GitHub logins allowed to trigger comment/review agents (` , ` counts as empty) |
+| `TG_WEBHOOK_SECRET` | Telegram `secret_token`, checked on `/telegram` |
+| `ALLOWED_TG_USER_ID` | Numeric Telegram user id allowed to message the bot |
+| `ALLOWED_TG_CHAT_ID` | Optional extra restriction to one chat id |
+
 ### App permissions needed on target repos
 
 The dispatcher's existing grants already cover most of this; verify the App

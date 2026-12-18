@@ -221,7 +221,7 @@ describe('telegram trigger -> telegram', () => {
   it('routes any admin-chat message and names the agent in the payload', async () => {
     const spy = mockGithubDispatchFlow();
     const res = await worker.fetch(
-      telegramRequest({ update: { message: { message_id: 1, from: { id: 1 }, chat: { id: 1 }, text: 'backend=codex hi' } } }),
+      telegramRequest({ update: { message: { message_id: 1, from: { id: 555 }, chat: { id: 1 }, text: 'backend=codex hi' } } }),
       baseTelegramEnv()
     );
     expect(await res.text()).toBe('ok');
@@ -248,7 +248,7 @@ describe('fail closed', () => {
     const res = await worker.fetch(
       githubRequest({
         eventType: 'issue_comment',
-        body: { installation: { id: 42 }, repository: { full_name: SPEC.repos.the_intern }, comment: { user: { login: 'a' }, body: '@the-intern-bot x' }, issue: { number: 1, user: { login: 'b' } } },
+        body: { installation: { id: 42 }, repository: { full_name: SPEC.repos.the_intern }, comment: { user: { login: 'alice' }, body: '@the-intern-bot x' }, issue: { number: 1, user: { login: 'b' } } },
       }),
       baseGithubEnv({ AGENTIC_SPEC: broken })
     );
@@ -259,7 +259,7 @@ describe('fail closed', () => {
   it('answers 500 and dispatches nothing when the spec is invalid (telegram)', async () => {
     const spy = vi.spyOn(globalThis, 'fetch');
     const res = await worker.fetch(
-      telegramRequest({ update: { message: { message_id: 1, from: { id: 1 }, chat: { id: 1 }, text: 'hi' } } }),
+      telegramRequest({ update: { message: { message_id: 1, from: { id: 555 }, chat: { id: 1 }, text: 'hi' } } }),
       baseTelegramEnv({ AGENTIC_SPEC: broken })
     );
     expect(res.status).toBe(500);
