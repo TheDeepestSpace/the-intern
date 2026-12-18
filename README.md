@@ -109,6 +109,10 @@ list by `scripts/refresh-gh-token.js`):
   project = adding it to `repos:`); owners outside `repos:`/`allowed_owners`
   are refused. Any unresolvable entry fails the run — never a partial scope.
 
+Agent workflows revoke the `dev` user's sudo (`scripts/revoke-dev-sudo.sh`)
+before the agent starts, so it cannot read the root token refresher's env
+(which holds the App private key). The step fails if sudo still works.
+
 ### Prompts
 
 `prompt:` (inline, `$repo`/`$issue_number`/`$trigger.…` interpolated) or

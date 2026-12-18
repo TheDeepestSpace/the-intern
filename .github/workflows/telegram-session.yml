@@ -375,7 +375,9 @@ jobs:
             fs.writeFileSync("/tmp/normalize-codex-result.js", lines.join("\n"));
           '
 
-          id -u dev >/dev/null 2>&1 || (useradd -m -s /bin/bash dev && echo '%sudo ALL=(ALL) NOPASSWD:ALL' >> /etc/sudoers)
+          id -u dev >/dev/null 2>&1 || useradd -m -s /bin/bash dev
+          # The agent runs as dev; it must not be able to sudo to root (issue #350).
+          bash "$GITHUB_WORKSPACE/scripts/revoke-dev-sudo.sh"
           chown -R dev:dev . /home/dev /tmp/prompt.txt /tmp/normalize-codex-result.js 2>/dev/null || true
 
           # Authenticate the dev user's gh/git credential store once with the
