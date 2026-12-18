@@ -621,13 +621,13 @@ jobs:
             INIT_TOKEN="$GH_TOKEN" env -u GH_TOKEN -u GITHUB_TOKEN su dev -c 'echo "$INIT_TOKEN" | gh auth login --with-token && gh auth setup-git'
           fi
 
-          # Re-mints a token and rewrites that credential store every ~45min
+          # Re-mints a token and rewrites that credential store every ~30min
           # for the duration of the agent run below. Runs as this step's own
           # (root) user, not as dev, so APP_ID/APP_PRIVATE_KEY never reach the
           # dev user — the same untrusted context the agent CLI runs in.
           # Killed by PID as soon as the agent process exits, before any
           # always() cleanup steps.
-          node "$GITHUB_WORKSPACE/scripts/refresh-gh-token.js" &
+          REFRESH_LOG_FILE=/var/log/gh-token-refresh.log node "$GITHUB_WORKSPACE/scripts/refresh-gh-token.js" &
           REFRESHER_PID=$!
           # su dev -c below runs under this step's default set -e, so a
           # non-zero exit (e.g. the agent CLI failing) would skip straight
