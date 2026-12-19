@@ -124,6 +124,17 @@ describe('handleTelegram gating', () => {
     expect(fetchSpy).not.toHaveBeenCalled();
   });
 
+  it('fails closed when ALLOWED_TG_CHAT_ID is set but blank', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch');
+    const res = await worker.fetch(
+      telegramRequest({ update: { message: baseMessage({ chat: { id: 1 } }) } }),
+      baseTelegramEnv({ ALLOWED_TG_CHAT_ID: '  ' })
+    );
+    expect(res.status).toBe(500);
+    expect(await res.text()).toBe('misconfigured: ALLOWED_TG_CHAT_ID not set');
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
   it('returns 500 when no installation id can be resolved', async () => {
     const res = await worker.fetch(
       telegramRequest({ update: { message: baseMessage() } }),

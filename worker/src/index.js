@@ -1093,6 +1093,9 @@ async function handleTelegram(request, env) {
   const secret = request.headers.get('X-Telegram-Bot-Api-Secret-Token');
   if (isBlank(env.TG_WEBHOOK_SECRET)) return misconfigured('TG_WEBHOOK_SECRET');
   if (isBlank(env.ALLOWED_TG_USER_ID)) return misconfigured('ALLOWED_TG_USER_ID');
+  // Optional: unset means no chat restriction, but a present-yet-blank value is
+  // an unusable restriction and must fail closed rather than disable it.
+  if (env.ALLOWED_TG_CHAT_ID != null && isBlank(env.ALLOWED_TG_CHAT_ID)) return misconfigured('ALLOWED_TG_CHAT_ID');
   if (!secret || !constantTimeEqual(secret, String(env.TG_WEBHOOK_SECRET))) {
     return new Response('bad secret', { status: 401 });
   }
@@ -1111,7 +1114,7 @@ async function handleTelegram(request, env) {
   }
 
   // Gate on numeric Telegram Chat ID check if configured
-  if (!isBlank(env.ALLOWED_TG_CHAT_ID) && String(message.chat?.id) !== String(env.ALLOWED_TG_CHAT_ID).trim()) {
+  if (env.ALLOWED_TG_CHAT_ID != null && String(message.chat?.id) !== String(env.ALLOWED_TG_CHAT_ID).trim()) {
     return new Response('ignored: unauthorized chat_id', { status: 200 });
   }
 

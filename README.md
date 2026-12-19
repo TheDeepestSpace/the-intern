@@ -269,7 +269,7 @@ when all are set.
 | `ALLOWED_USERS` | Comma-separated GitHub logins allowed to trigger comment/review agents (` , ` counts as empty) |
 | `TG_WEBHOOK_SECRET` | Telegram `secret_token`, checked on `/telegram` |
 | `ALLOWED_TG_USER_ID` | Numeric Telegram user id allowed to message the bot |
-| `ALLOWED_TG_CHAT_ID` | Optional extra restriction to one chat id |
+| `ALLOWED_TG_CHAT_ID` | Optional extra restriction to one chat id (leave unset to disable; a blank value fails closed) |
 
 ### App permissions needed on target repos
 
