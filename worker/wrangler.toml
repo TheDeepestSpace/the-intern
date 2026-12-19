@@ -10,6 +10,10 @@ AGENT_INFRA_REPO = "the-intern"
 # the repo root, bundled into src/agentic.generated.js at deploy and test time
 # (scripts/bundle-agentic.js) — no per-agent vars here.
 
+# Required secrets (set via `wrangler secret put`); the worker fails closed
+# (500) without them: WEBHOOK_SECRET, ALLOWED_USERS, TG_WEBHOOK_SECRET,
+# ALLOWED_TG_USER_ID. Optional: ALLOWED_TG_CHAT_ID. See README.
+
 # no-op change to trigger deploy-worker.yml after Node 22 fix (#27)
 
 [[kv_namespaces]]
