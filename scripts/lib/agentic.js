@@ -1169,7 +1169,10 @@ function matchAgent(spec, name, event) {
       // Stateless daily pick: a hash of the date (plus the agent name, so two
       // picking agents don't move in lockstep) indexes the list. No KV state;
       // re-runs on the same day pick the same project.
-      alias = def.projects[hashString(`${event.date || ''}:${name}`) % def.projects.length];
+      const skip = (event.skip || []).map(lc);
+      const eligible = def.projects.filter(p => !skip.includes(lc(toRepo(spec, p))));
+      if (!eligible.length) return { kind, values: {}, noProject: true };
+      alias = eligible[hashString(`${event.date || ''}:${name}`) % eligible.length];
     }
     return { kind, values: { repo: toRepo(spec, alias), project: alias } };
   }

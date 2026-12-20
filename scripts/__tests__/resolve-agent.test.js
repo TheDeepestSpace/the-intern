@@ -288,6 +288,15 @@ describe('schedule trigger (security_researcher)', () => {
     expect(run('schedule', { schedule: '30 5 * * *' }, env).outputs.target_repo).toBe(outputs.target_repo);
   });
 
+  it('skips listed repos in the pick and exits cleanly when none remain', () => {
+    const all = JSON.parse(run('schedule', { schedule: '30 5 * * *' }, env).outputs.access)[0].repo;
+    const picked = run('schedule', { schedule: '30 5 * * *' }, { ...env, SCHEDULE_SKIP: all }).outputs.target_repo;
+    expect(picked).not.toBe(all);
+    const every = ['the-intern', 'specage', 'specage-data', 'calculator', 'combien'].map((r) => `TheDeepestSpace/${r}`);
+    const { outputs } = run('schedule', { schedule: '30 5 * * *' }, { ...env, SCHEDULE_SKIP: every.join(',') });
+    expect(outputs).toEqual({ no_project: 'true' });
+  });
+
   it('honors a project override on workflow_dispatch, refusing unlisted ones', () => {
     const { outputs } = run('workflow_dispatch', { inputs: { project: 'calculator' } }, { SCHEDULE_AGENT: 'security_researcher' });
     expect(outputs.target_repo).toBe('TheDeepestSpace/calculator');

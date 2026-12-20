@@ -920,6 +920,20 @@ jobs:
           # #124) — the-intern-data is now the sole session-summary store.
           DATA_REPO_TOKEN: ${{ secrets.DATA_REPO_TOKEN }}
 
+      # Best-effort per-backend token/cost aggregation on the-intern-data main
+      # (issue #363); never fails the job.
+      - name: Record usage stats
+        if: always() && needs.detect-image.outputs.target_repo != ''
+        continue-on-error: true
+        run: |
+          exec >> "$LOG_FILE" 2>&1
+          node "$GITHUB_WORKSPACE/scripts/manage-usage-stats.js" || true
+        env:
+          USAGE_BACKEND: ${{ needs.detect-image.outputs.backend }}
+          USAGE_MODEL: ${{ needs.detect-image.outputs.model }}
+          USAGE_STATUS: ${{ job.status }}
+          DATA_REPO_TOKEN: ${{ secrets.DATA_REPO_TOKEN }}
+
       # Pushes whatever accumulated in $LOG_FILE (issue #224) to the-intern-data
       # (private) so a post-mortem is possible after the public log was silenced
       # above — runs on every outcome (always()), redacted, never echoed to the

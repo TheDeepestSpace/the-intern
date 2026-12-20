@@ -34,6 +34,8 @@ jobs:
       prompt_ref: ${{ steps.parse.outputs.prompt_ref }}
       prompt_path: ${{ steps.parse.outputs.prompt_path }}
       date: ${{ steps.date.outputs.date }}
+      skip: ${{ steps.empty.outputs.skip }}
+      no_project: ${{ steps.parse.outputs.no_project }}
     steps:
       - name: Checkout agent-infra
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -49,16 +51,29 @@ jobs:
         id: date
         run: echo "date=$(date -u +%F)" >> "$GITHUB_OUTPUT"
 
+      # Repos with no commits can't be checked out; keep them out of the pick
+      # (best effort — a failure here skips nothing).
+      - name: Find empty candidate repos
+        id: empty
+        run: node scripts/find-empty-repos.js
+        env:
+          SCHEDULE_AGENT: __AGENT__
+          APP_ID: ${{ secrets.APP_ID }}
+          APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
+
       - name: Resolve agent from agentic.yaml
         id: parse
         run: node scripts/resolve-agent.js
         env:
           SCHEDULE_AGENT: __AGENT__
+          SCHEDULE_SKIP: ${{ steps.empty.outputs.skip }}
           SCHEDULE_PROJECT: ${{ github.event.inputs.project }}
           SCHEDULE_DATE: ${{ steps.date.outputs.date }}
 
   research:
     needs: resolve
+    # No eligible project (every candidate repo is empty): nothing to do.
+    if: needs.resolve.outputs.no_project != 'true'
     runs-on: ubuntu-latest
     # The agent's `timeout` from agentic.yaml (literal — GitHub Actions can't
     # take it from an expression at job level for a scheduled run; the
@@ -73,8 +88,8 @@ jobs:
     env:
       # Every `run:` step below redirects its own stdout/stderr into this file
       # instead of streaming to the public Actions log (issue #224); the
-      # "Upload run log on failure" step at the end of the job is the only
-      # thing that ever reads it back out, and only when the job failed.
+      # "Upload run log" step at the end of the job is the only
+      # thing that ever reads it back out, and to private the-intern-data (#335).
       LOG_FILE: /tmp/run.log
     steps:
       - name: Checkout agent-infra
@@ -94,6 +109,7 @@ jobs:
           SCHEDULE_AGENT: __AGENT__
           SCHEDULE_PROJECT: ${{ github.event.inputs.project }}
           SCHEDULE_DATE: ${{ needs.resolve.outputs.date }}
+          SCHEDULE_SKIP: ${{ needs.resolve.outputs.skip }}
           CLEAN_PROMPT_FILE: clean_prompt.txt
           AGENT_FILE: agent.json
 
@@ -239,13 +255,13 @@ jobs:
 
       # Pushes whatever accumulated in $LOG_FILE (issue #224) to the-intern-data
       # (private) so a post-mortem is possible after the public log was silenced
-      # above — only runs when something in this job actually failed.
+      # above — runs on success, failure and cancel.
       # Best-effort by construction (issue #354): the step always exits 0 and
       # reports its own exit code and redacted stderr to the public Actions
       # log — a crash here used to hide its cause inside $LOG_FILE, the very
       # file it then failed to upload.
-      - name: Upload run log on failure
-        if: failure()
+      - name: Upload run log
+        if: always()
         continue-on-error: true
         run: |
           set +e
@@ -264,7 +280,8 @@ jobs:
                  -e 's#\b(gh[pousr]_|github_pat_)[A-Za-z0-9_]+#***#g' "$STDERR_FILE"
           exit 0
         env:
-          RUN_LOG_PREFIX: __SLUG__/${{ needs.resolve.outputs.target_repo }}
+          RUN_LOG_TARGET: __SLUG__
+          RUN_LOG_STATUS: ${{ job.status }}
           DATA_REPO_TOKEN: ${{ secrets.DATA_REPO_TOKEN }}
 
   notify-failure:

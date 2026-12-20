@@ -197,6 +197,15 @@ describe('comment trigger: @the-intern-bot mention -> default', () => {
     expect(body.client_payload.raw.comment.body).toBe('@the-intern-bot backend=codex fix it');
   });
 
+  it('ignores the stale-PR nudge: bot-authored, owner mention + marker only (#367)', async () => {
+    const spy = mockGithubDispatchFlow();
+    const body = '<!-- stale-pr-nudge -->\n@TheDeepestSpace status note: PR #5 has had no activity for 2+ days.\n\nAll threads resolved — ready to merge?';
+    const payload = comment({ comment: { user: { login: 'the-intern-bot[bot]', type: 'Bot' }, body }, sender: { login: 'the-intern-bot[bot]', type: 'Bot' } });
+    const res = await sendComment(payload);
+    expect(await res.text()).not.toBe('ok');
+    expectNoAgentWork(spy);
+  });
+
   it('routes inline review-thread comments too', async () => {
     const spy = mockGithubDispatchFlow();
     const payload = {
@@ -221,7 +230,7 @@ describe('telegram trigger -> telegram', () => {
   it('routes any admin-chat message and names the agent in the payload', async () => {
     const spy = mockGithubDispatchFlow();
     const res = await worker.fetch(
-      telegramRequest({ update: { message: { message_id: 1, from: { id: 1 }, chat: { id: 1 }, text: 'backend=codex hi' } } }),
+      telegramRequest({ update: { message: { message_id: 1, from: { id: 555 }, chat: { id: 1 }, text: 'backend=codex hi' } } }),
       baseTelegramEnv()
     );
     expect(await res.text()).toBe('ok');
@@ -248,7 +257,7 @@ describe('fail closed', () => {
     const res = await worker.fetch(
       githubRequest({
         eventType: 'issue_comment',
-        body: { installation: { id: 42 }, repository: { full_name: SPEC.repos.the_intern }, comment: { user: { login: 'a' }, body: '@the-intern-bot x' }, issue: { number: 1, user: { login: 'b' } } },
+        body: { installation: { id: 42 }, repository: { full_name: SPEC.repos.the_intern }, comment: { user: { login: 'alice' }, body: '@the-intern-bot x' }, issue: { number: 1, user: { login: 'b' } } },
       }),
       baseGithubEnv({ AGENTIC_SPEC: broken })
     );
@@ -259,7 +268,7 @@ describe('fail closed', () => {
   it('answers 500 and dispatches nothing when the spec is invalid (telegram)', async () => {
     const spy = vi.spyOn(globalThis, 'fetch');
     const res = await worker.fetch(
-      telegramRequest({ update: { message: { message_id: 1, from: { id: 1 }, chat: { id: 1 }, text: 'hi' } } }),
+      telegramRequest({ update: { message: { message_id: 1, from: { id: 555 }, chat: { id: 1 }, text: 'hi' } } }),
       baseTelegramEnv({ AGENTIC_SPEC: broken })
     );
     expect(res.status).toBe(500);
