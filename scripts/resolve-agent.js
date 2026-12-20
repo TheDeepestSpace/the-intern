@@ -49,6 +49,8 @@ function buildEvent(spec, env) {
       agent: env.SCHEDULE_AGENT,
       date: env.SCHEDULE_DATE || new Date().toISOString().slice(0, 10),
       project: env.SCHEDULE_PROJECT || (raw.inputs || {}).project || '',
+      // Candidate repos (owner/repo) the daily pick must pass over, e.g. empty ones.
+      skip: (env.SCHEDULE_SKIP || '').split(',').map((r) => r.trim()).filter(Boolean),
     };
     return { event, expectedAgent: env.SCHEDULE_AGENT, shape: null };
   }
@@ -156,6 +158,7 @@ function resolve(env = process.env) {
   const { event, expectedAgent, shape } = buildEvent(spec, env);
   const hit = route(spec, event); // throws on ambiguity
   if (!hit) throw new Error(`no agent trigger in agentic.yaml matches this ${event.kind} event`);
+  if (hit.match.noProject) return { noProject: true, agent: hit.name };
   if (hit.match.error) throw new Error(`agent '${hit.name}': ${hit.match.error}`);
   if (expectedAgent && expectedAgent !== hit.name) {
     throw new Error(`the dispatch named agent '${expectedAgent}' but agentic.yaml routes this event to '${hit.name}'`);
@@ -191,7 +194,14 @@ function resolve(env = process.env) {
 }
 
 function main(env = process.env) {
-  const { resolved, agentJson, text } = resolve(env);
+  const result = resolve(env);
+  if (result.noProject) {
+    // Every candidate project was skipped: exit cleanly, the research job is gated on this.
+    writeOutput(env, 'no_project', 'true');
+    console.log(`::notice::${result.agent}: no eligible project (all candidates skipped); nothing to do.`);
+    return { no_project: 'true' };
+  }
+  const { resolved, agentJson, text } = result;
 
   if (env.CLEAN_PROMPT_FILE) fs.writeFileSync(env.CLEAN_PROMPT_FILE, text, 'utf8');
   if (env.AGENT_FILE) fs.writeFileSync(env.AGENT_FILE, JSON.stringify(agentJson, null, 2), 'utf8');
