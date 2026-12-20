@@ -283,3 +283,16 @@ stripped; without it the label/body heuristics are used alone. If the merge
 API answers 403, the App is missing `pull_requests: write` or
 `contents: write`; if 405, branch protection declined — both show up in the
 report's error section rather than being bypassed.
+
+## `models.json` — public backend/model list
+
+The nightly `update-model-list.yml` also force-publishes `models.json` (single orphan commit, no history) to the `models` branch, fetchable from browsers:
+`https://raw.githubusercontent.com/TheDeepestSpace/the-intern/models/models.json`
+
+```json
+{ "updated": "2026-01-02T03:04:05.000Z", "backends": { "claude": ["claude-..."], "codex": ["gpt-..."] } }
+```
+
+- `updated`: ISO8601 string. `backends`: object of backend name → non-empty, duplicate-free array of `model=` values.
+- Backend names come from `agentic.yaml`; Claude models from `GET /v1/models`; codex models from the pinned CLI's `codex debug models` (visible entries), falling back to the **manual** list in `scripts/codex-models.manual.json`.
+- Output is validated before pushing; a failed or empty result never overwrites the branch.
