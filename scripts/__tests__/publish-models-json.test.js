@@ -37,7 +37,7 @@ describe('validateModelsJson', () => {
 });
 
 describe('main', () => {
-  const env = { ANTHROPIC_API_KEY: 'k', GITHUB_TOKEN: 't', GITHUB_REPOSITORY: 'o/r' };
+  const env = { ANTHROPIC_ACCESS_TOKEN: 'k', GITHUB_TOKEN: 't', GITHUB_REPOSITORY: 'o/r' };
   const loadCodexFn = () => ({ models: ['c1'], source: 'codex-cli' });
   it('publishes validated JSON', async () => {
     const publishFn = vi.fn();

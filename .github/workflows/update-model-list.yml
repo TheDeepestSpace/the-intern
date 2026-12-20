@@ -10,6 +10,7 @@ on:
   workflow_dispatch: {}
 
 permissions:
+  id-token: write   # Anthropic WIF (scripts/anthropic-wif-token.js)
   contents: write   # publishes the orphan `models` branch (models.json)
 
 jobs:
@@ -21,13 +22,16 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Get Anthropic access token (WIF)
+        run: node scripts/anthropic-wif-token.js
+
       - name: Update the-intern-data's model list
         run: node scripts/update-model-list.js
         env:
           # Source of truth for the model table (issue #191) — must NOT be
           # used to run a `claude -p` session that reasons about what models
           # exist, only to call GET /v1/models directly.
-          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          ANTHROPIC_ACCESS_TOKEN: ${{ env.ANTHROPIC_ACCESS_TOKEN }}
           # Pushes the update to the-intern-data (issue #124's static PAT),
           # and — if the-intern-data's default branch turns out to be
           # protected against direct pushes — authenticates the fallback
@@ -41,5 +45,5 @@ jobs:
       - name: Publish models.json to the `models` branch
         run: node scripts/publish-models-json.js
         env:
-          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          ANTHROPIC_ACCESS_TOKEN: ${{ env.ANTHROPIC_ACCESS_TOKEN }}
           GITHUB_TOKEN: ${{ github.token }}
