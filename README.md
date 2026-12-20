@@ -20,10 +20,70 @@ node scripts/validate-agentic.js --explain event.json # dry-run: which agent, ac
 
 | Kind | Fires on | Runner |
 | --- | --- | --- |
-| `comment` | `@the-intern-bot …` on an issue, PR or inline review thread (`verb: '*'` = any mention). A reply on a thread the bot opened, a system-synthesized request (CI failure, CodeRabbit review, merge conflict) and a manual `workflow_dispatch` count as implicit mentions. | `dispatcher.yml` |
+| `comment` | `@the-intern-bot …` on an issue, PR or inline review thread (`verb: '*'` = any mention). A reply on a thread the bot opened and a manual `workflow_dispatch` count as implicit mentions. | `dispatcher.yml` |
+| `comment` + `head_branch` | Same as `comment`, restricted to PRs whose head branch matches the glob (e.g. `head_branch: specage/*`); wins over the catch-all, other branches fall back to it. Fires only on an explicit `@mention` or a `changes_requested` review (thread replies and bot status comments never do, regardless of author), and at most `max_attempts` (default 5) times per PR (KV counter). The worker fetches the head ref for `issue_comment` events (not in the payload) and forwards it as `head_ref`. Needs the bot in `ALLOWED_USERS` if its own reviews should fire it. | `dispatcher.yml` |
 | `commit` | A push to `repo` on a `branch` pattern (`@name` captures one segment) by a trusted `author` (also the loop guard). | `specage.yml` (`agent_commit` dispatch) |
+| `dispatch` | `workflow_dispatch` of `dispatcher.yml` with a `dispatch` JSON input from an allowlisted caller (see [dispatch_agent](#dispatch_agent-generic-caller-dispatch)). | `dispatcher.yml` |
 | `manual` | `workflow_dispatch` of `dispatcher.yml` with `agent` + `parameters` (JSON, typed) — what a `dispatch_agent` action fires. | `dispatcher.yml` |
 | `telegram` | A message in the admin chat. | `telegram-session.yml` |
+| `ci_failure` | A check suite failed on a PR whose author is in `pr_authors` (the worker; no per-commit dedup — loops are bounded by a per-PR attempts cap and `max_runs_per_hour`; `skip_preexisting` = not when every failing check already fails on the base). With `branches: [default]` it instead routes PR-less failures on the default branch, gated by the commit's author/committer in `pr_authors`; `skip_preexisting` compares with the previous commit, and `max_consecutive` (default 3) caps auto-fix dispatches until a green run. | `dispatcher.yml` (`ci_failure` dispatch) |
+| `merge_conflict` | A default-branch push (worker) or the nightly crawl's sweep left a PR by a `pr_authors` author `dirty`. | `dispatcher.yml` (`merge_conflict` dispatch) |
+| `review` | A review by one of `reviewers` (CodeRabbit) was `submitted` (`actions`) on a PR by a `pr_authors` author. | `dispatcher.yml` (`coderabbit_review` dispatch) |
+| `schedule` | A cron; the agent runs either a `job:` script or, with `prompt`/`prompt_file`, a full LLM session (see below). | its own workflow |
+
+The three system triggers have no human text: the agent's `request` template is
+the "New request:" (only `$trigger.<kind>.*` structural fields and `$repo` /
+`$issue_number` — never review bodies or titles; a field that resolves empty
+fails the run). `pr_authors` is mandatory (omitting it must not mean "any PR"),
+the PR's repo is the only repo in `access`, and `limits.max_runs_per_hour`
+applies per agent in the worker like for comments. Nothing about which PRs
+qualify lives in the worker any more.
+
+### Scheduled jobs
+
+A `schedule` agent declares `trigger.schedule.cron`, `job` (one of the names in
+`JOBS`, `scripts/lib/agentic.js`), `timeout`, `concurrency` (group, never
+cancel-in-progress), `secrets`, `permissions` and `settings` (scalar tunables
+the job's script reads through `scripts/lib/job-settings.js`; an env var of the
+old name, e.g. `MAX_REVIEWS`, still overrides). GitHub Actions needs the cron,
+`timeout-minutes`, concurrency group and `secrets.*` as literals in the
+workflow file, so `scripts/__tests__/schedule-sync.test.js` fails CI when a
+scheduled workflow drifts from its agent (cron, concurrency, timeouts, and any
+secret used but not declared or declared but unused).
+
+### Scheduled LLM agents
+
+A `schedule` agent without `job:` is a full LLM session (the usual
+`prompt`/`prompt_file`, `prompt_append`, `backend`/`model`/`effort`, `timeout`
+and an optional `request` apply). Because nobody watches a cron run, its reach
+is locked down harder than event-triggered agents: `access` may never use
+`'*'`, only declared `repos:` aliases or `$trigger.schedule.project`, and that
+pick is always `scope: read` (the validator rejects anything wider).
+
+`trigger.schedule.projects` lists the `repos:` aliases the run picks its target
+from — statelessly: a hash of the date indexes the list, so re-runs on the same
+day pick the same project and no KV state is involved. The pick is exposed as
+`$trigger.schedule.project` (alias) and `$repo` (owner/repo) for `access`,
+`prompt` and `request`. The runner workflow names its agent via the
+`SCHEDULE_AGENT` env of `scripts/resolve-agent.js`; a manual
+`workflow_dispatch` is a dry-run of the same trigger, and its `project` input
+(alias or owner/repo, still only from the list) overrides the daily pick.
+
+`security_researcher` (`security-researcher.yml`, daily at 05:30 UTC) is the
+first of these: it audits the picked project in depth
+(`instructions/security-researcher.md`) and sends its single best finding — or
+an honest "nothing found" — to the admin Telegram chat
+(`scripts/send-telegram.js`). Its token is minted with explicit read-only
+permissions, so the session cannot push, comment or open issues/PRs anywhere;
+Telegram is its only output channel, and the workflow fails (and pings) if no
+message was sent. Onboarding another project = adding its alias to `repos:`
+and to the agent's `projects` list (the app must be installed on it).
+
+Workflow files for scheduled LLM agents are generated, not hand-written:
+`node scripts/generate-schedule-workflows.js` renders them from `agentic.yaml`
+plus `scripts/templates/scheduled-llm-session.yml` (each carries a "GENERATED —
+DO NOT EDIT" header), and `schedule-sync.test.js` fails CI if one is stale.
+
 
 Params (`key=value`) are only recognised when declared: a leading run after
 the mention for comments (`@the-intern-bot codex model=x effort=high …`), or
@@ -44,8 +104,7 @@ list by `scripts/refresh-gh-token.js`):
   permissions are per token, so a list mixing scopes gets read/write on all
   of it.
 - `when: $trigger.comment.param.<boolean>` grants an entry only when that
-  declared boolean param is true (how `specage=true` adds read access to
-  the specage data repo).
+  declared boolean param is true.
 - A branch capture used as a repo must be a declared alias (onboarding a
   project = adding it to `repos:`); owners outside `repos:`/`allowed_owners`
   are refused. Any unresolvable entry fails the run — never a partial scope.
@@ -58,7 +117,7 @@ for that repo; `ref` pins it, otherwise the default branch is used; the
 resolved sha is logged). `prompt_append` adds shared `snippets`. The runtime
 parts (`scripts/assemble-prompt.js`) are appended after it: the token's
 access list, the workspace-restore note, the inline-review-thread reply rule,
-the specage block, the declared actions, `instructions/shared-style.md`, the
+the `dispatch_agent` block, the declared actions, `instructions/shared-style.md`, the
 prior-run summary, then `New request:` + the request text.
 
 ### Actions
@@ -72,6 +131,58 @@ credentials. Today `dispatch_agent` is executable (→ `workflow_dispatch` of
 `dispatcher.yml` with `agent` + `parameters`); a rejected action fails the
 step and notifies.
 
+### dispatch_agent: generic caller dispatch
+
+External callers (e.g. specage) run the-intern agents with their own prompt
+and get a callback; the-intern holds no caller-specific code. The caller fires
+`dispatcher.yml` (`workflow_dispatch`, or `POST
+/repos/TheDeepestSpace/the-intern/actions/workflows/dispatcher.yml/dispatches`)
+with one input, `dispatch`, a JSON object:
+
+| field | |
+| --- | --- |
+| `prompt` | `owner/repo:path@ref` (pinned; the ref is resolved to a sha, recorded in the run summary and log) — or inline text, only for callers with `inline_prompt: true`. The prompt is untrusted-but-allowlisted. |
+| `repo`, `issue` / `pr` | all optional. `repo` is the target (read/write, must match the caller's `repos`); `issue` / `pr` need a `repo`. With `pr=N` the agent amends that PR's branch instead of opening a new PR. Without them, target details come from the prompt, within the granted `access`; no checkout, summary or 👀-style issue steps run, and the callback carries empty `pr` / `issue`. |
+| `backend`, `model`, `effort` | optional, same values as comment params. |
+| `access` | extra `[{repo, scope}]` grants (read / read/write), each within the caller's allowlist. The prompt-source repo gets read automatically. |
+| `callback` | `{repo, workflow}` to fire when the run ends. |
+| `context` | opaque JSON object, echoed back. |
+| `attempt`, `max_attempts` | default 1 / 1. Echoed into `context` (and shown to the agent). Refused when `attempt > max_attempts` or `max_attempts` exceeds `dispatch.max_attempts`. |
+
+**Allowlist** (`dispatch.callers` in `agentic.yaml`, reviewed via CODEOWNERS):
+keyed by the GitHub login that fires the dispatch (`github.actor`, not
+caller-controlled). Per caller: `repos` (targets; alias, `owner/repo` or
+`owner/*`), `access` (extra grants and max scope; `repo: $target` = the dispatch's own target repo only), `callbacks`
+(`{repo, workflow}`), `prompts` (`{repo, paths, refs}` globs) and
+`inline_prompt`. Anything else is rejected before a run starts (the
+`detect-image` job fails and Telegram is pinged; no callback is sent for a
+refused dispatch). `the-intern-bot[bot]` itself is always refused, so the
+bot's dispatches and callbacks never self-trigger.
+
+**Callback**: the `callback` job (`if: always()`) fires `workflow_dispatch`
+on `callback.repo/callback.workflow` (default branch) with string inputs
+`status` (`success|failure|cancelled`), `run_url`, `pr`, `issue`, `branch`,
+`head_sha` and `context` (echoed, incl. `attempt` / `max_attempts`).
+`pr`/`branch`/`head_sha` are looked up best effort. The payload is a hint:
+receivers must re-read GitHub state. Details live in the PR and the run.
+
+**Auth setup**
+- Callers need rights to dispatch workflows in this repo: a GitHub App
+  installed here with *Actions: write* (its login, e.g. `specage-app[bot]`,
+  is the allowlist key), or a user/token with write access.
+- The the-intern App needs *Actions: write* on every callback repo and must
+  be installed on the target and any `access` repos.
+- Add the caller (and its repos, callbacks, prompt paths/refs) to
+  `dispatch.callers`; the callback workflow must exist on the callback
+  repo's default branch with a matching `workflow_dispatch` input set.
+
+`specage=true` and the comment-time specage data grant were removed in favour
+of this (callers pass `access` instead). Comment dispatch is unchanged.
+
+### Relays: data-repo pushes -> a workflow elsewhere
+
+Top-level `relays:` maps a push (repo, `branch` pattern with `@project` capture, `paths` globs, trusted `author`) to a `workflow_dispatch` on a workflow in another repo, with inputs `repo`, `sha`, `project`. The worker only relays (deduped per relay+repo+sha); all per-entry logic lives in that workflow. Loop avoidance: `author` plus `ignore_message_prefix` for pushes that only mark entries fired. The app needs `actions: write` on the workflow's repo.
+
 ### Deploying a change
 
 1. Edit `agentic.yaml`, get the CODEOWNERS review, merge.
@@ -82,6 +193,12 @@ step and notifies.
    pings Telegram); the worker keeps serving the last valid bundle.
 3. Workflows read the file from the checkout on every run; nothing else to
    deploy.
+
+## Private action logs
+
+Workflow steps write their output to `$LOG_FILE` instead of the public Actions log. A final `if: always()` step (`scripts/manage-run-log.js`) redacts known token patterns and secret env values, adds a small header (run URL, trigger, backend/model, target, timestamps, job status) and commits it to the `action-logs` branch of `the-intern-data` as `action-logs/<YYYY-MM-DD>/<run_id>-<attempt>-<target-slug>-<issue>.log`. Nothing is echoed, uploaded as an artifact or put in a step summary; push errors only warn. Covers dispatcher, specage, telegram-session and nightly-crawl.
+
+Retention: the daily `cleanup-data-branches` workflow runs `node scripts/manage-run-log.js --prune`, which deletes day directories older than 7 days and squashes the branch to one commit (force-push with a lease), so deleted logs don't linger in history.
 
 ## Nightly crawl (`.github/workflows/nightly-crawl.yml`)
 
@@ -122,7 +239,7 @@ installation set the worker serves webhooks for. Three phases, all driven by
    dispatched. Nothing is sent on a no-op night.
 
 State (verdicts keyed by diff hash, confirmation timestamps, conflict
-dedupe) persists on the `nightly-crawl` branch of the-intern-data via
+dedupe) persists on the `state/nightly-crawl` branch of the-intern-data via
 `scripts/manage-nightly-crawl-state.js`, so the 2-day clock survives
 between runs. Verdicts and the plan are also kept as run artifacts.
 
@@ -131,12 +248,28 @@ between runs. Verdicts and the plan are also kept as run artifacts.
 | Name | Kind | Purpose |
 | --- | --- | --- |
 | `APP_ID`, `APP_PRIVATE_KEY` | secret (existing) | Enumerate installations and mint per-repo tokens |
-| `DATA_REPO_TOKEN` | secret (existing) | Read/write the `nightly-crawl` state branch on the-intern-data |
+| `DATA_REPO_TOKEN` | secret (existing) | Read/write the `state/nightly-crawl` state branch on the-intern-data |
 | `CLAUDE_CODE_OAUTH_TOKEN` | secret (existing) | Review agent |
 | `TG_BOT_TOKEN`, `TG_ADMIN_CHAT_ID` | secret (existing) | Telegram copy of the report + failure alerts |
 | `REPORT_MENTION` | variable | GitHub login @-mentioned in the report comment (default `TheDeepestSpace`) |
 | `NIGHTLY_MAX_REVIEWS` | variable | Cap on review agents per night (default 20; the rest wait for the next run) |
 | `NIGHTLY_REVIEW_MODEL` | variable | Optional `--model` for the review agent |
+
+### Worker auth config (required)
+
+The Cloudflare worker **fails closed**: a missing, empty or blank-after-trim
+value rejects the request (HTTP 500, logged as `misconfigured: <NAME>`)
+instead of skipping the check. Set with `wrangler secret put <NAME>`. A `GET`
+to the worker returns 503 listing the missing names (never values), 200 `ok`
+when all are set.
+
+| Name | Purpose |
+| --- | --- |
+| `WEBHOOK_SECRET` | GitHub webhook HMAC secret (every GitHub POST is verified) |
+| `ALLOWED_USERS` | Comma-separated GitHub logins allowed to trigger comment/review agents (` , ` counts as empty) |
+| `TG_WEBHOOK_SECRET` | Telegram `secret_token`, checked on `/telegram` |
+| `ALLOWED_TG_USER_ID` | Numeric Telegram user id allowed to message the bot |
+| `ALLOWED_TG_CHAT_ID` | Optional extra restriction to one chat id (leave unset to disable; a blank value fails closed) |
 
 ### App permissions needed on target repos
 

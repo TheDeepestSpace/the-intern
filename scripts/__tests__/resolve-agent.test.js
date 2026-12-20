@@ -60,8 +60,8 @@ describe('comment trigger (issue_comment)', () => {
     }));
     expect(outputs).toMatchObject({
       agent: 'default', target_repo: INTERN, issue_number: '7', installation_id: '4242', backend: 'codex',
-      backend_explicit: 'true', model: 'gpt-x', effort: 'default', timeout_minutes: 60, event_type: 'issue_comment',
-      comment_id: '', specage: 'false', prompt_repo: '', actions_count: 0,
+      backend_explicit: 'true', model: 'gpt-x', effort: 'default', timeout_minutes: 360, event_type: 'issue_comment',
+      comment_id: '', prompt_repo: '', actions_count: 0,
     });
     expect(JSON.parse(outputs.access)).toEqual([{ repo: INTERN, scope: 'read/write' }]);
     expect(text).toBe('please help');
@@ -70,12 +70,11 @@ describe('comment trigger (issue_comment)', () => {
     expect(githubOutput).not.toContain('please help');
   });
 
-  it('widens access to the data repo for specage=true and falls back to the default request', () => {
+  it('falls back to the default request for a bare mention', () => {
     const { outputs, text } = run('repository_dispatch', dispatch('issue_comment', {
-      raw: { repository: { full_name: INTERN }, issue: { number: 1, user: { login: 'b' } }, comment: { user: { login: 'a' }, body: '@the-intern-bot specage=true' } },
+      raw: { repository: { full_name: INTERN }, issue: { number: 1, user: { login: 'b' } }, comment: { user: { login: 'a' }, body: '@the-intern-bot' } },
     }));
-    expect(outputs.specage).toBe('true');
-    expect(JSON.parse(outputs.access)).toEqual([{ repo: INTERN, scope: 'read/write' }, { repo: DATA, scope: 'read' }]);
+    expect(JSON.parse(outputs.access)).toEqual([{ repo: INTERN, scope: 'read/write' }]);
     expect(text).toBe('Please inspect the context and assist with this issue or pull request.');
   });
 
@@ -112,33 +111,108 @@ describe('comment trigger (review comment, system events, workflow_dispatch)', (
     expect(outputs).toMatchObject({ agent: 'default', issue_number: '3', comment_id: '555', event_type: 'pull_request_review_comment', backend: 'agy' });
   });
 
-  it('routes a synthesized ci_failure to the default agent with the synthesized text', () => {
-    const { outputs, text } = run('repository_dispatch', dispatch('ci_failure', {
+  const BOT = 'the-intern-bot[bot]';
+
+  it('routes ci_failure to ci_fixer with the declared request (and the default preamble)', () => {
+    const { outputs, text, agent } = run('repository_dispatch', dispatch('ci_failure', {
       raw: {
-        installation: { id: 1 }, repository: { full_name: INTERN }, pull_request: { number: 9 },
+        installation: { id: 1 }, repository: { full_name: INTERN }, pull_request: { number: 9, user: { login: BOT } },
         check_suite: { conclusion: 'failure', html_url: 'https://x/checks', head_sha: 'deadbeef' },
       },
     }));
-    expect(outputs).toMatchObject({ agent: 'default', target_repo: INTERN, issue_number: '9', event_type: 'ci_failure', backend: 'claude' });
-    expect(text).toMatch(/^CI is failing on this PR \(conclusion: failure\)/);
-    expect(text).toContain('deadbeef');
+    expect(outputs).toMatchObject({ agent: 'ci_fixer', target_repo: INTERN, issue_number: '9', installation_id: '1', event_type: 'ci_failure', backend: 'claude' });
+    expect(JSON.parse(outputs.access)).toEqual([{ repo: INTERN, scope: 'read/write' }]);
+    expect(text).toBe(
+      'CI is failing on this PR (conclusion: failure). Check suite: https://x/checks. This check suite ran against commit `deadbeef`. '
+      + 'Before investigating, compare that commit to the PR\'s current head (e.g. `gh pr view 9 --json headRefOid`). '
+      + 'If the PR\'s head has already moved past `deadbeef`, this failure is stale - a newer commit supersedes it, so stop immediately without commenting or pushing anything. '
+      + 'Otherwise, investigate the failing checks and push a fix.',
+    );
+    expect(agent.prompt).toMatch(/^You are @the-intern-bot working on repository TheDeepestSpace\/the-intern, issue\/PR #9\./);
+  });
+
+  it('routes merge_conflict to conflict_fixer', () => {
+    const { outputs, text } = run('repository_dispatch', dispatch('merge_conflict', {
+      raw: {
+        installation: { id: 1 }, repository: { full_name: INTERN }, pull_request: { number: 4, user: { login: BOT } },
+        merge_conflict: { mergeable_state: 'dirty', base_ref: 'main' },
+      },
+    }));
+    expect(outputs).toMatchObject({ agent: 'conflict_fixer', issue_number: '4', event_type: 'merge_conflict' });
+    expect(text).toBe('A push to main left this PR unmergeable (mergeable_state: dirty). Merge or rebase the latest default branch into this PR\'s branch, resolve the conflicts, and push the fix.');
+  });
+
+  it('routes merge_conflict on a specage/* head branch to conflict_fixer_specage', () => {
+    const { outputs, text } = run('repository_dispatch', dispatch('merge_conflict', {
+      raw: {
+        installation: { id: 1 }, repository: { full_name: INTERN },
+        pull_request: { number: 4, user: { login: BOT }, head: { ref: 'specage/foo' } },
+        merge_conflict: { mergeable_state: 'dirty', base_ref: 'main' },
+      },
+    }));
+    expect(outputs).toMatchObject({ agent: 'conflict_fixer_specage', issue_number: '4', event_type: 'merge_conflict' });
+    expect(text).toMatch(/specage PR unmergeable.*\.specage\/config\.yaml.*`Spec:` trailers/);
+  });
+
+  it('routes coderabbit_review to review_responder', () => {
+    const { outputs, text } = run('repository_dispatch', dispatch('coderabbit_review', {
+      raw: {
+        installation: { id: 1 }, repository: { full_name: INTERN }, pull_request: { number: 6, user: { login: BOT } },
+        coderabbit_review: { html_url: 'https://x/r', reviewer: 'coderabbitai[bot]', action: 'submitted' },
+      },
+    }));
+    expect(outputs).toMatchObject({ agent: 'review_responder', issue_number: '6', event_type: 'coderabbit_review' });
+    expect(text).toBe('CodeRabbit posted a review on PR #6 (https://x/r). Read it and address any actionable feedback.');
+  });
+
+  it('refuses a system dispatch whose PR was not authored by an allowed author', () => {
+    expect(() => run('repository_dispatch', dispatch('ci_failure', {
+      raw: {
+        installation: { id: 1 }, repository: { full_name: INTERN }, pull_request: { number: 9, user: { login: 'mallory' } },
+        check_suite: { conclusion: 'failure', html_url: 'https://x/checks', head_sha: 'deadbeef' },
+      },
+    }))).toThrow(/no agent trigger/);
+  });
+
+  it('refuses a system dispatch the worker routed to a different agent', () => {
+    expect(() => run('repository_dispatch', dispatch('merge_conflict', {
+      agent: 'ci_fixer',
+      raw: {
+        installation: { id: 1 }, repository: { full_name: INTERN }, pull_request: { number: 4, user: { login: BOT } },
+        merge_conflict: { mergeable_state: 'dirty', base_ref: 'main' },
+      },
+    }))).toThrow(/named agent 'ci_fixer'/);
   });
 
   it('routes legacy workflow_dispatch inputs (incl. queued retries) to the default agent', () => {
     const { outputs, text } = run('workflow_dispatch', { inputs: {} }, {
-      INPUT_TARGET_REPO: INTERN, INPUT_PR_NUMBER: '55', INPUT_COMMENT_BODY: 'specage=true Review specage PR x#55', INPUT_INSTALLATION_ID: '777',
+      INPUT_TARGET_REPO: INTERN, INPUT_PR_NUMBER: '55', INPUT_COMMENT_BODY: 'Review specage PR x#55', INPUT_INSTALLATION_ID: '777',
     });
-    expect(outputs).toMatchObject({ agent: 'default', target_repo: INTERN, issue_number: '55', installation_id: '777', specage: 'true', event_type: 'workflow_dispatch' });
+    expect(outputs).toMatchObject({ agent: 'default', target_repo: INTERN, issue_number: '55', installation_id: '777', event_type: 'workflow_dispatch' });
     expect(text).toBe('Review specage PR x#55');
   });
 });
 
 describe('manual trigger (workflow_dispatch with agent + parameters)', () => {
+  it('resolves the existing-PR fixers against the given PR, never the implement flow', () => {
+    for (const a of ['specage_ci_fixer_pr', 'specage_conflict_fixer_pr']) {
+      const { outputs, text } = run('workflow_dispatch', { inputs: { agent: a, parameters: JSON.stringify({ repo: SPECAGE, pr_number: 133 }) } });
+      expect(outputs).toMatchObject({ agent: a, target_repo: SPECAGE, issue_number: '133', event_type: 'manual' });
+      expect(JSON.parse(outputs.access)).toEqual([{ repo: SPECAGE, scope: 'read/write' }, { repo: DATA, scope: 'read/write' }]);
+      expect(text).toContain(`${SPECAGE}#133`);
+      expect(text).toContain('Do NOT open a new PR');
+    }
+    const r = run('workflow_dispatch', { inputs: { agent: 'specage_rereview_pr', parameters: JSON.stringify({ repo: SPECAGE, pr_number: 133 }) } });
+    expect(r.outputs.prompt_path).toBe('protocol/PROTOCOL.md');
+    expect(r.text).toContain(`${SPECAGE}#133`);
+  });
+
   it('resolves the implementer with typed parameters and its own scope', () => {
     const { outputs, text, agent } = run('workflow_dispatch', { inputs: { agent: 'specage_implementer', parameters: JSON.stringify({ repo: SPECAGE, issue_number: 12 }) } });
     expect(outputs).toMatchObject({ agent: 'specage_implementer', target_repo: SPECAGE, issue_number: '12', event_type: 'manual', backend: 'claude' });
     expect(JSON.parse(outputs.access)).toEqual([{ repo: SPECAGE, scope: 'read/write' }, { repo: DATA, scope: 'read' }]);
-    expect(agent.prompt).toBe('Implement TheDeepestSpace/specage#12 following the spec in the specage data repo.');
+    expect(agent.prompt).toMatch(/^Implement TheDeepestSpace\/specage#12 following the spec in the specage data repo\.\n/);
+    expect(agent.prompt).toContain('do NOT run the implement flow');
     expect(text).toContain('specage_implementer');
     expect(text).toContain('issue_number=12');
   });
@@ -160,17 +234,17 @@ describe('commit trigger (agent_commit)', () => {
     const { outputs, text, agent } = run('repository_dispatch', push());
     expect(outputs).toMatchObject({
       agent: 'specage_planner', target_repo: DATA, issue_number: '', installation_id: '42', event_type: 'agent_commit',
-      prompt_repo: SPECAGE, prompt_ref: '', prompt_path: 'protocol/PROTOCOL.md', actions_count: 1,
+      prompt_repo: SPECAGE, prompt_ref: '', prompt_path: 'protocol/PROTOCOL.md', actions_count: 4,
     });
-    expect(JSON.parse(outputs.access)).toEqual([{ repo: SPECAGE, scope: 'read/write' }, { repo: DATA, scope: 'read' }]);
+    expect(JSON.parse(outputs.access)).toEqual([{ repo: SPECAGE, scope: 'read/write' }, { repo: DATA, scope: 'read/write' }]);
     expect(text).toBe(`Commit abc123 was pushed to branch specages/specage/spec of ${DATA} by specage-app[bot].\nBranch captures: project=specage.\n\nCommit message:\nspec: add node`);
     expect(agent.match.values.matcher).toEqual({ project: 'specage' });
   });
 
-  it('resolves the reviewer (read-only scope) from a review-branch push by the bot', () => {
+  it('resolves the reviewer (project read/write, data read) from a review-branch push by the bot', () => {
     const { outputs } = run('repository_dispatch', push({ agent: 'specage_reviewer', branch: 'specages/specage/review', author: 'the-intern-bot[bot]', message: `review ${SPECAGE}#12` }));
     expect(outputs.agent).toBe('specage_reviewer');
-    expect(JSON.parse(outputs.access)).toEqual([{ repo: SPECAGE, scope: 'read' }, { repo: DATA, scope: 'read' }]);
+    expect(JSON.parse(outputs.access)).toEqual([{ repo: SPECAGE, scope: 'read/write' }, { repo: DATA, scope: 'read' }]);
   });
 
   it('fails closed on an undeclared project, a wrong author, or a worker/workflow agent mismatch', () => {
@@ -181,9 +255,9 @@ describe('commit trigger (agent_commit)', () => {
 });
 
 describe('telegram trigger (telegram_message)', () => {
-  it('resolves the telegram agent: unscoped access, 45m timeout, params from anywhere in the text', () => {
+  it('resolves the telegram agent: unscoped access, 360m timeout, params from anywhere in the text', () => {
     const { outputs, text } = run('repository_dispatch', dispatch('telegram_message', { agent: 'telegram', text: 'backend=codex fix the parser bug model=sol', chat_id: 777, message_id: 101 }));
-    expect(outputs).toMatchObject({ agent: 'telegram', target_repo: '', issue_number: '', backend: 'codex', model: 'sol', timeout_minutes: 45, prompt_repo: INTERN, prompt_path: 'instructions/telegram.md' });
+    expect(outputs).toMatchObject({ agent: 'telegram', target_repo: '', issue_number: '', backend: 'codex', model: 'sol', timeout_minutes: 360, prompt_repo: INTERN, prompt_path: 'instructions/telegram.md' });
     expect(JSON.parse(outputs.access)).toEqual([{ repo: '*', scope: 'read/write' }]);
     expect(text).toBe('fix the parser bug');
   });
@@ -192,6 +266,38 @@ describe('telegram trigger (telegram_message)', () => {
     const { outputs, text } = run('repository_dispatch', dispatch('telegram_message', { chat_id: 1, message_id: 2 }));
     expect(outputs.agent).toBe('telegram');
     expect(text).toBe('');
+  });
+});
+
+describe('schedule trigger (security_researcher)', () => {
+  const env = { SCHEDULE_AGENT: 'security_researcher', SCHEDULE_DATE: '2026-12-12' };
+
+  it('resolves the daily pick: one repo, read-only, request names it, 90m timeout', () => {
+    const { outputs, text, githubOutput } = run('schedule', { schedule: '30 5 * * *' }, env);
+    const access = JSON.parse(outputs.access);
+    expect(access).toHaveLength(1);
+    expect(access[0].scope).toBe('read');
+    expect(access[0].repo).toMatch(/^TheDeepestSpace\//);
+    expect(outputs).toMatchObject({
+      agent: 'security_researcher', target_repo: access[0].repo, issue_number: '', event_type: 'schedule',
+      backend: 'claude', timeout_minutes: 90, prompt_repo: INTERN, prompt_path: 'instructions/security-researcher.md',
+    });
+    expect(text).toContain(`Repository to audit today: ${access[0].repo}.`);
+    expect(githubOutput).toContain('agent=security_researcher');
+    // Same date, same pick (stateless re-runs).
+    expect(run('schedule', { schedule: '30 5 * * *' }, env).outputs.target_repo).toBe(outputs.target_repo);
+  });
+
+  it('honors a project override on workflow_dispatch, refusing unlisted ones', () => {
+    const { outputs } = run('workflow_dispatch', { inputs: { project: 'calculator' } }, { SCHEDULE_AGENT: 'security_researcher' });
+    expect(outputs.target_repo).toBe('TheDeepestSpace/calculator');
+    expect(JSON.parse(outputs.access)).toEqual([{ repo: 'TheDeepestSpace/calculator', scope: 'read' }]);
+    expect(() => run('schedule', { schedule: '30 5 * * *' }, { ...env, SCHEDULE_PROJECT: 'TheDeepestSpace/the-intern-data' }))
+      .toThrow(/not in trigger.schedule.projects/);
+  });
+
+  it('fails closed on a schedule event that names no agent', () => {
+    expect(() => run('schedule', { schedule: '30 5 * * *' })).toThrow(/SCHEDULE_AGENT/);
   });
 });
 

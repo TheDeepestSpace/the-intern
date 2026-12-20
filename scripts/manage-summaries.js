@@ -1,4 +1,5 @@
 const fs = require('fs');
+const os = require('os');
 const crypto = require('crypto');
 const { execSync } = require('child_process');
 const path = require('path');
@@ -35,8 +36,8 @@ function runGit(cmd, options = {}) {
 
 // Defensively mark cwd as safe regardless of what a prior step (e.g. actions/checkout)
 // configured, since that config may not be visible here (different container/UID).
-function ensureSafeDirectory() {
-  runGit(`config --global --add safe.directory "${process.cwd()}"`, { allowFailure: true });
+function ensureSafeDirectory(dir = process.cwd()) {
+  runGit(`config --global --add safe.directory "${dir}"`, { allowFailure: true });
 }
 
 function normalizeBackend(backend) {
@@ -144,6 +145,13 @@ function resolveBackend(requestedBackend, backendExplicit, persistedBackend) {
 // Pushes one summary commit to the per-issue orphan branch on the-intern-data.
 // Sets process.exitCode = 1 on failure — there is no fallback store, so a
 // failed save here is a real data-loss event, not a soft-degrade.
+//
+// All branch switching happens inside a throwaway detached worktree, never the
+// caller's own checkout (issue #359): the dispatcher runs this script at the
+// workspace root (the agent-infra checkout), and the previous in-place
+// `checkout --orphan` + `rm -rf .` deleted every tracked file there —
+// including scripts/ — so the later "Upload run log" step could no longer
+// find manage-run-log.js. Same pattern as manage-run-log.js's withWorktree.
 async function saveSummaryToDataRepo(targetRepo, issueNumber, promptText, resultText, backend, remoteUrl) {
   ensureSafeDirectory();
   const branchName = getBranchName(targetRepo, issueNumber);
@@ -157,19 +165,24 @@ async function saveSummaryToDataRepo(targetRepo, issueNumber, promptText, result
   const maxAttempts = 3;
   let builtContent = '';
 
+  const worktreeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'summary-save-'));
+  const gitOpts = { cwd: worktreeDir };
+
   try {
-    runGit('config user.name "the-intern-bot[bot]"');
-    runGit('config user.email "the-intern-bot[bot]@users.noreply.github.com"');
+    runGit(`worktree add --detach "${worktreeDir}"`);
+    ensureSafeDirectory(worktreeDir);
+    runGit('config user.name "the-intern-bot[bot]"', gitOpts);
+    runGit('config user.email "308992161+the-intern-bot[bot]@users.noreply.github.com"', gitOpts);
 
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
       if (attempt > 1) {
         // Detach so the branch ref is free, drop our stale local copy, and
         // re-fetch the branch's current tip before rebuilding our commit on it.
-        runGit('checkout --detach');
-        runGit(`branch -D ${branchName}`);
+        runGit('checkout --detach', gitOpts);
+        runGit(`branch -D ${branchName}`, gitOpts);
         await runWithRetryOnNotFound(remoteUrl, (url) => {
           remoteUrl = url;
-          return runGit(`fetch ${url} ${branchName}:${branchName}`);
+          return runGit(`fetch ${url} ${branchName}:${branchName}`, gitOpts);
         });
       }
 
@@ -179,10 +192,10 @@ async function saveSummaryToDataRepo(targetRepo, issueNumber, promptText, result
       // existing branch may carry another run's already-pushed summary, which must
       // stay in place (and in the tree) rather than being wiped by this attempt.
       try {
-        runGit(`checkout --orphan ${branchName}`);
-        runGit('rm -rf .');
+        runGit(`checkout --orphan ${branchName}`, gitOpts);
+        runGit('rm -rf --ignore-unmatch .', gitOpts);
       } catch (err) {
-        runGit(`checkout ${branchName}`);
+        runGit(`checkout ${branchName}`, gitOpts);
       }
 
       const timestamp = new Date().toISOString();
@@ -201,17 +214,17 @@ ${resultText || 'N/A'}
 `;
       builtContent = summaryContent;
 
-      fs.mkdirSync(dirPath, { recursive: true });
+      fs.mkdirSync(path.join(worktreeDir, dirPath), { recursive: true });
       const filename = path.join(dirPath, `${Date.now()}-${crypto.randomUUID()}.md`);
-      fs.writeFileSync(filename, summaryContent, 'utf8');
+      fs.writeFileSync(path.join(worktreeDir, filename), summaryContent, 'utf8');
 
-      runGit(`add ${filename}`);
-      runGit(`commit -m "summary: ${targetRepo} #${issueNumber} at ${timestamp}"`);
+      runGit(`add ${filename}`, gitOpts);
+      runGit(`commit -m "summary: ${targetRepo} #${issueNumber} at ${timestamp}"`, gitOpts);
 
       try {
         await runWithRetryOnNotFound(remoteUrl, (url) => {
           remoteUrl = url;
-          return runGit(`push ${url} ${branchName}`);
+          return runGit(`push ${url} ${branchName}`, gitOpts);
         });
         console.log(`Pushed summary to the-intern-data:${branchName}`);
         return builtContent;
@@ -227,6 +240,14 @@ ${resultText || 'N/A'}
   } catch (err) {
     console.error(`Failed to save session summary for ${targetRepo} #${issueNumber}: ${err.message}`);
     process.exitCode = 1;
+  } finally {
+    // Free the branch ref before deleting it: a branch checked out in the
+    // worktree can't be branch -D'd, and a stale local ref would make the next
+    // same-process fetch (`fetch url branch:branch`) fail as non-fast-forward.
+    runGit('checkout --detach', { ...gitOpts, allowFailure: true });
+    runGit(`branch -D ${branchName}`, { allowFailure: true });
+    runGit(`worktree remove --force "${worktreeDir}"`, { allowFailure: true });
+    fs.rmSync(worktreeDir, { recursive: true, force: true });
   }
 
   return builtContent;

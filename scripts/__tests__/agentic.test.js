@@ -1,7 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import YAML from 'yaml';
 import { describe, it, expect } from 'vitest';
-import { loadSpec, explain, accessAllows, route, branchPattern, resolveAction, eventFromWebhook, eventFromTelegram } from '../lib/agentic-yaml.js';
+import { loadSpec, loadSpecObject, explain, accessAllows, route, branchPattern, resolveAction, eventFromWebhook, eventFromTelegram } from '../lib/agentic-yaml.js';
 import { main } from '../validate-agentic.js';
 
 const ROOT_FILE = path.join(import.meta.dirname, '..', '..', 'agentic.yaml');
@@ -109,6 +110,77 @@ describe('validation', () => {
     expect(errs(`  a:\n    trigger: {manual: {}}\n    prompt: hi\n    actions: [{name: x, dispatch_agent: {agent: ghost}}]\n`).join()).toMatch(/unknown agent 'ghost'/);
   });
 
+  it('validates system triggers (ci_failure, merge_conflict, review)', () => {
+    const ok = `  a:
+    trigger: {ci_failure: {pr_authors: ["bot[bot]"], skip_preexisting: true}}
+    access: {repos: [{name: $trigger.ci_failure.repo, scope: read/write}]}
+    prompt: 'fix $repo#$issue_number'
+    request: 'CI failed ($trigger.ci_failure.conclusion) at $trigger.ci_failure.head_sha'
+`;
+    expect(errs(ok)).toEqual([]);
+    // The PR-author gate is mandatory: no list must never mean "any PR".
+    expect(errs(ok.replace('pr_authors: ["bot[bot]"], ', '')).join()).toMatch(/pr_authors: non-empty list required/);
+    expect(errs(ok.replace('pr_authors: ["bot[bot]"]', 'pr_authors: []')).join()).toMatch(/pr_authors: non-empty list required/);
+    expect(errs(ok.replace('    request:', '    #request:')).join()).toMatch(/request: required for a ci_failure trigger/);
+    expect(errs(ok.replace('$trigger.ci_failure.head_sha', '$trigger.ci_failure.nope')).join()).toMatch(/unknown variable/);
+    expect(errs(ok.replace("skip_preexisting: true", "dedup: 2h")).join()).toMatch(/dedup/);
+    expect(errs(`  a:\n    trigger: {merge_conflict: {pr_authors: [x], skip_preexisting: true}}\n    prompt: hi\n    request: hi\n`).join()).toMatch(/unknown key 'skip_preexisting'/);
+    expect(errs(`  a:\n    trigger: {review: {pr_authors: [x]}}\n    prompt: hi\n    request: hi\n`).join()).toMatch(/reviewers: non-empty list required/);
+    expect(errs(`  a:\n    trigger: {comment: {}}\n    prompt: hi\n    request: hi\n`).join()).toMatch(/request: only valid with/);
+    // Free text is never a trusted source for a repo, but the event's repo is.
+    expect(errs(ok.replace('$trigger.ci_failure.repo', '$trigger.ci_failure.conclusion')).join()).toMatch(/not a trusted source/);
+  });
+
+  it('validates schedule job agents', () => {
+    const ok = `  j:
+    trigger: {schedule: {cron: '0 7 * * *'}}
+    job: cleanup-data-branches
+    concurrency: grp
+    secrets: [DATA_REPO_TOKEN]
+    settings: {n: 3, flag: true}
+`;
+    expect(errs(ok)).toEqual([]);
+    expect(errs(ok.replace('job: cleanup-data-branches', 'job: rm-rf')).join()).toMatch(/job: must be one of/);
+    // A schedule agent without `job:` is an LLM session and needs the prompt
+    // rules (here: it has none of prompt|prompt_file but keeps job-only keys).
+    expect(errs(ok.replace('    job: cleanup-data-branches\n', '')).join()).toMatch(/prompt\|prompt_file/);
+    expect(errs(ok + '    prompt: hi\n').join()).toMatch(/prompt: not allowed on a job agent/);
+    expect(errs(ok.replace("'0 7 * * *'", "'0 7 *'")).join()).toMatch(/5-field cron/);
+    expect(errs(ok.replace('{n: 3, flag: true}', '{n: [1]}')).join()).toMatch(/settings.n: must be a scalar/);
+    expect(errs(`  a:\n    trigger: {manual: {}}\n    prompt: hi\n    job: update-model-list\n`).join()).toMatch(/job: only valid with a schedule trigger/);
+    expect(errs(ok.replace('agents:', '') + `  k:\n    trigger: {schedule: {cron: '0 7 * * *'}}\n    job: update-model-list\n`).join()).toMatch(/ambiguous trigger/);
+    // A job takes no project pick.
+    expect(errs(ok.replace("{cron: '0 7 * * *'}", "{cron: '0 7 * * *', projects: [proj]}")).join()).toMatch(/projects: only valid on a scheduled LLM agent/);
+  });
+
+  it('validates scheduled LLM agents (prompt + projects pick, read-only)', () => {
+    const ok = `  s:
+    trigger:
+      schedule:
+        cron: '15 9 * * *'
+        projects: [proj, data]
+    access:
+      repos:
+        - { name: \$trigger.schedule.project, scope: read }
+    prompt: 'audit \$repo (picked: \$trigger.schedule.project)'
+    request: 'Repository to audit today: \$repo.'
+    concurrency: grp
+    secrets: [TG_BOT_TOKEN]
+`;
+    expect(errs(ok)).toEqual([]);
+    // Default-deny: every pickable project must be a declared alias.
+    expect(errs(ok.replace('[proj, data]', '[proj, ghost]')).join()).toMatch(/undefined repo alias 'ghost'/);
+    expect(errs(ok.replace('[proj, data]', '[]')).join()).toMatch(/projects: non-empty list/);
+    // The pick itself is always read-only, and a schedule agent never gets '*'
+    // or a repo outside `repos:`.
+    expect(errs(ok.replace('scope: read', 'scope: read/write')).join()).toMatch(/must be read-only/);
+    expect(errs(ok.replace('$trigger.schedule.project', "'*'")).join()).toMatch(/'\*' is not allowed on a schedule agent/);
+    expect(errs(ok.replace('$trigger.schedule.project', 'Acme/other')).join()).toMatch(/may only reach aliases declared in 'repos:'/);
+    // $trigger.schedule.project exists only when the trigger declares projects.
+    expect(errs(ok.replace('        projects: [proj, data]\n', '')).join()).toMatch(/unknown variable/);
+    expect(errs(ok.replace('$repo.', '$trigger.schedule.nope.')).join()).toMatch(/unknown variable/);
+  });
+
   it('flags ambiguous triggers', () => {
     const e = errs(`  a:\n    trigger: {comment: {verb: go}}\n    prompt: hi\n  b:\n    trigger: {comment: {verb: GO}}\n    prompt: hi\n`);
     expect(e.join()).toMatch(/ambiguous trigger/);
@@ -134,12 +206,12 @@ describe('trigger matching and resolution', () => {
     expect(r.agent).toBe('specage_planner');
     expect(r.access).toEqual([
       { repo: 'TheDeepestSpace/specage', scope: 'read/write' },
-      { repo: 'TheDeepestSpace/specage-data', scope: 'read' },
+      { repo: 'TheDeepestSpace/specage-data', scope: 'read/write' },
     ]);
     expect(r.prompt_file.repo).toBe('TheDeepestSpace/specage');
     expect(r.prompt_pinned).toBe(false);
     expect(accessAllows(r, 'TheDeepestSpace/specage', 'write')).toBe(true);
-    expect(accessAllows(r, 'TheDeepestSpace/specage-data', 'write')).toBe(false);
+    expect(accessAllows(r, 'TheDeepestSpace/specage-data', 'write')).toBe(true);
     expect(accessAllows(r, 'TheDeepestSpace/other')).toBe(false);
   });
 
@@ -164,7 +236,7 @@ describe('trigger matching and resolution', () => {
   it('parses comment verb and declared params; default otherwise', () => {
     const ev = body => ({ kind: 'comment', repo: 'TheDeepestSpace/the-intern', author: 'u', on: 'issue', issue_number: 7, body });
     const r = explain(spec, ev('@the-intern-bot backend=codex model=gpt-x fix it'));
-    expect(r).toMatchObject({ matched: true, agent: 'default', backend: 'codex', model: 'gpt-x', effort: 'default', timeout_seconds: 3600 });
+    expect(r).toMatchObject({ matched: true, agent: 'default', backend: 'codex', model: 'gpt-x', effort: 'default', timeout_seconds: 21600 });
     expect(r.access).toEqual([{ repo: 'TheDeepestSpace/the-intern', scope: 'read/write' }]);
     expect(r.prompt).toMatch(/^You are @the-intern-bot working on repository TheDeepestSpace\/the-intern, issue\/PR #7\.\nYou have access to the GitHub CLI/);
     expect(explain(spec, ev('@the-intern-bot')).backend).toBe('claude');
@@ -205,6 +277,32 @@ describe('trigger matching and resolution', () => {
     expect(explain(s, { kind: 'issue', repo: 'Acme/x', author: 'u', action: 'opened', number: 1 }).reason).toMatch(/ambiguous/);
   });
 
+  it('picks a scheduled project deterministically from the date, read-only', () => {
+    const projects = spec.agents.security_researcher.trigger.schedule.projects;
+    const day = explain(spec, { kind: 'schedule', agent: 'security_researcher', date: '2026-12-12' });
+    expect(day.matched).toBe(true);
+    const alias = projects.find(p => spec.repos[p] === day.access[0].repo);
+    expect(alias).toBeDefined();
+    expect(day.access).toEqual([{ repo: spec.repos[alias], scope: 'read' }]);
+    expect(day.request).toContain(day.access[0].repo);
+    // Same date, same pick (stateless; re-runs audit the same repo).
+    expect(explain(spec, { kind: 'schedule', agent: 'security_researcher', date: '2026-12-12' }).access).toEqual(day.access);
+    expect(accessAllows(day, day.access[0].repo, 'write')).toBe(false);
+    expect(accessAllows(day, 'TheDeepestSpace/the-intern-data')).toBe(false);
+  });
+
+  it('takes a schedule project override only from the listed projects', () => {
+    const byAlias = explain(spec, { kind: 'schedule', agent: 'security_researcher', project: 'calculator' });
+    expect(byAlias.access).toEqual([{ repo: 'TheDeepestSpace/calculator', scope: 'read' }]);
+    const byRepo = explain(spec, { kind: 'schedule', agent: 'security_researcher', project: 'TheDeepestSpace/calculator' });
+    expect(byRepo.access).toEqual(byAlias.access);
+    const bad = explain(spec, { kind: 'schedule', agent: 'security_researcher', project: 'TheDeepestSpace/the-intern-data' });
+    expect(bad.matched).toBe(false);
+    expect(bad.reason).toMatch(/not in trigger.schedule.projects/);
+    // Job agents keep matching with no pick.
+    expect(explain(spec, { kind: 'schedule', agent: 'nightly_crawl', date: '2026-12-12' }).matched).toBe(true);
+  });
+
   it('applies pr/issue label filters and agent overrides of defaults', () => {
     const s = loadSpec(`${BASE}  a:\n    trigger: {pull_request: {events: [opened], labels: [review]}}\n    timeout: 5m\n    prompt: look at $repo#$issue_number\n`).spec;
     const ev = labels => ({ kind: 'pull_request', repo: 'Acme/x', author: 'u', action: 'opened', number: 4, labels });
@@ -219,8 +317,8 @@ describe('cutover behaviours (issue #273)', () => {
 
   it('strips every mention and the leading declared tokens into `text`, like parse-trigger.js did', () => {
     expect(explain(spec, comment('hey @the-intern-bot please help')).text).toBe('hey please help');
-    const r = explain(spec, comment('@the-intern-bot codex model=gpt-x effort=high specage=true fix the -c model="sol" flag'));
-    expect(r.params).toEqual({ backend: 'codex', model: 'gpt-x', effort: 'high', specage: true });
+    const r = explain(spec, comment('@the-intern-bot codex model=gpt-x effort=high fix the -c model="sol" flag'));
+    expect(r.params).toEqual({ backend: 'codex', model: 'gpt-x', effort: 'high' });
     expect(r.text).toBe('fix the -c model="sol" flag');
     // An undeclared key=value ends the control-token run and stays prompt text.
     expect(explain(spec, comment('@the-intern-bot foo=1 model=x do it')).text).toBe('foo=1 model=x do it');
@@ -237,26 +335,29 @@ describe('cutover behaviours (issue #273)', () => {
     expect(explain(spec, comment('backend=codex go', { implicit: true })).backend).toBe('codex');
   });
 
-  it('grants the specage data repo only when specage=true (access `when`)', () => {
-    expect(explain(spec, comment('@the-intern-bot fix')).access).toEqual([{ repo: 'TheDeepestSpace/the-intern', scope: 'read/write' }]);
-    expect(explain(spec, comment('@the-intern-bot specage=true implement')).access).toEqual([
-      { repo: 'TheDeepestSpace/the-intern', scope: 'read/write' },
-      { repo: 'TheDeepestSpace/specage-data', scope: 'read' },
-    ]);
-    expect(explain(spec, comment('@the-intern-bot specage=yes implement')).access).toHaveLength(1);
+  it('no longer special-cases specage=true (replaced by dispatch_agent); `when` still needs a boolean param', () => {
+    const r = explain(spec, comment('@the-intern-bot specage=true implement'));
+    expect(r.access).toEqual([{ repo: 'TheDeepestSpace/the-intern', scope: 'read/write' }]);
+    expect(r.text).toBe('specage=true implement');
     expect(errs(`  a:\n    trigger: {comment: {params: {x: string}}}\n    access: {repos: [{name: data, scope: read, when: $trigger.comment.param.x}]}\n    prompt: hi\n`).join()).toMatch(/boolean param/);
     expect(errs(`  a:\n    trigger: {comment: {params: {x: boolean}}}\n    access: {repos: [{name: data, scope: read, when: $trigger.comment.param.x}]}\n    prompt: hi\n`)).toEqual([]);
   });
 
   it('takes backend/model/effort from anywhere in a telegram message and strips them', () => {
     const r = explain(spec, { kind: 'telegram', chat_id: 1, message_id: 2, body: 'please model=opus do it effort=high' });
-    expect(r).toMatchObject({ backend: 'claude', model: 'opus', effort: 'high', timeout_seconds: 2700, text: 'please do it' });
+    expect(r).toMatchObject({ backend: 'claude', model: 'opus', effort: 'high', timeout_seconds: 21600, text: 'please do it' });
   });
 
   it('resolves prompt files and validates prompt_file.ref vars', () => {
     const r = explain(spec, { kind: 'commit', repo: 'TheDeepestSpace/specage-data', branch: 'specages/specage/spec', author: 'specage-app[bot]', sha: 'abc' });
     expect(r.prompt_file).toEqual({ repo: 'TheDeepestSpace/specage', ref: null, path: 'protocol/PROTOCOL.md' });
-    expect(r.actions).toEqual([{ name: 'dispatch agent to implement issue', parameters: { issue_number: 'integer' }, kind: 'dispatch_agent' }]);
+    expect(r.actions.map((a) => a.name)).toEqual([
+      'dispatch agent to implement issue',
+      'dispatch agent to fix CI on existing PR',
+      'dispatch agent to fix merge conflicts on existing PR',
+      'dispatch agent to re-review existing PR',
+    ]);
+    expect(r.actions[0]).toEqual({ name: 'dispatch agent to implement issue', parameters: { issue_number: 'integer' }, kind: 'dispatch_agent' });
     const pinned = loadSpec(`${BASE}  a:\n    trigger: {commit: {repo: data, branch: x/@p, author: b}}\n    access: {repos: [{name: data, scope: read}]}\n    prompt_file: {repo: data, ref: $trigger.commit.sha, path: P.md}\n`).spec;
     const e = explain(pinned, { kind: 'commit', repo: 'Acme/data', branch: 'x/y', author: 'b', sha: 'deadbeef' });
     expect(e.prompt_file.ref).toBe('deadbeef');
@@ -288,10 +389,111 @@ describe('cutover behaviours (issue #273)', () => {
     expect(eventFromWebhook(spec, 'push', {
       ref: 'refs/heads/specages/p/spec', after: 'abc', sender: { login: 's' }, repository: { full_name: 'A/d' },
       head_commit: { message: 'm' }, commits: [{ added: ['x'], modified: ['y'] }, { removed: ['x'] }],
-    })).toEqual({ kind: 'commit', repo: 'A/d', author: 's', branch: 'specages/p/spec', sha: 'abc', deleted: false, message: 'm', paths: ['x', 'y'] });
+    })).toEqual({ kind: 'commit', repo: 'A/d', author: 's', branch: 'specages/p/spec', sha: 'abc', deleted: false, message: 'm', paths: ['x', 'y'], commits: [{ message: '', paths: ['x', 'y'] }, { message: '', paths: ['x'] }] });
     expect(eventFromWebhook(spec, 'push', { ref: 'refs/tags/v1' })).toBeNull();
     expect(eventFromWebhook(spec, 'push', { ref: 'refs/heads/b', after: '0'.repeat(40), deleted: true }).deleted).toBe(true);
     expect(eventFromWebhook(spec, 'star', {})).toBeNull();
     expect(eventFromTelegram({ chat: { id: 1 }, message_id: 2, caption: 'c' })).toEqual({ kind: 'telegram', chat_id: 1, message_id: 2, body: 'c' });
+  });
+});
+
+describe('relays', () => {
+  it('rejects a relay without an author or workflow', () => {
+    const raw = JSON.parse(JSON.stringify(loadSpec(fs.readFileSync(ROOT_FILE, 'utf8')).spec));
+    raw.relays = { r: { repo: 'specage_data', branch: 'b', paths: ['x'] } };
+    expect(loadSpecObject(raw).errors.join()).toMatch(/relays\.r\.author|relays\.r\.workflow/);
+  });
+});
+
+describe('ci_failure trigger: head_branch route', () => {
+  const AGENTS = `
+  plain:
+    trigger: { ci_failure: { pr_authors: [bot] } }
+    access: { repos: [{ name: $trigger.ci_failure.repo, scope: read/write }] }
+    prompt: hi
+    request: fix
+  routed:
+    trigger: { ci_failure: { pr_authors: [bot], head_branch: 'specage/*' } }
+    access: { repos: [{ name: $trigger.ci_failure.repo, scope: read/write }] }
+    prompt: hi
+    request: fix
+`;
+  const ev = (o = {}) => ({ kind: 'ci_failure', repo: 'Acme/proj', author: '', number: 3, pr_author: 'bot', conclusion: 'failure', head_sha: 'abc', html_url: '', head_ref: 'specage/x', ...o });
+  const s = () => { const r = load(AGENTS); expect(r.errors).toEqual([]); return { ...r.spec, bot: 'bot' }; };
+  it('routes specage/* to the routed agent, everything else to plain', () => {
+    expect(route(s(), ev()).name).toBe('routed');
+    expect(route(s(), ev({ head_ref: 'feature/x' })).name).toBe('plain');
+    expect(route(s(), ev({ head_ref: '' })).name).toBe('plain');
+  });
+  it('rejects head_branch on review triggers (allowed on ci_failure and merge_conflict)', () => {
+    expect(errs(`  a:\n    trigger: {review: {pr_authors: [x], reviewers: [y], head_branch: 'a/*'}}\n    prompt: hi\n    request: hi\n`).join()).toMatch(/head_branch/);
+  });
+});
+
+describe('comment trigger: head_branch route', () => {
+  const AGENTS = `
+  default:
+    trigger: { comment: { verb: '*', on: [issue, pr, review_thread] } }
+    access: { repos: [{ name: $trigger.comment.repo, scope: read/write }] }
+    prompt: hi $repo
+  routed:
+    trigger: { comment: { verb: '*', on: [pr, review_thread], head_branch: 'specage/*', max_attempts: 3 } }
+    access: { repos: [{ name: $trigger.comment.repo, scope: read/write }] }
+    prompt: routed $repo
+`;
+  const spec = () => load(AGENTS);
+  const ev = (o = {}) => ({ kind: 'comment', repo: 'Acme/proj', author: 'alice', on: 'pr', issue_number: 3, body: '@bot go', implicit: false, head_ref: 'specage/x', review_state: '', ...o });
+  const spec2 = () => { const r = spec(); expect(r.errors).toEqual([]); return { ...r.spec, bot: 'bot' }; };
+
+  it('glob match picks the routed agent over the catch-all', () => {
+    expect(route(spec2(), ev()).name).toBe('routed');
+  });
+  it('other branches (and issues) fall back to default', () => {
+    expect(route(spec2(), ev({ head_ref: 'feature/x' })).name).toBe('default');
+    expect(route(spec2(), ev({ head_ref: '' })).name).toBe('default');
+    expect(route(spec2(), ev({ on: 'issue', head_ref: '' })).name).toBe('default');
+  });
+  it('glob does not cross slashes', () => {
+    expect(route(spec2(), ev({ head_ref: 'specage/a/b' })).name).toBe('default');
+  });
+  it('implicit thread replies do not fire the routed agent; changes_requested does', () => {
+    const s = spec2();
+    expect(route(s, ev({ body: 'status update', implicit: true })).name).toBe('default');
+    expect(route(s, ev({ body: '', implicit: false, review_state: 'changes_requested' })).name).toBe('routed');
+    expect(route(s, ev({ body: 'lgtm', review_state: 'approved' }))).toBeNull();
+  });
+  it('validates head_branch / max_attempts', () => {
+    expect(errs(`
+  a:
+    trigger: { comment: { verb: '*', max_attempts: 2 } }
+    access: { repos: [{ name: $trigger.comment.repo, scope: read }] }
+    prompt: x
+`).join('\n')).toMatch(/max_attempts/);
+    expect(errs(`
+  a:
+    trigger: { comment: { verb: '*', head_branch: 5 } }
+    access: { repos: [{ name: $trigger.comment.repo, scope: read }] }
+    prompt: x
+`).join('\n')).toMatch(/head_branch/);
+  });
+  it('eventFromWebhook takes the head ref from the payload or the worker-fetched one', () => {
+    const s = spec2();
+    const review = { action: 'submitted', review: { user: { login: 'a' }, body: '', state: 'CHANGES_REQUESTED' }, pull_request: { number: 3, user: { login: 'b' }, head: { ref: 'specage/y' } }, repository: { full_name: 'Acme/proj' } };
+    expect(eventFromWebhook(s, 'pull_request_review', review)).toMatchObject({ head_ref: 'specage/y', review_state: 'changes_requested' });
+    const ic = { comment: { user: { login: 'a' }, body: 'x' }, issue: { number: 3, pull_request: {} }, repository: { full_name: 'Acme/proj' } };
+    expect(eventFromWebhook(s, 'issue_comment', ic, { head_ref: 'specage/z' }).head_ref).toBe('specage/z');
+  });
+});
+
+describe('specage routes can request a re-review after pushing', () => {
+  const raw = YAML.parse(rootText).agents;
+  for (const name of ['specage_pr', 'ci_fixer_specage', 'conflict_fixer_specage']) {
+    it(`${name} has write access to the specage data repo (review request is in the shared assemble-prompt block)`, () => {
+      expect(raw[name].access.repos).toContainEqual({ name: 'specage_data', scope: 'read/write' });
+      expect(raw[name].request || '').not.toMatch(/Re-request review/);
+    });
+  }
+  it('specage_pr routes comments on specage/* PR heads', () => {
+    expect(raw.specage_pr.trigger.comment.head_branch).toBe('specage/*');
   });
 });

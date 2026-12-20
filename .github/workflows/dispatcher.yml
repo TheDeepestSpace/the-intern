@@ -25,6 +25,11 @@ on:
       installation_id:
         description: 'GitHub App Installation ID (optional)'
         required: false
+      # Generic caller entrypoint: one JSON object validated against the
+      # `dispatch` allowlist in agentic.yaml (README "dispatch_agent").
+      dispatch:
+        description: 'dispatch_agent request JSON: prompt, repo (optional), issue/pr (optional), backend, model, access, callback, context, attempt, max_attempts (optional)'
+        required: false
 
 permissions:
   contents: read
@@ -54,6 +59,7 @@ jobs:
       prompt_ref: ${{ steps.parse.outputs.prompt_ref }}
       prompt_path: ${{ steps.parse.outputs.prompt_path }}
       actions_count: ${{ steps.parse.outputs.actions_count }}
+      callback_repo: ${{ steps.parse.outputs.callback_repo }}
     steps:
       - name: Checkout agent-infra
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -70,6 +76,7 @@ jobs:
         env:
           INPUT_AGENT: ${{ github.event.inputs.agent }}
           INPUT_PARAMETERS: ${{ github.event.inputs.parameters }}
+          INPUT_DISPATCH: ${{ github.event.inputs.dispatch }}
           INPUT_TARGET_REPO: ${{ github.event.inputs.target_repo }}
           INPUT_PR_NUMBER: ${{ github.event.inputs.pr_number }}
           INPUT_COMMENT_BODY: ${{ github.event.inputs.comment_body }}
@@ -112,6 +119,7 @@ jobs:
 
       - name: Mint temporary token for image check
         id: temp_token
+        if: steps.parse.outputs.access != '[]'
         run: node scripts/mint-installation-token.js
         env:
           APP_ID: ${{ secrets.APP_ID }}
@@ -190,7 +198,7 @@ jobs:
 
       - name: Mint temporary token for base image access
         id: temp_token
-        if: steps.fallback_check.outputs.is_fallback != 'true'
+        if: steps.fallback_check.outputs.is_fallback != 'true' && needs.detect-image.outputs.access != '[]'
         run: node scripts/mint-installation-token.js
         env:
           APP_ID: ${{ secrets.APP_ID }}
@@ -309,8 +317,8 @@ jobs:
       CODEX_HOME: /home/dev/.codex
       # Every `run:` step below redirects its own stdout/stderr into this file
       # instead of streaming to the public Actions log (issue #224); the
-      # "Upload run log on failure" step at the end of the job is the only
-      # thing that ever reads it back out, and only when the job failed.
+      # "Upload run log" step at the end of the job is the only
+      # thing that ever reads it back out (to private the-intern-data, #335).
       LOG_FILE: /tmp/run.log
     steps:
       - name: Checkout agent-infra
@@ -323,7 +331,6 @@ jobs:
       # consuming needs.detect-image.outputs.* via a step `env:` key below
       # (issue #226) — see that job's upload step for why.
       - name: Download request text and resolved agent from detect-image job
-        if: needs.detect-image.outputs.target_repo != ''
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: clean-prompt-${{ github.run_id }}
@@ -332,6 +339,8 @@ jobs:
       # those repositories, contents read-only when every entry is `read`.
       - name: Mint installation token
         id: token
+        # Targetless dispatch with no granted access: no repositories to scope to.
+        if: needs.detect-image.outputs.access != '[]'
         run: |
           exec >> "$LOG_FILE" 2>&1
           node scripts/mint-installation-token.js
@@ -359,6 +368,7 @@ jobs:
           PERMISSIONS: '{"contents":"read","metadata":"read"}'
 
       - name: Fetch prompt file
+        id: fetch_prompt
         if: needs.detect-image.outputs.prompt_repo != ''
         run: |
           exec >> "$LOG_FILE" 2>&1
@@ -377,6 +387,15 @@ jobs:
           repository: ${{ needs.detect-image.outputs.target_repo }}
           token: ${{ steps.token.outputs.token }}
           path: target
+
+      # Targetless dispatch: no repo to check out, but the agent step still needs a
+      # valid git working directory (it takes its targets from the prompt).
+      - name: Create empty workspace (no target repository)
+        if: needs.detect-image.outputs.target_repo == ''
+        run: |
+          exec >> "$LOG_FILE" 2>&1
+          mkdir target
+          git -C target init -q
 
       - name: Fetch prior session summary context
         id: summary_context
@@ -430,7 +449,6 @@ jobs:
       # the devcontainer postStartCommand step below (issue #207) — without either
       # step duplicating a slightly-different copy of this logic.
       - name: Ensure dev user and workspace ownership
-        if: needs.detect-image.outputs.target_repo != ''
         working-directory: target
         run: |
           exec >> "$LOG_FILE" 2>&1
@@ -499,7 +517,6 @@ jobs:
           CODEX_AUTH_JSON: ${{ secrets.CODEX_AUTH_JSON }}
 
       - name: Run agent (fresh session per trigger, as non-root user)
-        if: needs.detect-image.outputs.target_repo != ''
         working-directory: target
         env:
           AGENT: ${{ needs.detect-image.outputs.agent }}
@@ -541,7 +558,7 @@ jobs:
           # Prompt = the agent's prompt (inline from agentic.yaml, or the
           # fetched prompt_file + snippets) followed by the runtime-assembled
           # parts (access list, workspace-restore note, inline-review-thread
-          # reply rule, specage block, declared actions, shared-style.md, the
+          # reply rule, dispatch block, declared actions, shared-style.md, the
           # prior-run summary) and "New request:" + the request text. Written
           # here, in the trusted root context, so the untrusted request only
           # ever reaches the agent through /tmp/prompt.txt.
@@ -681,7 +698,7 @@ jobs:
               "cd \"$TARGET_DIR\"",
               "git config --global --add safe.directory \"$TARGET_DIR\"",
               "git config user.name \"the-intern-bot[bot]\"",
-              "git config user.email \"the-intern-bot[bot]@users.noreply.github.com\"",
+              "git config user.email \"308992161+the-intern-bot[bot]@users.noreply.github.com\"",
               "mkdir -p \"$HOME/.claude\"",
               // Unquoted heredoc delimiter here (STOPHOOKEOF, not a quoted variant) since this
               // whole script string is itself wrapped in single quotes by the outer node -e
@@ -714,7 +731,7 @@ jobs:
           # installation-token cap without needing to reach the already-running
           # agent process (re-exporting env vars mid-step doesn't propagate to
           # an already-spawned process or its children).
-          if command -v gh >/dev/null 2>&1; then
+          if [ -n "$GH_TOKEN" ] && command -v gh >/dev/null 2>&1; then
             INIT_TOKEN="$GH_TOKEN" env -u GH_TOKEN -u GITHUB_TOKEN su dev -c 'echo "$INIT_TOKEN" | gh auth login --with-token && gh auth setup-git'
           fi
 
@@ -724,17 +741,21 @@ jobs:
           # dev user — the same untrusted context the agent CLI runs in.
           # Killed by PID as soon as the agent process exits, before any
           # always() cleanup steps.
-          node "$GITHUB_WORKSPACE/scripts/refresh-gh-token.js" &
-          REFRESHER_PID=$!
+          if [ -n "$GH_TOKEN" ]; then
+            node "$GITHUB_WORKSPACE/scripts/refresh-gh-token.js" &
+            REFRESHER_PID=$!
+          fi
           # su dev -c below runs under this step's default set -e, so a
           # non-zero exit (e.g. the agent CLI failing) would skip straight
           # past the kill/wait further down and leak the refresher process.
-          trap 'kill "$REFRESHER_PID" 2>/dev/null || true; wait "$REFRESHER_PID" 2>/dev/null || true' EXIT
+          trap '[ -n "$REFRESHER_PID" ] && { kill "$REFRESHER_PID" 2>/dev/null || true; wait "$REFRESHER_PID" 2>/dev/null || true; }' EXIT
 
           env -u TG_BOT_TOKEN -u TG_ADMIN_CHAT_ID -u DATA_REPO_TOKEN -u APP_ID -u APP_PRIVATE_KEY -u GH_TOKEN -u GITHUB_TOKEN su dev -c /tmp/run_as_dev.sh
 
-          kill "$REFRESHER_PID" 2>/dev/null || true
-          wait "$REFRESHER_PID" 2>/dev/null || true
+          if [ -n "$REFRESHER_PID" ]; then
+            kill "$REFRESHER_PID" 2>/dev/null || true
+            wait "$REFRESHER_PID" 2>/dev/null || true
+          fi
           trap - EXIT
 
           # the agent's own gh calls are how it normally reports back; if the session
@@ -848,25 +869,90 @@ jobs:
           # #124) — the-intern-data is now the sole session-summary store.
           DATA_REPO_TOKEN: ${{ secrets.DATA_REPO_TOKEN }}
 
-      # Pushes whatever accumulated in $LOG_FILE (issue #224) to the-intern-data
-      # (private) so a post-mortem is possible after the public log was silenced
-      # above — only runs when something in this job actually failed (failure()
-      # is true if any prior step failed and wasn't continue-on-error'd), so a
-      # successful run uploads nothing and the public log stays empty.
-      # continue-on-error like the backup step above: a failed upload of a
-      # debugging aid must not mask, or pile onto, the real failure that
-      # triggered it.
-      - name: Upload run log on failure
-        if: failure()
+      # Best-effort per-backend token/cost aggregation on the-intern-data main
+      # (issue #363); never fails the job.
+      - name: Record usage stats
+        if: always() && needs.detect-image.outputs.target_repo != ''
         continue-on-error: true
         run: |
           exec >> "$LOG_FILE" 2>&1
-          node "$GITHUB_WORKSPACE/scripts/manage-run-log.js"
+          node "$GITHUB_WORKSPACE/scripts/manage-usage-stats.js" || true
         env:
-          RUN_LOG_PREFIX: dispatcher/${{ needs.detect-image.outputs.target_repo }}/${{ needs.detect-image.outputs.issue_number }}
+          USAGE_BACKEND: ${{ needs.detect-image.outputs.backend }}
+          USAGE_MODEL: ${{ needs.detect-image.outputs.model }}
+          USAGE_STATUS: ${{ job.status }}
+          DATA_REPO_TOKEN: ${{ secrets.DATA_REPO_TOKEN }}
+
+      # Pushes whatever accumulated in $LOG_FILE (issue #224) to the-intern-data
+      # (private) so a post-mortem is possible after the public log was silenced
+      # above — runs on every outcome (always()), redacted, never echoed to the
+      # public log, an artifact or a step summary (issue #335).
+      # continue-on-error like the backup step above: a failed upload of a
+      # debugging aid must not mask, or pile onto, the real failure that
+      # triggered it.
+      # Best-effort by construction (issue #354): the step always exits 0 and
+      # reports its own exit code and redacted stderr to the public Actions
+      # log — a crash here used to hide its cause inside $LOG_FILE, the very
+      # file it then failed to upload.
+      - name: Upload run log
+        if: always()
+        continue-on-error: true
+        run: |
+          set +e
+          : "${LOG_FILE:=/tmp/run.log}"
+          STDERR_FILE="$(mktemp)"
+          node "$GITHUB_WORKSPACE/scripts/manage-run-log.js" >> "$LOG_FILE" 2> "$STDERR_FILE"
+          CODE=$?
+          if [ "$CODE" -ne 0 ]; then
+            echo "::warning::manage-run-log.js exited with code $CODE; the run log may not have been saved."
+          fi
+          # Only the script's own diagnostics reach the public log — $LOG_FILE
+          # itself stays private (issue #335). The sed is belt-and-braces for
+          # anything the script could not redact itself (e.g. raw stderr after
+          # node crashed outright).
+          sed -E -e 's#://[^/@[:space:]]+@#://***@#g' \
+                 -e 's#\b(gh[pousr]_|github_pat_)[A-Za-z0-9_]+#***#g' "$STDERR_FILE"
+          exit 0
+        env:
+          RUN_LOG_TARGET: ${{ needs.detect-image.outputs.target_repo }}
+          RUN_LOG_ISSUE: ${{ needs.detect-image.outputs.issue_number }}
+          RUN_LOG_BACKEND: ${{ needs.detect-image.outputs.backend }}
+          RUN_LOG_MODEL: ${{ needs.detect-image.outputs.model }}
+          RUN_LOG_STATUS: ${{ job.status }}
           # Lets manage-run-log.js authenticate to the-intern-data (issue
           # #124), same pattern as manage-summaries.js/manage-workspace-backup.js.
           DATA_REPO_TOKEN: ${{ secrets.DATA_REPO_TOKEN }}
+
+  # Fires the callback requested through dispatch_agent, whatever happened
+  # (success, failure, cancelled) so the caller's UI never stays "in progress".
+  # The destination was allowlisted by resolve-agent.js; the payload is only a
+  # hint, receivers re-read GitHub state. Dispatched by the app, so it never
+  # re-triggers the-intern (loop avoidance).
+  callback:
+    needs: [detect-image, ensure-agent-overlay, handle]
+    if: always() && needs.detect-image.outputs.callback_repo != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout agent-infra
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download resolved agent from detect-image job
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: clean-prompt-${{ github.run_id }}
+
+      - name: Fire callback
+        run: node scripts/send-callback.js
+        env:
+          APP_ID: ${{ secrets.APP_ID }}
+          APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
+          AGENT_FILE: agent.json
+          RUN_RESULT: ${{ needs.handle.result }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
 
   notify-failure:
     needs: [detect-image, ensure-agent-overlay, handle]

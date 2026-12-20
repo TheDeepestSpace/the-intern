@@ -98,17 +98,6 @@ describe('handleGitHub allowlist gating', () => {
     expect(await res.text()).toBe('ignored: no agent trigger matches this comment');
   });
 
-  it('skips the allowlist check entirely when ALLOWED_USERS is unset', async () => {
-    const res = await worker.fetch(
-      githubRequest({ eventType: 'star', body: issueCommentPayload() }),
-      baseGithubEnv()
-    );
-
-    // No allowlist configured, so it falls through to the event-type gate.
-    expect(res.status).toBe(200);
-    expect(await res.text()).toBe('ignored: event type');
-  });
-
   it('ignores payloads with no resolvable author when an allowlist is configured', async () => {
     const res = await worker.fetch(
       githubRequest({
@@ -346,6 +335,67 @@ describe('handleGitHub signature verification', () => {
   });
 });
 
+describe('GitHub auth gates fail closed', () => {
+  for (const [label, value] of [['unset', undefined], ['empty', ''], ['whitespace-only', '  ']]) {
+    it(`returns 500 when WEBHOOK_SECRET is ${label}`, async () => {
+      const spy = vi.spyOn(globalThis, 'fetch');
+      const res = await worker.fetch(
+        githubRequest({ body: issueCommentPayload() }),
+        baseGithubEnv({ WEBHOOK_SECRET: value })
+      );
+      expect(res.status).toBe(500);
+      expect(await res.text()).toBe('misconfigured: WEBHOOK_SECRET not set');
+      expect(spy).not.toHaveBeenCalled();
+    });
+
+    it(`returns 500 when ALLOWED_USERS is ${label}`, async () => {
+      const spy = vi.spyOn(globalThis, 'fetch');
+      const res = await worker.fetch(
+        githubRequest({ body: issueCommentPayload() }),
+        baseGithubEnv({ ALLOWED_USERS: value })
+      );
+      expect(res.status).toBe(500);
+      expect(await res.text()).toBe('misconfigured: ALLOWED_USERS not set');
+      expect(spy).not.toHaveBeenCalled();
+    });
+  }
+
+  it('rejects an unsigned request when WEBHOOK_SECRET is set', async () => {
+    const res = await worker.fetch(
+      new Request('https://example.com/webhook', {
+        method: 'POST',
+        headers: { 'X-GitHub-Event': 'issue_comment' },
+        body: JSON.stringify(issueCommentPayload()),
+      }),
+      baseGithubEnv()
+    );
+    expect(res.status).toBe(401);
+  });
+
+  it('returns 500 when ALLOWED_USERS is only commas/whitespace', async () => {
+    const res = await worker.fetch(
+      githubRequest({ body: issueCommentPayload() }),
+      baseGithubEnv({ ALLOWED_USERS: ' , ' })
+    );
+    expect(res.status).toBe(500);
+  });
+
+  it('health check lists missing config names without values', async () => {
+    const ok = await worker.fetch(new Request('https://example.com/'), { ...baseGithubEnv(), TG_WEBHOOK_SECRET: 't', ALLOWED_TG_USER_ID: '1' });
+    expect(ok.status).toBe(200);
+    const bad = await worker.fetch(
+      new Request('https://example.com/'),
+      { WEBHOOK_SECRET: 'super-secret', ALLOWED_USERS: ' , ' }
+    );
+    expect(bad.status).toBe(503);
+    const text = await bad.text();
+    expect(text).toContain('ALLOWED_USERS');
+    expect(text).toContain('TG_WEBHOOK_SECRET');
+    expect(text).toBe('misconfigured: missing ALLOWED_USERS, TG_WEBHOOK_SECRET, ALLOWED_TG_USER_ID');
+    expect(text).not.toContain('super-secret');
+  });
+});
+
 describe('handleGitHub coderabbit_review handling', () => {
   it('dispatches coderabbit_review when CodeRabbit reviews a bot-authored PR', async () => {
     const fetchSpy = mockGithubDispatchFlow();
@@ -391,7 +441,7 @@ describe('handleGitHub coderabbit_review handling', () => {
       baseGithubEnv()
     );
     expect(res.status).toBe(200);
-    expect(await res.text()).toBe('ignored: coderabbit review not on a bot-authored PR');
+    expect(await res.text()).toBe('ignored: no agent trigger matches this review');
     expect(fetchSpy).not.toHaveBeenCalled();
   });
 
@@ -405,7 +455,7 @@ describe('handleGitHub coderabbit_review handling', () => {
       baseGithubEnv()
     );
     expect(res.status).toBe(200);
-    expect(await res.text()).toBe('ignored: coderabbit review not submitted');
+    expect(await res.text()).toBe('ignored: no agent trigger matches this review');
     expect(fetchSpy).not.toHaveBeenCalled();
   });
 
@@ -466,7 +516,7 @@ describe('handleGitHub check_suite handling', () => {
       baseGithubEnv()
     );
     expect(res.status).toBe(200);
-    expect(await res.text()).toBe('ignored: no bot-authored pull requests');
+    expect(await res.text()).toBe('ignored: no agent trigger matches this check suite');
 
     const dispatchCall = fetchSpy.mock.calls.find(([input]) =>
       new URL(input.url ?? input).pathname.endsWith('/dispatches')
@@ -504,7 +554,7 @@ describe('handleGitHub check_suite handling', () => {
     );
   }
 
-  it('dedupes a second check-suite completion for the same PR + commit sha', async () => {
+  it('does not dedupe a second check-suite completion for the same PR + commit sha', async () => {
     const fetchSpy = mockCheckSuiteDispatchFlow();
     const env = baseGithubEnv();
 
@@ -520,9 +570,9 @@ describe('handleGitHub check_suite handling', () => {
       env
     );
     expect(second.status).toBe(200);
-    expect(await second.text()).toBe('ignored: ci_failure already dispatched for this PR+commit');
+    expect(await second.text()).toBe('ok');
 
-    expect(dispatchCalls(fetchSpy)).toHaveLength(1);
+    expect(dispatchCalls(fetchSpy)).toHaveLength(2);
   });
 
   it('retries on the next delivery after a failed dispatch instead of deduping it', async () => {
@@ -544,6 +594,15 @@ describe('handleGitHub check_suite handling', () => {
     expect(second.status).toBe(200);
     expect(await second.text()).toBe('ok');
     expect(dispatchCalls(fetchSpy)).toHaveLength(1);
+  });
+
+  it('caps auto-fix dispatches per PR', async () => {
+    const env = baseGithubEnv();
+    const fetchSpy = mockCheckSuiteDispatchFlow();
+    const send = () => worker.fetch(githubRequest({ eventType: 'check_suite', body: checkSuitePayload() }), env);
+    for (let i = 0; i < 10; i++) expect(await (await send()).text()).toBe('ok');
+    expect(await (await send()).text()).toBe('ignored: per-PR ci_failure attempt cap reached');
+    expect(dispatchCalls(fetchSpy)).toHaveLength(10);
   });
 
   it('dispatches again for the same PR when a different commit sha fails', async () => {

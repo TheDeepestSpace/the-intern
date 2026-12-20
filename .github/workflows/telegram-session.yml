@@ -76,8 +76,8 @@ jobs:
       CODEX_HOME: /home/dev/.codex
       # Every `run:` step below redirects its own stdout/stderr into this file
       # instead of streaming to the public Actions log (issue #224); the
-      # "Upload run log on failure" step at the end of the job is the only
-      # thing that ever reads it back out, and only when the job failed.
+      # "Upload run log" step at the end of the job is the only
+      # thing that ever reads it back out (to private the-intern-data, #335).
       LOG_FILE: /tmp/run.log
     steps:
       - name: Checkout agent-infra
@@ -144,7 +144,7 @@ jobs:
           exec >> "$LOG_FILE" 2>&1
           REPO_URL="https://github.com/TheDeepestSpace/the-intern-data.git"
           git config --global user.name "the-intern-bot[bot]"
-          git config --global user.email "the-intern-bot[bot]@users.noreply.github.com"
+          git config --global user.email "308992161+the-intern-bot[bot]@users.noreply.github.com"
           git config --global --add safe.directory "*"
           git config --global credential.helper '!f() { echo "username=x-access-token"; echo "password=$GH_TOKEN"; }; f'
 
@@ -400,7 +400,7 @@ jobs:
           # to a session improvising one, producing a commit author
           # (missing the required [bot] suffix) GitHub couldn't resolve to
           # the bot's account.
-          su dev -c 'git config --global user.name "the-intern-bot[bot]" && git config --global user.email "the-intern-bot[bot]@users.noreply.github.com"'
+          su dev -c 'git config --global user.name "the-intern-bot[bot]" && git config --global user.email "308992161+the-intern-bot[bot]@users.noreply.github.com"'
 
           # Reset the safety-net sentinel send-telegram.js writes on a
           # successful send (issue #201) — the fallback check below only
@@ -490,7 +490,7 @@ jobs:
         run: |
           exec >> "$LOG_FILE" 2>&1
           git config user.name "the-intern-bot[bot]"
-          git config user.email "the-intern-bot[bot]@users.noreply.github.com"
+          git config user.email "308992161+the-intern-bot[bot]@users.noreply.github.com"
           git add convo.md
           if git diff --cached --quiet; then
             echo "nothing to commit"
@@ -515,20 +515,37 @@ jobs:
 
       # Pushes whatever accumulated in $LOG_FILE (issue #224) to the-intern-data
       # (private) so a post-mortem is possible after the public log was silenced
-      # above — only runs when something in this job actually failed (failure()
-      # is true if any prior step failed and wasn't continue-on-error'd), so a
-      # successful run uploads nothing and the public log stays empty. No
+      # above — runs on every outcome (always()), redacted, never echoed to the
+      # public log, an artifact or a step summary (issue #335). No
       # natural per-repo/issue scoping here (unlike dispatcher.yml, a Telegram
       # session isn't tied to one target repo), so the run id alone keys the
       # log path.
-      - name: Upload run log on failure
-        if: failure()
+      # Best-effort by construction (issue #354): the step always exits 0 and
+      # reports its own exit code and redacted stderr to the public Actions
+      # log — a crash here used to hide its cause inside $LOG_FILE, the very
+      # file it then failed to upload.
+      - name: Upload run log
+        if: always()
         continue-on-error: true
         run: |
-          exec >> "$LOG_FILE" 2>&1
-          node "$GITHUB_WORKSPACE/scripts/manage-run-log.js"
+          set +e
+          : "${LOG_FILE:=/tmp/run.log}"
+          STDERR_FILE="$(mktemp)"
+          node "$GITHUB_WORKSPACE/scripts/manage-run-log.js" >> "$LOG_FILE" 2> "$STDERR_FILE"
+          CODE=$?
+          if [ "$CODE" -ne 0 ]; then
+            echo "::warning::manage-run-log.js exited with code $CODE; the run log may not have been saved."
+          fi
+          # Only the script's own diagnostics reach the public log — $LOG_FILE
+          # itself stays private (issue #335). The sed is belt-and-braces for
+          # anything the script could not redact itself (e.g. raw stderr after
+          # node crashed outright).
+          sed -E -e 's#://[^/@[:space:]]+@#://***@#g' \
+                 -e 's#\b(gh[pousr]_|github_pat_)[A-Za-z0-9_]+#***#g' "$STDERR_FILE"
+          exit 0
         env:
-          RUN_LOG_PREFIX: telegram-session
+          RUN_LOG_TARGET: telegram-session
+          RUN_LOG_STATUS: ${{ job.status }}
           # Lets manage-run-log.js authenticate to the-intern-data (issue
           # #124), same pattern as manage-summaries.js/manage-workspace-backup.js.
           DATA_REPO_TOKEN: ${{ secrets.DATA_REPO_TOKEN }}

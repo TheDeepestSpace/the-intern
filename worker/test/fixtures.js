@@ -1,4 +1,9 @@
 import { vi } from 'vitest';
+import { createHmac } from 'node:crypto';
+
+export const TEST_WEBHOOK_SECRET = 'test-webhook-secret';
+export const TEST_TG_SECRET = 'test-tg-secret';
+export const TEST_TG_USER_ID = '555';
 
 // Test-only RSA key pair, unrelated to any real GitHub App. Used to exercise
 // the JWT-minting path (mintAppJwt / getInstallationToken) against mocked fetch.
@@ -39,6 +44,8 @@ export function baseGithubEnv(overrides = {}) {
     AGENT_INFRA_OWNER: 'TheDeepestSpace',
     AGENT_INFRA_REPO: 'the-intern',
     CI_FAILURE_DEDUP: createFakeKvNamespace(),
+    WEBHOOK_SECRET: TEST_WEBHOOK_SECRET,
+    ALLOWED_USERS: 'alice, TheDeepestSpace, the-intern-bot[bot], someone-else, coderabbitai[bot]',
     ...overrides,
   };
 }
@@ -49,12 +56,24 @@ export function baseGithubEnv(overrides = {}) {
 // exercise dedup persisting across separate webhook deliveries.
 export function createFakeKvNamespace() {
   const store = new Map();
+  const expiry = new Map();
   return {
+    // Records each put's expirationTtl; entries lapse once Date.now() passes
+    // it, so tests can fake the clock to exercise dedup expiry.
     async get(key) {
+      if (expiry.has(key) && Date.now() >= expiry.get(key)) {
+        store.delete(key);
+        expiry.delete(key);
+      }
       return store.has(key) ? store.get(key) : null;
     },
-    async put(key, value) {
+    async put(key, value, opts = {}) {
       store.set(key, value);
+      if (opts.expirationTtl) expiry.set(key, Date.now() + opts.expirationTtl * 1000);
+      else expiry.delete(key);
+    },
+    async delete(key) {
+      store.delete(key);
     },
   };
 }
@@ -66,25 +85,30 @@ export function baseTelegramEnv(overrides = {}) {
     AGENT_INFRA_INSTALLATION_ID: '999',
     AGENT_INFRA_OWNER: 'TheDeepestSpace',
     AGENT_INFRA_REPO: 'the-intern',
+    TG_WEBHOOK_SECRET: TEST_TG_SECRET,
+    ALLOWED_TG_USER_ID: TEST_TG_USER_ID,
     ...overrides,
   };
 }
 
 export function githubRequest({ eventType = 'issue_comment', body, headers = {} } = {}) {
+  const raw = JSON.stringify(body);
+  const signature = 'sha256=' + createHmac('sha256', TEST_WEBHOOK_SECRET).update(raw).digest('hex');
   return new Request('https://example.com/webhook', {
     method: 'POST',
     headers: {
       'X-GitHub-Event': eventType,
+      'X-Hub-Signature-256': signature,
       ...headers,
     },
-    body: JSON.stringify(body),
+    body: raw,
   });
 }
 
 export function telegramRequest({ update, headers = {} } = {}) {
   return new Request('https://example.com/telegram', {
     method: 'POST',
-    headers: { ...headers },
+    headers: { 'X-Telegram-Bot-Api-Secret-Token': TEST_TG_SECRET, ...headers },
     body: JSON.stringify(update),
   });
 }
@@ -122,8 +146,10 @@ function githubApiFetchHandler({
   dispatchOk = true,
   pullRequestAuthor,
   pullRequestBaseSha,
+  pullRequestHeadRef,
   checkRunsByRef,
   checkRunsThrowRefs = [],
+  commitsBySha,
 } = {}) {
   return async (input, init) => {
     const request = new Request(input, init);
@@ -136,6 +162,11 @@ function githubApiFetchHandler({
       checkRunsThrowRefs.includes(decodeURIComponent(url.pathname.split('/').slice(-2, -1)[0]))
     ) {
       throw new TypeError('network error');
+    }
+
+    if (commitsBySha !== undefined && request.method === 'GET' && url.pathname.match(/^\/repos\/[^/]+\/[^/]+\/commits\/[^/]+$/)) {
+      const commit = commitsBySha[url.pathname.split('/').pop()];
+      return commit ? new Response(JSON.stringify(commit), { status: 200 }) : new Response('not found', { status: 404 });
     }
 
     if (
@@ -156,6 +187,7 @@ function githubApiFetchHandler({
         JSON.stringify({
           number,
           user: { login: pullRequestAuthor },
+          ...(pullRequestHeadRef !== undefined ? { head: { ref: pullRequestHeadRef } } : {}),
           base: pullRequestBaseSha !== undefined ? { sha: pullRequestBaseSha } : undefined,
         }),
         { status: 200 }
@@ -218,9 +250,11 @@ export function mockInstallationLookupAndDispatchFlow({ installationId = 999, di
 export function mockCheckSuiteDispatchFlow({
   pullRequestAuthor = 'the-intern-bot[bot]',
   pullRequestBaseSha = 'base-sha',
+  pullRequestHeadRef,
   dispatchOk = true,
   checkRunsByRef = { 'sha-abc123': [], 'base-sha': [] },
   checkRunsThrowRefs = [],
+  commitsBySha = {},
 } = {}) {
   return vi
     .spyOn(globalThis, 'fetch')
@@ -228,9 +262,11 @@ export function mockCheckSuiteDispatchFlow({
       githubApiFetchHandler({
         pullRequestAuthor,
         pullRequestBaseSha,
+        pullRequestHeadRef,
         dispatchOk,
         checkRunsByRef,
         checkRunsThrowRefs,
+        commitsBySha,
       })
     );
 }

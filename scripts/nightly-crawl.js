@@ -22,12 +22,18 @@ const { DATA_REPO } = require('./data-repo-remote.js');
 const store = require('./nightly-crawl-store.js');
 const { readState, updateState } = require('./manage-nightly-crawl-state.js');
 const { postReportComment } = require('./send-report.js');
+const { jobSettings } = require('./lib/job-settings.js');
 
 const GH_API = 'https://api.github.com';
 const FETCH_TIMEOUT_MS = 30_000;
-const DEFAULT_MAX_REVIEWS = 20;
-const MERGEABLE_POLL_ATTEMPTS = 4;
-const MERGEABLE_POLL_DELAY_MS = 1500;
+// Tunables live in agentic.yaml (the nightly_crawl agent's `settings`); these
+// are only the fallbacks for a key the file omits.
+const DEFAULTS = { max_reviews: 20, mergeable_poll_attempts: 4, mergeable_poll_delay_ms: 1500 };
+let cachedSettings = null;
+function settings() {
+  if (!cachedSettings) cachedSettings = { ...DEFAULTS, ...jobSettings('nightly-crawl') };
+  return cachedSettings;
+}
 
 // ------------------------------------------------------------ GitHub API
 
@@ -149,10 +155,10 @@ function makeTokenMinter(env, permissions) {
 async function getPrDetail(token, repo, number, deps) {
   const { fetchImpl = fetch, sleep: sleepFn = sleep } = deps;
   let pr = null;
-  for (let attempt = 0; attempt < MERGEABLE_POLL_ATTEMPTS; attempt++) {
+  for (let attempt = 0; attempt < settings().mergeable_poll_attempts; attempt++) {
     pr = await ghJson(token, `/repos/${repo}/pulls/${number}`, {}, fetchImpl);
     if (pr.state !== 'open' || pr.mergeable !== null) return pr;
-    await sleepFn(MERGEABLE_POLL_DELAY_MS);
+    await sleepFn(settings().mergeable_poll_delay_ms);
   }
   return pr;
 }
@@ -178,8 +184,8 @@ async function listOpenAlerts(token, repo, deps) {
   }
 }
 
-async function dispatchMergeConflict(env, { repo, pr, installationId, defaultBranch }, deps) {
-  const raw = {
+function prRaw(repo, pr, installationId, defaultBranch) {
+  return {
     repository: {
       full_name: repo,
       name: repo.split('/')[1],
@@ -190,17 +196,41 @@ async function dispatchMergeConflict(env, { repo, pr, installationId, defaultBra
       number: pr.number,
       title: pr.title,
       html_url: pr.html_url,
+      user: { login: pr.user?.login },
       head: { ref: pr.head?.ref, sha: pr.head?.sha },
       base: { ref: pr.base?.ref },
       mergeable_state: pr.mergeable_state,
     },
-    merge_conflict: { mergeable_state: pr.mergeable_state, base_ref: pr.base?.ref },
     installation: { id: installationId },
     nightly_crawl: true,
+  };
+}
+
+async function dispatchMergeConflict(env, { repo, pr, installationId, defaultBranch }, deps) {
+  const raw = {
+    ...prRaw(repo, pr, installationId, defaultBranch),
+    merge_conflict: { mergeable_state: pr.mergeable_state, base_ref: pr.base?.ref },
   };
   await ghRequest(env.GH_TOKEN || env.GITHUB_TOKEN, `/repos/${env.GITHUB_REPOSITORY}/dispatches`, {
     method: 'POST',
     body: { event_type: 'merge_conflict', client_payload: { raw } },
+  }, deps.fetchImpl);
+}
+
+// Same payload shape the worker sends for a failed check suite on a PR.
+async function dispatchBotCiFailure(env, { repo, pr, installationId, defaultBranch }, deps) {
+  const raw = {
+    ...prRaw(repo, pr, installationId, defaultBranch),
+    check_suite: {
+      conclusion: 'failure',
+      head_sha: pr.head?.sha,
+      head_branch: pr.head?.ref,
+      html_url: `${pr.html_url}/checks`,
+    },
+  };
+  await ghRequest(env.GH_TOKEN || env.GITHUB_TOKEN, `/repos/${env.GITHUB_REPOSITORY}/dispatches`, {
+    method: 'POST',
+    body: { event_type: 'ci_failure', client_payload: { raw } },
   }, deps.fetchImpl);
 }
 
@@ -218,7 +248,7 @@ function appendOutput(env, key, value) {
 async function plan(env = process.env, deps = {}) {
   const dryRun = env.DRY_RUN === 'true';
   const now = deps.now ? deps.now() : Date.now();
-  const maxReviews = Number(env.MAX_REVIEWS) > 0 ? Number(env.MAX_REVIEWS) : DEFAULT_MAX_REVIEWS;
+  const maxReviews = Number(env.MAX_REVIEWS) > 0 ? Number(env.MAX_REVIEWS) : settings().max_reviews;
   const mintToken = deps.mintToken || makeTokenMinter(env);
   const d = { fetchImpl: fetch, sleep, ...deps, mintToken };
 
@@ -233,11 +263,13 @@ async function plan(env = process.env, deps = {}) {
     openKeys: [],
     conflicts: [],
     dependabot: [],
+    rebases: [],
     ciFailures: [],
     reviews: [],
   };
   const dispatchedKeys = [];
-  const since = new Date(now - store.CONFLICT_DEDUPE_MS).toISOString();
+  const ciDispatched = [];
+  const actionMutations = [];
 
   for (const { repo, installationId, defaultBranch } of repos) {
     let pulls;
@@ -259,9 +291,39 @@ async function plan(env = process.env, deps = {}) {
       try {
         if (store.isBotPr(pr)) {
           const detail = await getPrDetail(token, repo, pr.number, d);
-          if (!store.isConflicting(detail)) continue;
-          const comments = await listRecentBotComments(token, repo, pr.number, since, d);
-          const decision = store.shouldDispatchConflictFix({ key, state, botComments: comments, now });
+          if (!store.isConflicting(detail)) {
+            // Not conflicting: safety net for a head that has stayed red.
+            const sha = detail.head?.sha;
+            const inputs = sha ? await fetchCiInputs(token, repo, sha, d) : null;
+            if (!inputs || store.classifyCiFailures(inputs).failing.length === 0) continue;
+            const failing = store.classifyCiFailures(inputs).failing;
+            // Same safeguard as the worker's skip_preexisting: ignore failures that also fail on the base.
+            const baseRef = detail.base?.ref;
+            if (baseRef) {
+              const baseInputs = await fetchCiInputs(token, repo, baseRef, d).catch(() => null);
+              const baseFailing = baseInputs ? new Set(store.classifyCiFailures(baseInputs).failing) : null;
+              if (baseFailing && failing.every((n) => baseFailing.has(n))) {
+                console.log(`${key}: CI failing but skipped — preexisting on ${baseRef}`);
+                continue;
+              }
+            }
+            const commit = await ghJson(token, `/repos/${repo}/commits/${sha}`, {}, d.fetchImpl);
+            const ciDecision = store.shouldDispatchBotCiFix({
+              key, state, headSha: sha, headDate: commit?.commit?.committer?.date, now,
+            });
+            if (!ciDecision.dispatch) {
+              console.log(`${key}: CI failing but skipped — ${ciDecision.reason}`);
+              continue;
+            }
+            if (!dryRun) {
+              await dispatchBotCiFailure(env, { repo, pr: detail, installationId, defaultBranch }, d);
+              ciDispatched.push({ key, sha });
+            }
+            planOut.ciFailures.push({ key, url: pr.html_url, dispatched: !dryRun, checks: store.classifyCiFailures(inputs).failing });
+            console.log(`${key}: CI still failing after ~24h${dryRun ? ' (dry run, not dispatched)' : ', dispatched ci_failure'}.`);
+            continue;
+          }
+          const decision = store.shouldDispatchConflictFix({ key, state, now });
           const entry = { key, url: pr.html_url, dispatched: false, reason: decision.reason };
           if (decision.dispatch) {
             if (!dryRun) {
@@ -298,11 +360,10 @@ async function plan(env = process.env, deps = {}) {
             needsReview: store.needsReview(state.dependabot[key], diffHash),
           };
           planOut.dependabot.push(candidate);
-          const ciFix = await requestCiFailureFix(token, repo, pr.number, detail.head?.sha, dryRun, d);
-          if (ciFix.requested) {
-            planOut.ciFailures.push({ key, url: detail.html_url, dispatched: !dryRun });
-            console.log(`${key}: CI failing${dryRun ? ' (dry run, not commented)' : ', asked the bot to investigate'}.`);
-          }
+          const maint = await maintainDependabotPr({ token, repo, detail, key, state, dryRun, now }, d);
+          actionMutations.push(...maint.mutations);
+          if (maint.rebase) planOut.rebases.push(maint.rebase);
+          if (maint.ciFix) planOut.ciFailures.push(maint.ciFix);
           console.log(`${key}: dependabot ${candidate.classification} update (${parsed.package}) — ${candidate.needsReview ? 'needs review' : 'verdict cached'}.`);
         }
       } catch (err) {
@@ -319,10 +380,12 @@ async function plan(env = process.env, deps = {}) {
     console.log(`${needing.length - planOut.reviews.length} review(s) deferred to a later run (MAX_REVIEWS=${maxReviews}).`);
   }
 
-  if (dispatchedKeys.length > 0) {
+  if (dispatchedKeys.length > 0 || ciDispatched.length > 0 || actionMutations.length > 0) {
     await (deps.updateState || updateState)((current) => {
       let next = current;
       for (const key of dispatchedKeys) next = store.markConflictDispatched(next, key, now);
+      for (const c of ciDispatched) next = store.markBotCiDispatched(next, c.key, c.sha, now);
+      for (const m of actionMutations) next = m(next);
       return { state: next };
     });
   }
@@ -331,7 +394,7 @@ async function plan(env = process.env, deps = {}) {
   fs.writeFileSync(planFile, `${JSON.stringify(planOut, null, 2)}\n`);
   appendOutput(env, 'has_reviews', planOut.reviews.length > 0 ? 'true' : 'false');
   appendOutput(env, 'matrix', JSON.stringify({ include: planOut.reviews }));
-  console.log(`Plan: ${planOut.conflicts.length} conflicting bot PR(s), ${planOut.dependabot.length} dependabot PR(s), ${planOut.reviews.length} review(s) to run.`);
+  console.log(`Plan: ${planOut.conflicts.length} conflicting bot PR(s), ${planOut.dependabot.length} dependabot PR(s) (${planOut.rebases.length} rebase, ${planOut.ciFailures.length} CI-fix), ${planOut.reviews.length} review(s) to run.`);
   return planOut;
 }
 
@@ -467,15 +530,50 @@ async function fetchCi(token, repo, sha, deps) {
   return store.isCiGreen(await fetchCiInputs(token, repo, sha, deps));
 }
 
-// Asks the bot to look into a Dependabot PR whose CI failed. Once per PR:
-// skipped if an earlier crawl comment (marker) is already there.
-async function requestCiFailureFix(token, repo, number, sha, dryRun, deps) {
+/**
+ * Dependabot maintenance for one PR: ask Dependabot to rebase when the PR is
+ * behind/conflicting, otherwise dispatch the bot when CI has a definite
+ * failure on the head. Returns the actions taken plus state mutations; the
+ * caller persists them. Rerunnable/infra failures are left alone.
+ */
+async function maintainDependabotPr({ token, repo, detail, key, state, dryRun, now }, deps) {
+  const out = { rebase: null, ciFix: null, mutations: [] };
+  const action = state.depActions?.[key] || {};
+  if (store.needsRebase(detail)) {
+    const decision = store.shouldRequestRebase({ action, now });
+    if (!decision.request) {
+      console.log(`${key}: needs rebase but skipped — ${decision.reason}`);
+      return out;
+    }
+    if (!dryRun) {
+      await postComment(token, repo, detail.number, store.REBASE_COMMENT, deps);
+      out.mutations.push((s) => store.markRebaseRequested(s, key, now));
+    }
+    out.rebase = { key, url: detail.html_url, requested: !dryRun, reason: detail.mergeable_state || 'conflicting' };
+    console.log(`${key}: ${detail.mergeable_state || 'conflicting'}, ${dryRun ? 'would comment' : 'commented'} "${store.REBASE_COMMENT}".`);
+    return out;
+  }
+  if (action.rebaseAttempts || action.lastRebaseAt) out.mutations.push((s) => store.clearRebaseState(s, key));
+
+  const sha = detail.head?.sha;
   const inputs = await fetchCiInputs(token, repo, sha, deps);
-  if (!store.isCiFailing(inputs)) return { requested: false, reason: 'CI not failing' };
-  const comments = await ghPaginate(token, `/repos/${repo}/issues/${number}/comments?per_page=100`, deps.fetchImpl);
-  if (store.hasCiFailureRequest(comments)) return { requested: false, reason: 'already requested' };
-  if (!dryRun) await postComment(token, repo, number, store.ciFailureComment(), deps);
-  return { requested: true, reason: null };
+  const { failing, rerunnable } = store.classifyCiFailures(inputs);
+  if (failing.length === 0) {
+    if (rerunnable.length > 0) console.log(`${key}: only rerunnable/infra failures (${rerunnable.join(', ')}); not dispatching.`);
+    return out;
+  }
+  const decision = store.shouldDispatchCiFix({ action, headSha: sha, now });
+  if (!decision.dispatch) {
+    console.log(`${key}: CI failing but skipped — ${decision.reason}`);
+    return out;
+  }
+  if (!dryRun) {
+    await postComment(token, repo, detail.number, store.ciFailureComment({ checks: failing, sha }), deps);
+    out.mutations.push((s) => store.markCiFixDispatched(s, key, sha, now));
+  }
+  out.ciFix = { key, url: detail.html_url, dispatched: !dryRun, checks: failing };
+  console.log(`${key}: CI failing (${failing.join(', ')}), ${dryRun ? 'would ask' : 'asked'} the bot to fix.`);
+  return out;
 }
 
 async function act(env = process.env, deps = {}) {
@@ -495,6 +593,8 @@ async function act(env = process.env, deps = {}) {
     pending: [],
     errors: [],
     conflicts: planOut.conflicts.filter((c) => c.dispatched),
+    rebases: (planOut.rebases || []).filter((r) => r.requested),
+    ciFixes: (planOut.ciFailures || []).filter((c) => c.dispatched),
   };
   const mutations = [];
   const mergeMethods = new Map();
@@ -701,6 +801,7 @@ module.exports = {
   makeTokenMinter,
   getPrDetail,
   dispatchMergeConflict,
+  dispatchBotCiFailure,
   buildReviewPrompt,
   plan,
   reviewPrompt,

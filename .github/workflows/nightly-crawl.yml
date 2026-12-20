@@ -8,7 +8,7 @@ name: nightly crawl
 #  3. report — comment on a static open issue in this repo (GitHub emails the
 #     @-mentioned owner), plus Telegram.
 # State (verdicts, confirmation clocks, conflict dedupe) lives on the
-# `nightly-crawl` branch of the-intern-data (scripts/manage-nightly-crawl-state.js).
+# `state/nightly-crawl` branch of the-intern-data (scripts/manage-nightly-crawl-state.js).
 on:
   schedule:
     # 04:30 UTC — offset from ci.yaml (06:00) and cleanup-data-branches (07:00).
@@ -48,6 +48,9 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+
+      - name: Install root dependencies (agentic.yaml parser)
+        run: npm ci --omit=dev --include=prod --no-audit --no-fund
 
       - name: Enumerate repos, dispatch conflict fixes, plan reviews
         id: plan
@@ -157,14 +160,33 @@ jobs:
           path: verdict-${{ matrix.slug }}-${{ matrix.number }}.json
           retention-days: 7
 
-      - name: Upload run log on failure
-        if: failure()
+      # Best-effort by construction (issue #354): the step always exits 0 and
+      # reports its own exit code and redacted stderr to the public Actions
+      # log — a crash here used to hide its cause inside $LOG_FILE, the very
+      # file it then failed to upload.
+      - name: Upload run log
+        if: always()
         continue-on-error: true
         run: |
-          exec >> "$LOG_FILE" 2>&1
-          node scripts/manage-run-log.js
+          set +e
+          : "${LOG_FILE:=/tmp/run.log}"
+          STDERR_FILE="$(mktemp)"
+          node scripts/manage-run-log.js >> "$LOG_FILE" 2> "$STDERR_FILE"
+          CODE=$?
+          if [ "$CODE" -ne 0 ]; then
+            echo "::warning::manage-run-log.js exited with code $CODE; the run log may not have been saved."
+          fi
+          # Only the script's own diagnostics reach the public log — $LOG_FILE
+          # itself stays private (issue #335). The sed is belt-and-braces for
+          # anything the script could not redact itself (e.g. raw stderr after
+          # node crashed outright).
+          sed -E -e 's#://[^/@[:space:]]+@#://***@#g' \
+                 -e 's#\b(gh[pousr]_|github_pat_)[A-Za-z0-9_]+#***#g' "$STDERR_FILE"
+          exit 0
         env:
-          RUN_LOG_PREFIX: nightly-crawl/${{ matrix.repo }}/${{ matrix.number }}
+          RUN_LOG_TARGET: ${{ matrix.repo }}
+          RUN_LOG_ISSUE: ${{ matrix.number }}
+          RUN_LOG_STATUS: ${{ job.status }}
           DATA_REPO_TOKEN: ${{ secrets.DATA_REPO_TOKEN }}
 
   act:
@@ -182,6 +204,9 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+
+      - name: Install root dependencies (agentic.yaml parser)
+        run: npm ci --omit=dev --include=prod --no-audit --no-fund
 
       - name: Download plan
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2

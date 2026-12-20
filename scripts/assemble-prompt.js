@@ -5,7 +5,7 @@ const path = require('path');
 // specage.yml from the agent resolved by resolve-agent.js (AGENT_FILE) plus
 // the runtime-assembled parts that are not representable in agentic.yaml:
 // the token's access list, the workspace-restore note, the inline-review-
-// thread reply rule, the specage block, the declared actions, shared-style.md,
+// thread reply rule, the dispatch_agent block, the declared actions, shared-style.md,
 // the prior-run summary and finally "New request:" + the request text.
 // Runs in the trusted root context before run_as_dev.sh is generated, so the
 // untrusted request text only ever reaches the agent through a file.
@@ -31,15 +31,43 @@ function accessLine(access) {
   return `Repositories your token can access: ${parts.join(', ')}. Anything else is out of reach by design; do not try to widen it.`;
 }
 
-function specageBlock(agent) {
-  if (agent.params?.specage !== true) return '';
-  const repo = agent.target_repo || agent.repo || '';
-  const dataRepo = agent.spec_repos?.specage_data || '';
-  const granted = dataRepo && agent.access.some((a) => a.repo === '*' || a.repo.toLowerCase() === dataRepo.toLowerCase());
-  if (granted) {
-    return `This request was filed by specage (specage=true). Your token also has read access to the specage data repo ${dataRepo}. The project spec lives there on the branch specages/<project>/spec, where <project> is the specage project for ${repo} (if the issue does not name it, list the branches matching specages/*/spec and pick the one whose .specage/config.yaml has repo: ${repo}). Read the spec file, .specage/PROTOCOL.md (follow its Implement section) and GRAMMAR.md directly from that branch, e.g. gh api repos/${dataRepo}/contents/<path>?ref=specages/<project>/spec -H 'Accept: application/vnd.github.raw+json', or git clone --branch specages/<project>/spec. Never push to the spec or trail branches.\n\n`;
+// Context for a run started through the generic dispatch_agent entrypoint:
+// who asked, the retry counters and opaque context, and what to do with the
+// issue / existing PR.
+function dispatchBlock(agent) {
+  const d = agent.dispatch;
+  if (!d) return '';
+  const lines = [`This run was dispatched by ${d.caller} (dispatch_agent), attempt ${d.attempt} of ${d.max_attempts}.`];
+  if (!d.repo) {
+    lines.push('No target repo, issue or PR was given; take them from the request below, within your access.');
+  } else if (d.pr) {
+    lines.push(`Fix this in place on existing PR #${d.pr} of ${d.repo}: check out its branch (gh pr checkout ${d.pr}), amend/add commits and push to that same branch. Do not open a new PR.`);
+  } else if (d.issue) {
+    lines.push(`The work is for issue #${d.issue} of ${d.repo}; open a single PR that references it.`);
+  } else {
+    lines.push(`The target repo is ${d.repo}; no issue or PR was given, so take any from the request below.`);
   }
-  return `This request was filed by specage (specage=true), but your token has no access to a specage data repository for ${repo}. Report that access limitation instead of claiming to have read the spec.\n\n`;
+  lines.push(`Caller context (opaque JSON, echoed back to the caller when the run ends): ${JSON.stringify(d.context)}`);
+  return `${lines.join('\n')}\n\n`;
+}
+
+// Specage-flavoured agents (specage_planner, specage_reviewer, ci_fixer_specage,
+// ...) must not request or assign a human reviewer: the specage reviewer agent
+// handles review/merge. Placed after shared-style.md so it overrides its
+// default "request a review from TheDeepestSpace" rule.
+const isSpecageAgent = (agent) => /(^|[_-])specage([_-]|$)/.test(agent.agent || '');
+function specageBlock(agent) {
+  if (!isSpecageAgent(agent)) return '';
+  let out = 'Specage override (takes precedence over the style rules above): when you open a pull request, do NOT request a human review (no `--reviewer`) and do not assign anyone. The specage reviewer agent handles review and merge.\n\n';
+  // Shared re-review step for every worker that may push to a specage/* PR.
+  // The planner (dispatches the implementer) and the reviewer itself are excluded.
+  if (!/(^|[_-])(planner|reviewer)$/.test(agent.agent || '')) {
+    out += 'Re-request review (specage): only if you successfully created a new PR (always request the initial review of its head) or your push to an existing PR moved its head to a new SHA (compare `git rev-parse HEAD` / `gh pr view <PR> --json headRefOid` with the head before you started; apply this comparison to existing PRs only), request a review of that head: push a commit whose message is `review <owner/repo>#<PR number>` to the `specages/<project>/review` branch of the specage data repo (project and data_repo are in `.specage/config.yaml`), so specage_reviewer runs on that head SHA. Once per head SHA: skip it if the review branch already has such a commit for this PR since your push, or if nothing was pushed, the push failed, or (existing PR) the head SHA is unchanged (no loops).\n\n';
+  }
+  if (/(^|[_-])planner$/.test(agent.agent || '')) {
+    out += 'Existing PRs (specage): when a PR already exists for a claim/issue, never use "dispatch agent to implement issue" (that would open a duplicate PR). Instead use "dispatch agent to fix CI on existing PR", "dispatch agent to fix merge conflicts on existing PR" or "dispatch agent to re-review existing PR" with the PR number; they push to the PR\'s existing head branch. Do not refuse a CI-fix, conflict-fix or re-review request for lack of a dispatch option.\n\n';
+  }
+  return out;
 }
 
 function actionsBlock(agent, env) {
@@ -85,11 +113,18 @@ function assemble(env = process.env) {
   if (agent.event_type === 'pull_request_review_comment' && commentId) {
     prompt += `This request came from an inline PR review comment that is part of a review thread (comment id ${commentId}). You must reply within that same thread using:\ngh api -X POST repos/${repo}/pulls/${issue}/comments/${commentId}/replies -f body="..."\nrather than 'gh pr comment' / 'gh issue comment', which posts a new general PR comment and breaks thread continuity.\n\n`;
   }
-  prompt += specageBlock(agent);
+  prompt += dispatchBlock(agent);
   prompt += actionsBlock(agent, env);
   if (style.trim()) prompt += `${style}\n\n`;
+  prompt += specageBlock(agent);
   if (prior.trim()) prompt += `Previous work summary on this issue/PR:\n${prior}\n\n`;
-  prompt += `New request:\n${request}`;
+  let body = request;
+  if (agent.dispatch?.prompt_source) {
+    body = readOr(env.PROMPT_FILE_TEXT);
+    const src = agent.dispatch.prompt_source;
+    if (!body.trim()) throw new Error(`dispatch prompt ${src.repo}/${src.path}@${src.ref} was not fetched (PROMPT_FILE_TEXT)`);
+  }
+  prompt += `New request:\n${body}`;
 
   fs.writeFileSync(env.OUT_FILE || '/tmp/prompt.txt', prompt);
   // Raw MODEL value, written here (trusted root context, before run_as_dev.sh
@@ -109,4 +144,4 @@ if (require.main === module) {
   }
 }
 
-module.exports = { assemble, accessLine, specageBlock, actionsBlock };
+module.exports = { assemble, specageBlock, accessLine, dispatchBlock, actionsBlock };

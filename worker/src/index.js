@@ -8,7 +8,14 @@ import {
   route,
   resolveAgent,
   eventFromWebhook,
+  matchRelays,
+  explainRelays,
   eventFromTelegram,
+  eventFromSystem,
+  systemActors,
+  headBranchRoutes,
+  headBranchMatches,
+  parseDuration,
 } from './agentic.generated.js';
 
 // agentic.yaml, re-validated once per isolate (fail closed: an invalid spec
@@ -60,7 +67,8 @@ function routeEvent(env, event, what) {
 }
 
 // agentic.yaml `limits.max_runs_per_hour`, counted per agent per UTC hour in
-// KV. A cost/loop guard, not an access control: skipped when no KV binding
+// KV. A cost/loop guard, not an access control, and approximate under
+// concurrent deliveries (non-atomic KV read/write): skipped when no KV binding
 // is configured (tests), counted only after a successful dispatch.
 async function rateLimitKey(env, resolved) {
   const limit = resolved.limits?.max_runs_per_hour;
@@ -68,6 +76,12 @@ async function rateLimitKey(env, resolved) {
   const key = `runs:${resolved.agent}:${Math.floor(Date.now() / 3600000)}`;
   const count = Number(await env.CI_FAILURE_DEDUP.get(key)) || 0;
   return { key, exceeded: count >= limit, count };
+}
+
+// One line per skipped ci_failure / merge_conflict event, so "why did nothing
+// happen" is answerable from the worker logs.
+function logSkip(kind, target, reason) {
+  console.log(`skip ${kind} ${target}: ${reason}`);
 }
 
 async function countRun(env, limitState) {
@@ -78,6 +92,12 @@ async function countRun(env, limitState) {
 export default {
   async fetch(request, env) {
     if (request.method !== 'POST') {
+      // Health check: reports which required config is missing (names only,
+      // never values) so a misconfigured deploy is visible without a POST.
+      const missing = missingConfig(env);
+      if (missing.length > 0) {
+        return new Response(`misconfigured: missing ${missing.join(', ')}`, { status: 503 });
+      }
       return new Response('ok', { status: 200 });
     }
 
@@ -98,8 +118,42 @@ export default {
   },
 };
 
+// Splits a comma-separated env value, trimming and dropping blanks, so a
+// value like " , " counts as empty.
+function parseList(value) {
+  return String(value ?? '')
+    .split(',')
+    .map(s => s.trim())
+    .filter(Boolean);
+}
+
+const isBlank = value => String(value ?? '').trim() === '';
+
+// Names of required auth config that is unset/blank. Every auth gate fails
+// closed when its variable is missing, so these must all be set.
+function missingConfig(env) {
+  const missing = [];
+  if (isBlank(env.WEBHOOK_SECRET)) missing.push('WEBHOOK_SECRET');
+  if (parseList(env.ALLOWED_USERS).length === 0) missing.push('ALLOWED_USERS');
+  if (isBlank(env.TG_WEBHOOK_SECRET)) missing.push('TG_WEBHOOK_SECRET');
+  if (isBlank(env.ALLOWED_TG_USER_ID)) missing.push('ALLOWED_TG_USER_ID');
+  return missing;
+}
+
+function misconfigured(name) {
+  console.error(`misconfigured: ${name} is unset or empty; refusing request (fail closed)`);
+  return new Response(`misconfigured: ${name} not set`, { status: 500 });
+}
+
+function constantTimeEqual(a, b) {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return diff === 0;
+}
+
 // Shared dispatch POST used by the generic flow, handleCheckSuite, and
-// handleCodeRabbitReview: resolves the configured owner/repo, sets the
+// handleReview: resolves the configured owner/repo, sets the
 // common headers, and sends eventType + { raw: rawPayload, ...extra }.
 async function dispatchRepoEvent(env, token, eventType, rawPayload, extra = {}) {
   return postRepositoryDispatch(env, token, eventType, { raw: rawPayload, ...extra });
@@ -128,12 +182,11 @@ async function handleGitHub(request, env) {
   const body = await request.text();
   const signature = request.headers.get('X-Hub-Signature-256') || '';
 
-  // Verify HMAC-SHA256 signature if secret is configured
-  if (env.WEBHOOK_SECRET) {
-    const valid = await verifySignature(body, signature, env.WEBHOOK_SECRET);
-    if (!valid) {
-      return new Response('bad signature', { status: 401 });
-    }
+  // Verify HMAC-SHA256 signature; fail closed when no secret is configured.
+  if (isBlank(env.WEBHOOK_SECRET)) return misconfigured('WEBHOOK_SECRET');
+  const valid = await verifySignature(body, signature, env.WEBHOOK_SECRET);
+  if (!valid) {
+    return new Response('bad signature', { status: 401 });
   }
 
   const eventType = request.headers.get('X-GitHub-Event');
@@ -142,19 +195,20 @@ async function handleGitHub(request, env) {
   // check_suite has no comment author, so it bypasses the ALLOWED_USERS /
   // mention gating below entirely and is handled as its own flow.
   if (eventType === 'check_suite') {
-    return handleCheckSuite(payload, env);
+    return handleCheckSuite(payload, env, request.headers.get('X-GitHub-Delivery') || '');
   }
 
   // Likewise, a push has no comment author.
   if (eventType === 'push') {
-    return handlePush(payload, env);
+    return handlePush(payload, env, request.headers.get('X-GitHub-Delivery') || '');
   }
 
-  // Likewise, a CodeRabbit review is never authored by an allowlisted human
-  // and never mentions the bot, so it needs its own bypass flow too.
+  // Likewise, a review by a reviewer some `review` trigger names (CodeRabbit)
+  // is never authored by an allowlisted human and never mentions the bot, so
+  // it needs its own bypass flow too.
   const reviewerLogin = (payload.review?.user?.login || '').toLowerCase();
-  if (eventType === 'pull_request_review' && reviewerLogin === 'coderabbitai[bot]') {
-    return handleCodeRabbitReview(payload, env);
+  if (eventType === 'pull_request_review' && systemActors(getSpecOrNull(env), 'review', 'reviewers').has(reviewerLogin)) {
+    return handleReview(payload, env);
   }
 
   // Extract comment / review / event author
@@ -165,15 +219,10 @@ async function handleGitHub(request, env) {
     payload.sender?.user?.login;
 
   // Gate on exact username allowlist (ALLOWED_USERS comma-separated list)
-  const allowed = (env.ALLOWED_USERS || '')
-    .split(',')
-    .map(s => s.trim())
-    .filter(Boolean);
-
-  if (allowed.length > 0) {
-    if (!author || !allowed.includes(author)) {
-      return new Response('ignored: author not in allowlist', { status: 200 });
-    }
+  const allowed = parseList(env.ALLOWED_USERS);
+  if (allowed.length === 0) return misconfigured('ALLOWED_USERS');
+  if (!author || !allowed.includes(author)) {
+    return new Response('ignored: author not in allowlist', { status: 200 });
   }
 
   // Filter relevant event types
@@ -194,7 +243,13 @@ async function handleGitHub(request, env) {
   // that has both a mentioning body and a mentioning inline comment — that
   // still double-fires — but avoids adding a KV dependency for the common case.
   const reviewBody = payload.review?.body;
-  if (eventType === 'pull_request_review' && (typeof reviewBody !== 'string' || reviewBody.trim() === '')) {
+  const headRoutes = headBranchRoutes(getSpecOrNull(env));
+  // A bodyless `changes_requested` review is the explicit signal a head-branch
+  // route listens for, so it is not an "inline-only" review to skip.
+  const reviewHeadRef = payload.pull_request?.head?.ref || '';
+  const changesRequested = payload.review?.state === 'changes_requested' &&
+    headRoutes.some(r => reviewHeadRef && headBranchMatches(r.glob, reviewHeadRef));
+  if (eventType === 'pull_request_review' && !changesRequested && (typeof reviewBody !== 'string' || reviewBody.trim() === '')) {
     return new Response('ignored: review has no top-level body (inline-only review)', { status: 200 });
   }
   if (eventType === 'pull_request_review_comment' && !payload.comment?.pull_request_review_id) {
@@ -207,24 +262,43 @@ async function handleGitHub(request, env) {
   // wrote it, or every status update would re-trigger a dispatch (see
   // eventFromWebhook). The agent is re-resolved by dispatcher.yml from the
   // same payload and file, so only the name is forwarded here.
-  const routed = routeEvent(env, eventFromWebhook(getSpecOrNull(env), eventType, payload), 'comment');
-  if (routed.response) return routed.response;
-  const { hit, resolved } = routed;
-
   const installationId = payload.installation?.id;
   if (!installationId) {
     return new Response('missing installation id', { status: 400 });
   }
 
   try {
+    // issue_comment payloads don't carry the PR's head branch; a head-branch
+    // route needs it, so fetch it (only for PR comments, only when such a
+    // route exists). A failed lookup leaves it empty: head routes then don't
+    // match and the event falls back to default routing.
+    let headRef = '';
+    let token;
+    if (headRoutes.length > 0 && eventType === 'issue_comment' && payload.issue?.pull_request) {
+      token = await getInstallationToken(env, installationId);
+      headRef = await fetchPrHeadRef(payload.repository?.full_name, payload.issue.number, token);
+    }
+
+    const routed = routeEvent(env, eventFromWebhook(getSpecOrNull(env), eventType, payload, { head_ref: headRef }), 'comment');
+    if (routed.response) return routed.response;
+    const { hit, resolved } = routed;
+
+    // Attempt cap for head-branch routes: bot comments/reviews keep
+    // re-triggering, so cap dispatches per (agent, PR) regardless of author.
+    const headRoute = headRoutes.find(r => r.name === hit.name);
+    const attempts = headRoute ? await attemptState(env, hit.name, payload, headRoute.max_attempts) : null;
+    if (attempts?.exceeded) {
+      return new Response(`ignored: attempt cap (${attempts.max}) for agent ${hit.name} on this PR reached`, { status: 200 });
+    }
+
     const limit = await rateLimitKey(env, resolved);
     if (limit.exceeded) {
       return new Response(`ignored: rate limit for agent ${hit.name} reached`, { status: 200 });
     }
 
-    const token = await getInstallationToken(env, installationId);
+    token = token || await getInstallationToken(env, installationId);
 
-    const dispatchRes = await dispatchRepoEvent(env, token, eventType, payload, { agent: hit.name });
+    const dispatchRes = await dispatchRepoEvent(env, token, eventType, payload, { agent: hit.name, ...(headRef ? { head_ref: headRef } : {}) });
 
     if (!dispatchRes.ok) {
       const errorText = await dispatchRes.text();
@@ -232,10 +306,41 @@ async function handleGitHub(request, env) {
     }
 
     await countRun(env, limit);
+    if (attempts) await countAttempt(env, attempts);
     return new Response('ok', { status: 200 });
   } catch (err) {
     return new Response(`internal error: ${err.message}`, { status: 500 });
   }
+}
+
+async function fetchPrHeadRef(fullName, number, token) {
+  if (!fullName || !number) return '';
+  try {
+    const res = await fetch(`https://api.github.com/repos/${fullName}/pulls/${number}`, {
+      headers: { Authorization: `Bearer ${token}`, Accept: 'application/vnd.github+json', 'User-Agent': 'the-intern-bot-relay' },
+    });
+    if (!res.ok) return '';
+    return (await res.json()).head?.ref || '';
+  } catch {
+    return '';
+  }
+}
+
+// Dispatches per (head-branch agent, PR), counted in KV after a successful
+// dispatch. KV has no atomic increment, so concurrent deliveries for the same
+// PR can both pass the check and undercount: the cap is approximate (same for
+// max_runs_per_hour). Skipped when no KV binding is configured (tests).
+async function attemptState(env, agent, payload, max) {
+  if (!env.CI_FAILURE_DEDUP) return { key: null, exceeded: false, max };
+  const number = payload.issue?.number ?? payload.pull_request?.number;
+  const key = `attempts:${agent}:${payload.repository?.full_name}#${number}`.toLowerCase();
+  const count = Number(await env.CI_FAILURE_DEDUP.get(key)) || 0;
+  return { key, exceeded: count >= max, count, max };
+}
+
+async function countAttempt(env, state) {
+  if (!state.key) return;
+  await env.CI_FAILURE_DEDUP.put(state.key, String(state.count + 1), { expirationTtl: 14 * 86400 });
 }
 
 // eventFromWebhook needs the bot login from the spec; a broken spec is
@@ -279,37 +384,91 @@ async function getFailingCheckNames(owner, repo, ref, token) {
 
 // Auto-queues a fix-CI dispatch when a check suite fails on a PR the bot
 // itself opened, so it can fix its own broken PRs without a human comment.
-// Deduped per (PR, head commit sha) via the CI_FAILURE_DEDUP KV namespace,
-// since a same-repo bot PR commonly triggers both a `push` and a
-// `pull_request` Actions run for the identical head sha, producing two
-// check suites that would otherwise each fire their own ci_failure dispatch.
-// A *new* commit on the same PR still dispatches normally — retry-until-fixed
-// across distinct commits is preserved, only the same-commit double-fire is
-// suppressed. (handlePush below has no such double-trigger and stays KV-free.)
+// No per-sha dedup (too many failures were being skipped); runaway loops are
+// bounded by a per-PR attempts cap and the agent's max_runs_per_hour.
 //
 // Guardrail: if every failing check on the PR's head is already failing on
 // its base branch, the breakage is pre-existing (e.g. a shared transitive
 // CVE) rather than something this PR's diff introduced — skip the dispatch
 // so multiple bot PRs don't independently "fix" the same base-branch issue
 // (see #109). Fails open (dispatches) when the check-runs lookup errors.
-async function handleCheckSuite(payload, env) {
+async function handleCheckSuite(payload, env, deliveryId = '') {
   const checkSuite = payload.check_suite;
-  const pullRequests = checkSuite?.pull_requests || [];
+  const res = await processCheckSuite(payload, env);
+  // Diagnostics for every failed suite (the reason a suite was or wasn't
+  // dispatched). Facts only; best-effort; irrelevant suites are not logged.
+  if (payload.action === 'completed' && ['failure', 'timed_out'].includes(checkSuite?.conclusion)) {
+    await logCheckSuiteDecision(env, payload, deliveryId, res);
+  }
+  return res;
+}
 
+async function logCheckSuiteDecision(env, payload, deliveryId, res) {
+  try {
+    const cs = payload.check_suite || {};
+    const ts = new Date().toISOString();
+    const rec = {
+      ts,
+      delivery: deliveryId,
+      event: 'check_suite',
+      repo: payload.repository?.full_name || '',
+      branch: cs.head_branch || '',
+      sha: cs.head_sha || '',
+      suite: cs.id ?? null,
+      conclusion: cs.conclusion || '',
+      payload_prs: (cs.pull_requests || []).length,
+      status: res.status,
+      reason: (await res.clone().text()).slice(0, 300),
+    };
+    await appendRelayLog(env, ts, [JSON.stringify(rec)]);
+  } catch {
+    // best-effort by design
+  }
+}
+
+// Push-triggered suites often arrive with an empty `pull_requests` (GitHub
+// only fills it for same-repo head refs it could resolve at creation), so
+// fall back to the open PRs for the suite's head commit.
+/** Lists open PRs containing the commit; throws on a non-OK API response. */
+async function findPullRequestsForSuite(owner, repo, sha, token) {
+  const res = await fetch(`https://api.github.com/repos/${owner}/${repo}/commits/${sha}/pulls`, {
+    headers: {
+      Authorization: `Bearer ${token}`,
+      Accept: 'application/vnd.github+json',
+      'User-Agent': 'the-intern-bot-relay',
+    },
+  });
+  if (!res.ok) throw new Error(`commit pulls lookup failed (${res.status})`);
+  const prs = await res.json();
+  return (Array.isArray(prs) ? prs : []).filter(p => p.state === 'open').map(p => ({ number: p.number }));
+}
+
+async function processCheckSuite(payload, env) {
+  const checkSuite = payload.check_suite;
+  let pullRequests = checkSuite?.pull_requests || [];
+
+  // A PR-less suite on the default branch (a push after a merge) goes to the
+  // `branches: [default]` ci_failure route instead.
+  const onDefaultBranch = pullRequests.length === 0 && payload.action === 'completed' &&
+    !!checkSuite?.head_branch && checkSuite.head_branch === payload.repository?.default_branch;
+  if (onDefaultBranch && checkSuite.conclusion === 'success') {
+    // A green default branch ends the consecutive-failure streak.
+    if (env.CI_FAILURE_DEDUP) await env.CI_FAILURE_DEDUP.delete(mainStreakKey(payload.repository?.full_name));
+    return new Response('ignored: check_suite not a relevant failure', { status: 200 });
+  }
   if (
     payload.action !== 'completed' ||
-    !['failure', 'timed_out'].includes(checkSuite?.conclusion) ||
-    pullRequests.length === 0
+    !['failure', 'timed_out'].includes(checkSuite?.conclusion)
   ) {
     return new Response('ignored: check_suite not a relevant failure', { status: 200 });
   }
+  if (onDefaultBranch) return handleDefaultBranchFailure(payload, env);
 
   const installationId = payload.installation?.id;
   if (!installationId) {
     return new Response('missing installation id', { status: 400 });
   }
 
-  const botLogin = (env.BOT_LOGIN || 'the-intern-bot[bot]').toLowerCase();
   const sourceOwner = payload.repository?.owner?.login;
   const sourceRepo = payload.repository?.name;
   // checkSuite.head_sha is the commit this specific check suite actually ran
@@ -324,9 +483,19 @@ async function handleCheckSuite(payload, env) {
   try {
     const token = await getInstallationToken(env, installationId);
 
+    if (pullRequests.length === 0) {
+      pullRequests = await findPullRequestsForSuite(sourceOwner, sourceRepo, sha, token);
+      if (pullRequests.length === 0) {
+        return new Response('ignored: check_suite has no pull requests', { status: 200 });
+      }
+    }
+
     let dispatched = 0;
-    let deduped = 0;
+    let capped = 0;
     let skippedPreExisting = 0;
+    let rateLimited = 0;
+    let routeIgnored = 0;
+    let lastIgnore = '';
     for (const { number } of pullRequests) {
       const prRes = await fetch(
         `https://api.github.com/repos/${sourceOwner}/${sourceRepo}/pulls/${number}`,
@@ -341,23 +510,50 @@ async function handleCheckSuite(payload, env) {
       if (!prRes.ok) continue;
       const pullRequest = await prRes.json();
 
-      if ((pullRequest.user?.login || '').toLowerCase() !== botLogin) continue;
+      // Which PRs are fixable (author allowlist) and the pre-existing-failure
+      // guard
+      // come from the matching ci_failure agent in agentic.yaml.
+      const routed = routeEvent(env, eventFromSystem('ci_failure', {
+        repository: payload.repository,
+        pull_request: pullRequest,
+        check_suite: checkSuite,
+      }), 'check suite');
+      if (routed.response) {
+        if (routed.response.status !== 200) return routed.response;
+        routeIgnored++;
+        lastIgnore = await routed.response.clone().text();
+        logSkip('ci_failure', `${sourceOwner}/${sourceRepo}#${number}@${sha}`, lastIgnore);
+        continue;
+      }
+      const { hit, resolved } = routed;
+      const trigger = routed.spec.agents[hit.name].trigger.ci_failure;
 
-      const dedupKey = `ci_failure:${sourceOwner}/${sourceRepo}#${number}@${sha}`;
-      if (await env.CI_FAILURE_DEDUP.get(dedupKey)) {
-        deduped++;
+      const attempts = await attemptState(env, hit.name, { repository: payload.repository, pull_request: { number } }, MAX_CI_ATTEMPTS_PER_PR);
+      if (attempts.exceeded) {
+        capped++;
+        logSkip('ci_failure', `${sourceOwner}/${sourceRepo}#${number}@${sha}`, `cap (${attempts.max} auto-fix attempts for this PR)`);
         continue;
       }
 
-      const headFailures = await getFailingCheckNames(sourceOwner, sourceRepo, checkSuite.head_sha, token);
+      const headFailures = trigger.skip_preexisting
+        ? await getFailingCheckNames(sourceOwner, sourceRepo, checkSuite.head_sha, token)
+        : null;
       if (headFailures && headFailures.size > 0 && pullRequest.base?.sha) {
         const baseFailures = await getFailingCheckNames(sourceOwner, sourceRepo, pullRequest.base.sha, token);
         if (baseFailures && [...headFailures].every(name => baseFailures.has(name))) {
           // Every failing check already fails on the base branch too - pre-existing
           // breakage, not something this PR introduced. Skip the fix-dispatch.
           skippedPreExisting++;
+          logSkip('ci_failure', `${sourceOwner}/${sourceRepo}#${number}@${sha}`, `preexisting (${[...headFailures].join(', ')} also failing on base)`);
           continue;
         }
+      }
+
+      const limit = await rateLimitKey(env, resolved);
+      if (limit.exceeded) {
+        rateLimited++;
+        logSkip('ci_failure', `${sourceOwner}/${sourceRepo}#${number}@${sha}`, 'rate limit (max_runs_per_hour)');
+        continue;
       }
 
       const dispatchRes = await dispatchRepoEvent(env, token, 'ci_failure', {
@@ -365,29 +561,113 @@ async function handleCheckSuite(payload, env) {
         pull_request: pullRequest,
         check_suite: checkSuite,
         installation: payload.installation,
-      });
+      }, { agent: hit.name });
 
       if (!dispatchRes.ok) {
         const errorText = await dispatchRes.text();
         return new Response(`dispatch failed: ${errorText}`, { status: 502 });
       }
-      // Marked only after a successful dispatch, so a failed delivery leaves
-      // the key unset and a subsequent retry (e.g. GitHub webhook redelivery)
-      // can still go through instead of being permanently deduped.
-      await env.CI_FAILURE_DEDUP.put(dedupKey, '1', { expirationTtl: 60 * 60 * 24 * 14 });
+      await countAttempt(env, attempts);
+      await countRun(env, limit);
       dispatched++;
     }
 
     if (dispatched > 0) {
       return new Response('ok', { status: 200 });
     }
-    if (deduped > 0) {
-      return new Response('ignored: ci_failure already dispatched for this PR+commit', { status: 200 });
+    if (capped > 0) {
+      return new Response('ignored: per-PR ci_failure attempt cap reached', { status: 200 });
     }
     if (skippedPreExisting > 0) {
       return new Response('ignored: all failures pre-existing on base branch', { status: 200 });
     }
+    if (rateLimited > 0) {
+      return new Response('ignored: rate limit for the ci_failure agent reached', { status: 200 });
+    }
+    if (routeIgnored > 0) {
+      return new Response(lastIgnore.startsWith('ignored') ? lastIgnore : `ignored: ${lastIgnore}`, { status: 200 });
+    }
     return new Response('ignored: no bot-authored pull requests', { status: 200 });
+  } catch (err) {
+    return new Response(`internal error: ${err.message}`, { status: 500 });
+  }
+}
+
+const DEFAULT_MAX_CONSECUTIVE = 3;
+const MAX_CI_ATTEMPTS_PER_PR = 10;
+const mainStreakKey = fullName => `ci_main_streak:${fullName}`.toLowerCase();
+
+async function fetchCommit(owner, repo, sha, token) {
+  try {
+    const res = await fetch(`https://api.github.com/repos/${owner}/${repo}/commits/${sha}`, {
+      headers: { Authorization: `Bearer ${token}`, Accept: 'application/vnd.github+json', 'User-Agent': 'the-intern-bot-relay' },
+    });
+    return res.ok ? await res.json() : null;
+  } catch {
+    return null;
+  }
+}
+
+// A check suite failed on the default branch with no PR (e.g. right after a
+// bot PR merged). Routed to a `ci_failure` agent with `branches: [default]`;
+// the commit's author/committer must be in its `pr_authors`. Guards:
+// skip_preexisting against the previous commit, the per-hour rate
+// limit, and `max_consecutive` auto-fix dispatches on main without a green
+// run in between (reset by a successful default-branch suite).
+async function handleDefaultBranchFailure(payload, env) {
+  const checkSuite = payload.check_suite;
+  const installationId = payload.installation?.id;
+// (repo, sha)? placeholder
+  const owner = payload.repository?.owner?.login;
+  const repo = payload.repository?.name;
+  const fullName = payload.repository?.full_name;
+  const sha = checkSuite.head_sha;
+
+  try {
+    const token = await getInstallationToken(env, installationId);
+    const commit = await fetchCommit(owner, repo, sha, token);
+    const raw = {
+      repository: payload.repository,
+      check_suite: checkSuite,
+      commit: { author_login: commit?.author?.login || '', committer_login: commit?.committer?.login || '' },
+      installation: payload.installation,
+    };
+    const routed = routeEvent(env, eventFromSystem('ci_failure', raw), 'default-branch check suite');
+    if (routed.response) return routed.response;
+    const { hit, resolved } = routed;
+    const trigger = routed.spec.agents[hit.name].trigger.ci_failure;
+
+    if (trigger.skip_preexisting) {
+      const headFailures = await getFailingCheckNames(owner, repo, sha, token);
+      const parent = commit?.parents?.[0]?.sha;
+      if (headFailures && headFailures.size > 0 && parent) {
+        const baseFailures = await getFailingCheckNames(owner, repo, parent, token);
+        if (baseFailures && [...headFailures].every(name => baseFailures.has(name))) {
+          logSkip('ci_failure', `${owner}/${repo}@${sha}`, 'preexisting on previous commit');
+          return new Response('ignored: all failures pre-existing on previous commit', { status: 200 });
+        }
+      }
+    }
+
+    const max = trigger.max_consecutive || DEFAULT_MAX_CONSECUTIVE;
+    const streakKey = mainStreakKey(fullName);
+    const streak = env.CI_FAILURE_DEDUP ? Number(await env.CI_FAILURE_DEDUP.get(streakKey)) || 0 : 0;
+    if (streak >= max) {
+      logSkip('ci_failure', `${owner}/${repo}@${sha}`, `cap (${max} consecutive default-branch attempts)`);
+      return new Response(`ignored: ${max} consecutive auto-fix attempts on the default branch reached`, { status: 200 });
+    }
+
+    const limit = await rateLimitKey(env, resolved);
+    if (limit.exceeded) logSkip('ci_failure', `${owner}/${repo}@${sha}`, 'rate limit (max_runs_per_hour)');
+    if (limit.exceeded) return new Response(`ignored: rate limit for agent ${hit.name} reached`, { status: 200 });
+
+    const dispatchRes = await dispatchRepoEvent(env, token, 'ci_failure', raw, { agent: hit.name });
+    if (!dispatchRes.ok) {
+      return new Response(`dispatch failed: ${await dispatchRes.text()}`, { status: 502 });
+    }
+    if (env.CI_FAILURE_DEDUP) await env.CI_FAILURE_DEDUP.put(streakKey, String(streak + 1), { expirationTtl: 7 * 86400 });
+    await countRun(env, limit);
+    return new Response('ok', { status: 200 });
   } catch (err) {
     return new Response(`internal error: ${err.message}`, { status: 500 });
   }
@@ -400,8 +680,9 @@ async function handleCheckSuite(payload, env) {
 // (see pollMergeableState). No dedup/KV: a push only fires this once per PR
 // per push (unlike handleCheckSuite's push+pull_request double check-suite),
 // and a PR that's still dirty on the next push just re-dispatches, which is
-// the intended retry-until-fixed behavior.
-async function handlePush(payload, env) {
+// the intended retry-until-fixed behavior. A failed agent run is not retried
+// here (no push, no event); the nightly crawl re-dispatches PRs still dirty.
+async function handlePush(payload, env, deliveryId = '') {
   // agentic.yaml commit triggers (e.g. the specage spec/review branches) come
   // first; a push that matches one never reaches the default-branch logic.
   const defaultBranch = payload.repository?.default_branch;
@@ -410,8 +691,19 @@ async function handlePush(payload, env) {
 
   const commitEvent = eventFromWebhook(getSpecOrNull(env), 'push', payload);
   if (commitEvent) {
+    const relays = matchRelays(getSpecOrNull(env), commitEvent);
+    const relayLog = [];
+    const relayReport = explainRelays(getSpecOrNull(env), commitEvent);
+    // Relays are side-effect dispatches; they don't suppress an independently
+    // matching commit trigger on the same push.
+    const relayRes = relays.length ? await handleRelays(commitEvent, relays, payload, env, relayLog) : null;
+    await logRelayDecisions(env, commitEvent, payload, deliveryId, relayReport, relayLog);
     const routed = routeEvent(env, commitEvent, 'push');
-    if (routed.hit) return handleCommitTrigger(commitEvent, routed, payload, env);
+    if (routed.hit) {
+      const res = await handleCommitTrigger(commitEvent, routed, payload, env);
+      return relayRes && relayRes.status >= 400 && res.status < 400 ? relayRes : res;
+    }
+    if (relayRes) return relayRes;
     // A broken spec (500) always wins; a policy miss only matters off the
     // default branch, where nothing else could handle the push.
     if (!onDefaultBranch || routed.response.status !== 200) return routed.response;
@@ -426,7 +718,6 @@ async function handlePush(payload, env) {
     return new Response('missing installation id', { status: 400 });
   }
 
-  const botLogin = (env.BOT_LOGIN || 'the-intern-bot[bot]').toLowerCase();
   const sourceOwner = payload.repository?.owner?.login;
   const sourceRepo = payload.repository?.name;
   const pollAttempts = Number(env.MERGEABLE_POLL_ATTEMPTS) || 5;
@@ -452,13 +743,17 @@ async function handlePush(payload, env) {
       openPulls.push(...(await pullsRes.json()));
       pullsUrl = parseNextLinkUrl(pullsRes.headers.get('Link'));
     }
+    // Cheap pre-filter on the PR authors some merge_conflict agent accepts, so
+    // other people's PRs never cost a mergeable-state poll; routing below is
+    // the authoritative gate.
+    const conflictAuthors = systemActors(getSpecOrNull(env), 'merge_conflict', 'pr_authors');
     const botPulls = openPulls.filter(
-      pr => (pr.user?.login || '').toLowerCase() === botLogin
+      pr => conflictAuthors.has((pr.user?.login || '').toLowerCase())
     );
 
     let dispatched = 0;
-    for (const { number } of botPulls) {
-      const pullRequest = await pollMergeableState(
+    for (const { number, user: listedUser } of botPulls) {
+      const polled = await pollMergeableState(
         sourceOwner,
         sourceRepo,
         number,
@@ -466,19 +761,41 @@ async function handlePush(payload, env) {
         pollAttempts,
         pollDelayMs
       );
-      if (!pullRequest || pullRequest.mergeable_state !== 'dirty') continue;
+      if (!polled || polled.mergeable_state !== 'dirty') {
+        logSkip('merge_conflict', `${sourceOwner}/${sourceRepo}#${number}`, `not dirty (${polled?.mergeable_state ?? 'unknown'})`);
+        continue;
+      }
+      // The author the pre-filter matched on (the list entry) is authoritative.
+      const pullRequest = { ...polled, user: polled.user || listedUser };
+
+      const conflict = { mergeable_state: pullRequest.mergeable_state, base_ref: pushedBranch };
+      const routed = routeEvent(env, eventFromSystem('merge_conflict', {
+        repository: payload.repository,
+        pull_request: pullRequest,
+        merge_conflict: conflict,
+      }), 'merge conflict');
+      if (routed.response) {
+        if (routed.response.status !== 200) return routed.response;
+        continue;
+      }
+      const limit = await rateLimitKey(env, routed.resolved);
+      if (limit.exceeded) {
+        logSkip('merge_conflict', `${sourceOwner}/${sourceRepo}#${number}`, 'rate limit (max_runs_per_hour)');
+        continue;
+      }
 
       const dispatchRes = await dispatchRepoEvent(env, token, 'merge_conflict', {
         repository: payload.repository,
         pull_request: pullRequest,
-        merge_conflict: { mergeable_state: pullRequest.mergeable_state, base_ref: pushedBranch },
+        merge_conflict: conflict,
         installation: payload.installation,
-      });
+      }, { agent: routed.hit.name });
 
       if (!dispatchRes.ok) {
         const errorText = await dispatchRes.text();
         return new Response(`dispatch failed: ${errorText}`, { status: 502 });
       }
+      await countRun(env, limit);
       dispatched++;
     }
 
@@ -551,6 +868,124 @@ async function handleCommitTrigger(event, { hit, resolved }, payload, env) {
   }
 }
 
+// agentic.yaml `relays`: fires workflow_dispatch on a workflow in another repo
+// (inputs: repo, sha, project). Pure relay; per-entry logic and idempotence
+// live in that workflow. Deduped per (relay, repo, branch, sha) in KV.
+async function handleRelays(event, relays, payload, env, log = []) {
+  try {
+    for (const relay of relays) {
+      const dedupKey = `relay:${relay.name}:${event.repo.toLowerCase()}:${event.branch}@${event.sha}`;
+      if (await env.CI_FAILURE_DEDUP.get(dedupKey)) { log.push({ relay: relay.name, outcome: 'deduped' }); continue; }
+      const appJwt = mintAppJwt(env.APP_ID, normalizeKey(getPrivateKey(env)));
+      const install = await getInstallationIdForRepo(appJwt, relay.workflow.repo);
+      if (!install) {
+        log.push({ relay: relay.name, outcome: 'no_install', workflow_repo: relay.workflow.repo });
+        return new Response(`app not installed on ${relay.workflow.repo}`, { status: 502 });
+      }
+      const token = await getInstallationToken(env, install);
+      const res = await fetch(
+        `https://api.github.com/repos/${relay.workflow.repo}/actions/workflows/${relay.workflow.file}/dispatches`,
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${token}`,
+            Accept: 'application/vnd.github+json',
+            'User-Agent': 'the-intern-bot-relay',
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ ref: relay.workflow.ref, inputs: relay.inputs }),
+        }
+      );
+      if (!res.ok) {
+        const errBody = await res.text();
+        log.push({ relay: relay.name, outcome: 'dispatch_failed', status: res.status, error: errBody.slice(0, 500) });
+        return new Response(`relay dispatch failed: ${errBody}`, { status: 502 });
+      }
+      log.push({ relay: relay.name, outcome: 'dispatched', status: res.status });
+      await env.CI_FAILURE_DEDUP.put(dedupKey, '1', { expirationTtl: 60 * 60 * 24 * 14 });
+    }
+    return new Response('ok', { status: 200 });
+  } catch (err) {
+    log.push({ outcome: 'error', error: String(err.message).slice(0, 500) });
+    return new Response(`internal error: ${err.message}`, { status: 500 });
+  }
+}
+
+// Relay diagnostics go to the (private) data repo as JSONL under
+// relay-logs/YYYY-MM-DD.jsonl — never to console/Actions logs, which are
+// public. Best-effort: any failure here is swallowed and never affects the
+// relay. Records hold match facts only (no tokens, no payload bodies).
+async function logRelayDecisions(env, event, payload, deliveryId, report, log) {
+  try {
+    if (!report.length) return;
+    // Every per-relay decision (match or skip reason) for commit pushes.
+    const rows = report.filter(r => r.reason !== 'not_commit' && r.reason !== 'deleted');
+    if (!rows.length) return;
+    // A log write is itself a push to the data repo; don't log those or the
+    // writes would feed back into themselves.
+    if (event.paths.length && event.paths.every(p => p.startsWith('relay-logs/'))) return;
+    const ts = new Date().toISOString();
+    const records = rows.map(r => {
+      const rec = {
+        ts,
+        delivery: deliveryId,
+        repo: event.repo,
+        ref: payload.ref || '',
+        sha: event.sha,
+        sender: event.author,
+        relay: r.name,
+        match: r.match,
+        reason: r.reason,
+      };
+      if (r.expected !== undefined) rec.expected = r.expected;
+      if (r.name && log.length) Object.assign(rec, ...log.filter(l => l.relay === r.name || !l.relay).map(({ relay, ...rest }) => rest));
+      return JSON.stringify(rec);
+    });
+    await appendRelayLog(env, ts, records);
+  } catch {
+    // best-effort by design
+  }
+}
+
+// Appends JSONL records to the data repo's relay-logs/<day>.jsonl. Throws on
+// failure; callers wrap it (logging is best-effort).
+async function appendRelayLog(env, ts, records) {
+    const appJwt = mintAppJwt(env.APP_ID, normalizeKey(getPrivateKey(env)));
+    // Always the private data repo (never the pushed repo); each record keeps
+    // the source repo in `repo`.
+    const dataRepo = `${env.AGENT_INFRA_OWNER || 'TheDeepestSpace'}/${env.DATA_REPO_NAME || 'the-intern-data'}`;
+    const install = await getInstallationIdForRepo(appJwt, dataRepo);
+    if (!install) return;
+    const token = await getInstallationToken(env, install);
+    const path = `relay-logs/${ts.slice(0, 10)}.jsonl`;
+    const url = `https://api.github.com/repos/${dataRepo}/contents/${path}`;
+    const headers = {
+      Authorization: `Bearer ${token}`,
+      Accept: 'application/vnd.github+json',
+      'User-Agent': 'the-intern-bot-relay',
+      'Content-Type': 'application/json',
+    };
+    for (let attempt = 0; attempt < 2; attempt++) {
+      let sha;
+      let prior = '';
+      const cur = await fetch(url, { headers });
+      if (cur.ok) {
+        const j = await cur.json();
+        sha = j.sha;
+        prior = Buffer.from(j.content || '', 'base64').toString('utf8');
+      } else if (cur.status !== 404) {
+        return;
+      }
+      const content = Buffer.from(prior + records.join('\n') + '\n').toString('base64');
+      const put = await fetch(url, {
+        method: 'PUT',
+        headers,
+        body: JSON.stringify({ message: 'relay-logs: append', content, ...(sha ? { sha } : {}) }),
+      });
+      if (put.ok || (put.status !== 409 && put.status !== 422)) return;
+    }
+}
+
 function normalizeKey(key) {
   key = (key || '').trim();
   return key.includes('-----BEGIN') ? key : Buffer.from(key, 'base64').toString('utf8');
@@ -593,24 +1028,27 @@ function parseNextLinkUrl(linkHeader) {
   return null;
 }
 
-// Auto-queues a coderabbit_review dispatch when CodeRabbit reviews a PR the
-// bot itself opened, so unaddressed feedback gets picked up without a human
-// having to manually re-trigger the bot. Bypasses ALLOWED_USERS/mention
-// gating entirely, like handleCheckSuite. Tier-2 injection-safe: only
-// structural fields (repo, PR number, review URL) are ever forwarded here —
-// the review body itself is never read by the worker. The dispatched session
-// reads the actual review content itself via its own gh/api tool call later,
-// the same trust boundary ci_failure already operates under.
-async function handleCodeRabbitReview(payload, env) {
-  if (payload.action !== 'submitted') {
-    return new Response('ignored: coderabbit review not submitted', { status: 200 });
-  }
-
-  const botLogin = (env.BOT_LOGIN || 'the-intern-bot[bot]').toLowerCase();
-  const prAuthor = (payload.pull_request?.user?.login || '').toLowerCase();
-  if (prAuthor !== botLogin) {
-    return new Response('ignored: coderabbit review not on a bot-authored PR', { status: 200 });
-  }
+// Auto-queues a coderabbit_review dispatch when a reviewer a `review` trigger
+// names (CodeRabbit) reviews a PR an allowed author opened (the bot), so
+// unaddressed feedback gets picked up without a human having to manually
+// re-trigger the bot. Bypasses ALLOWED_USERS/mention gating entirely, like
+// handleCheckSuite. Tier-2 injection-safe: only structural fields (repo, PR
+// number and author, review URL and reviewer) are ever forwarded here — the
+// review body itself is never read by the worker. The dispatched session reads
+// the actual review content itself via its own gh/api tool call later, the
+// same trust boundary ci_failure already operates under.
+async function handleReview(payload, env) {
+  const raw = {
+    repository: { full_name: payload.repository?.full_name },
+    pull_request: { number: payload.pull_request?.number, user: { login: payload.pull_request?.user?.login } },
+    coderabbit_review: {
+      html_url: payload.review?.html_url,
+      reviewer: payload.review?.user?.login,
+      action: payload.action,
+    },
+  };
+  const routed = routeEvent(env, eventFromSystem('coderabbit_review', raw), 'review');
+  if (routed.response) return routed.response;
 
   const installationId = payload.installation?.id;
   if (!installationId) {
@@ -618,20 +1056,24 @@ async function handleCodeRabbitReview(payload, env) {
   }
 
   try {
+    const limit = await rateLimitKey(env, routed.resolved);
+    if (limit.exceeded) {
+      return new Response(`ignored: rate limit for agent ${routed.hit.name} reached`, { status: 200 });
+    }
+
     const token = await getInstallationToken(env, installationId);
 
     const dispatchRes = await dispatchRepoEvent(env, token, 'coderabbit_review', {
-      repository: { full_name: payload.repository?.full_name },
-      pull_request: { number: payload.pull_request?.number },
-      coderabbit_review: { html_url: payload.review?.html_url },
+      ...raw,
       installation: { id: installationId },
-    });
+    }, { agent: routed.hit.name });
 
     if (!dispatchRes.ok) {
       const errorText = await dispatchRes.text();
       return new Response(`dispatch failed: ${errorText}`, { status: 502 });
     }
 
+    await countRun(env, limit);
     return new Response('ok', { status: 200 });
   } catch (err) {
     return new Response(`internal error: ${err.message}`, { status: 500 });
@@ -701,7 +1143,12 @@ function pickFileAttachment(message) {
 
 async function handleTelegram(request, env) {
   const secret = request.headers.get('X-Telegram-Bot-Api-Secret-Token');
-  if (env.TG_WEBHOOK_SECRET && secret !== env.TG_WEBHOOK_SECRET) {
+  if (isBlank(env.TG_WEBHOOK_SECRET)) return misconfigured('TG_WEBHOOK_SECRET');
+  if (isBlank(env.ALLOWED_TG_USER_ID)) return misconfigured('ALLOWED_TG_USER_ID');
+  // Optional: unset means no chat restriction, but a present-yet-blank value is
+  // an unusable restriction and must fail closed rather than disable it.
+  if (env.ALLOWED_TG_CHAT_ID != null && isBlank(env.ALLOWED_TG_CHAT_ID)) return misconfigured('ALLOWED_TG_CHAT_ID');
+  if (!secret || !constantTimeEqual(secret, String(env.TG_WEBHOOK_SECRET))) {
     return new Response('bad secret', { status: 401 });
   }
 
@@ -713,13 +1160,13 @@ async function handleTelegram(request, env) {
     return new Response('ok', { status: 200 });
   }
 
-  // Gate on numeric Telegram user ID check if configured
-  if (env.ALLOWED_TG_USER_ID && String(message.from?.id) !== String(env.ALLOWED_TG_USER_ID)) {
+  // Gate on numeric Telegram user ID (required)
+  if (String(message.from?.id) !== String(env.ALLOWED_TG_USER_ID).trim()) {
     return new Response('ignored: unauthorized sender', { status: 200 });
   }
 
   // Gate on numeric Telegram Chat ID check if configured
-  if (env.ALLOWED_TG_CHAT_ID && String(message.chat?.id) !== String(env.ALLOWED_TG_CHAT_ID)) {
+  if (env.ALLOWED_TG_CHAT_ID != null && String(message.chat?.id) !== String(env.ALLOWED_TG_CHAT_ID).trim()) {
     return new Response('ignored: unauthorized chat_id', { status: 200 });
   }
 
@@ -824,12 +1271,7 @@ async function verifySignature(body, signatureHeader, secret) {
     'sha256=' +
     [...new Uint8Array(mac)].map(b => b.toString(16).padStart(2, '0')).join('');
 
-  if (expected.length !== signatureHeader.length) return false;
-  let diff = 0;
-  for (let i = 0; i < expected.length; i++) {
-    diff |= expected.charCodeAt(i) ^ signatureHeader.charCodeAt(i);
-  }
-  return diff === 0;
+  return constantTimeEqual(expected, signatureHeader);
 }
 
 function getPrivateKey(env) {

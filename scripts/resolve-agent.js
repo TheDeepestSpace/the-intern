@@ -1,7 +1,7 @@
 const fs = require('fs');
 const path = require('path');
 const {
-  loadSpecFile, route, resolveAgent, eventFromWebhook, eventFromTelegram, botLogin,
+  loadSpecFile, route, resolveAgent, eventFromWebhook, eventFromTelegram, eventFromSystem, eventFromDispatch, botLogin,
 } = require('./lib/agentic-yaml');
 const { parseTrigger } = require('./parse-trigger');
 
@@ -19,6 +19,8 @@ const { parseTrigger } = require('./parse-trigger');
 // $GITHUB_OUTPUT or the log (issue #226).
 const DEFAULT_REQUEST = 'Please inspect the context and assist with this issue or pull request.';
 const COMMENT_EVENTS = ['issue_comment', 'pull_request_review', 'pull_request_review_comment'];
+// System-synthesized dispatch types; each is routed to an agentic.yaml agent
+// with the matching ci_failure | review | merge_conflict trigger.
 const SYNTHESIZED_EVENTS = ['ci_failure', 'coderabbit_review', 'merge_conflict'];
 
 function readEvent(env) {
@@ -36,8 +38,32 @@ function buildEvent(spec, env) {
   const eventType = raw.action || raw.event_type || '';
   const cp = raw.client_payload || {};
 
+  // Scheduled LLM agents: a cron payload names nothing, so the workflow names
+  // its own agent (SCHEDULE_AGENT, a literal in the workflow file). A manual
+  // workflow_dispatch of the same workflow is a dry-run of the same trigger;
+  // SCHEDULE_PROJECT (the workflow's `project` input) overrides the daily pick,
+  // and must still be one of the agent's listed projects.
+  if (env.SCHEDULE_AGENT && (eventName === 'schedule' || eventName === 'workflow_dispatch')) {
+    const event = {
+      kind: 'schedule',
+      agent: env.SCHEDULE_AGENT,
+      date: env.SCHEDULE_DATE || new Date().toISOString().slice(0, 10),
+      project: env.SCHEDULE_PROJECT || (raw.inputs || {}).project || '',
+    };
+    return { event, expectedAgent: env.SCHEDULE_AGENT, shape: null };
+  }
+  if (eventName === 'schedule') throw new Error('schedule events need SCHEDULE_AGENT (the workflow must name its agent)');
+
   if (eventName === 'workflow_dispatch') {
     const inputs = raw.inputs || {};
+    // Generic dispatch_agent entrypoint: one JSON input, validated against the
+    // `dispatch` allowlist in agentic.yaml. The caller is the (unspoofable)
+    // GitHub actor that fired the workflow.
+    const dispatchInput = env.INPUT_DISPATCH ?? inputs.dispatch ?? '';
+    if (dispatchInput) {
+      const actor = env.GITHUB_TRIGGERING_ACTOR || env.GITHUB_ACTOR || raw.sender?.login || '';
+      return { event: eventFromDispatch(actor, dispatchInput), expectedAgent: null, shape: null };
+    }
     const agent = env.INPUT_AGENT || inputs.agent || '';
     if (agent) {
       // Manual trigger (dispatch_agent action, or a human running the workflow).
@@ -68,17 +94,14 @@ function buildEvent(spec, env) {
 
   if (COMMENT_EVENTS.includes(eventType)) {
     const payload = cp.raw || cp;
-    const event = eventFromWebhook(spec, eventType, payload);
+    const event = eventFromWebhook(spec, eventType, payload, { head_ref: cp.head_ref });
     if (!event) throw new Error(`could not normalize ${eventType} payload`);
     const shape = parseTrigger(env);
     return { event, expectedAgent: cp.agent || null, shape };
   }
   if (SYNTHESIZED_EVENTS.includes(eventType)) {
     const shape = parseTrigger(env);
-    const event = {
-      kind: 'comment', repo: shape.target_repo, author: '', on: 'pr',
-      issue_number: Number(shape.issue_number), body: shape.comment_body, implicit: true,
-    };
+    const event = eventFromSystem(eventType, cp.raw || cp);
     return { event, expectedAgent: cp.agent || null, shape };
   }
   if (eventType === 'agent_commit') {
@@ -101,6 +124,11 @@ function buildEvent(spec, env) {
 function requestText(resolved, event) {
   if (event.kind === 'comment') return resolved.text || DEFAULT_REQUEST;
   if (event.kind === 'telegram') return resolved.text || '';
+  // dispatch: the caller's inline prompt; a repo-sourced prompt is fetched
+  // later (fetch-prompt-file.js) and joined by assemble-prompt.js.
+  if (event.kind === 'dispatch') return resolved.text || '';
+  // ci_failure / merge_conflict / review: the agent's declared `request`.
+  if (resolved.request) return resolved.request;
   if (event.kind === 'commit') {
     const lines = [`Commit ${event.sha} was pushed to branch ${event.branch} of ${event.repo} by ${event.author}.`];
     const captures = Object.entries(resolved.match_captures || {});
@@ -112,6 +140,7 @@ function requestText(resolved, event) {
     const params = Object.entries(event.parameters || {}).map(([k, v]) => `${k}=${v}`).join(', ');
     return `Manual run of agent ${resolved.agent}${params ? ` with parameters: ${params}` : ''}.`;
   }
+  if (event.kind === 'schedule') return `Scheduled run of agent ${resolved.agent}.`;
   return '';
 }
 
@@ -151,7 +180,7 @@ function resolve(env = process.env) {
     spec_repos: spec.repos,
     match: hit.match,
     event_kind: event.kind,
-    event_type: env.GITHUB_EVENT_NAME === 'workflow_dispatch' ? (event.kind === 'manual' ? 'manual' : 'workflow_dispatch') : (readEvent(env).action || readEvent(env).event_type || ''),
+    event_type: event.kind === 'schedule' ? 'schedule' : env.GITHUB_EVENT_NAME === 'workflow_dispatch' ? (event.kind === 'manual' ? 'manual' : 'workflow_dispatch') : (readEvent(env).action || readEvent(env).event_type || ''),
     comment_id: event.comment_id !== undefined ? String(event.comment_id) : (shape?.comment_id || ''),
     installation_id: shape?.installation_id || '',
     target_repo: targetRepo,
@@ -167,6 +196,7 @@ function main(env = process.env) {
   if (env.CLEAN_PROMPT_FILE) fs.writeFileSync(env.CLEAN_PROMPT_FILE, text, 'utf8');
   if (env.AGENT_FILE) fs.writeFileSync(env.AGENT_FILE, JSON.stringify(agentJson, null, 2), 'utf8');
 
+  const promptSource = resolved.prompt_file || resolved.dispatch?.prompt_source || null;
   const outputs = {
     agent: resolved.agent,
     target_repo: agentJson.target_repo,
@@ -177,14 +207,14 @@ function main(env = process.env) {
     backend_explicit: 'backend' in resolved.params ? 'true' : 'false',
     model: resolved.model,
     effort: resolved.effort,
-    timeout_minutes: Math.max(1, Math.ceil(resolved.timeout_seconds / 60)),
+    timeout_minutes: Math.min(360, Math.max(1, Math.ceil(resolved.timeout_seconds / 60))),
     event_type: agentJson.event_type,
     comment_id: agentJson.comment_id,
-    specage: resolved.params.specage === true ? 'true' : 'false',
+    callback_repo: resolved.dispatch?.callback?.repo || '',
     access: JSON.stringify(resolved.access),
-    prompt_repo: resolved.prompt_file ? resolved.prompt_file.repo : '',
-    prompt_ref: resolved.prompt_file ? resolved.prompt_file.ref || '' : '',
-    prompt_path: resolved.prompt_file ? resolved.prompt_file.path : '',
+    prompt_repo: promptSource ? promptSource.repo : '',
+    prompt_ref: promptSource ? promptSource.ref || '' : '',
+    prompt_path: promptSource ? promptSource.path : '',
     actions_count: resolved.actions.length,
   };
   for (const [k, v] of Object.entries(outputs)) writeOutput(env, k, v);

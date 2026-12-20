@@ -47,6 +47,7 @@ describe.each([
   { file: 'dispatcher.yml', job: 'handle', label: 'dispatcher.yml handle job' },
   { file: 'specage.yml', job: 'handle', label: 'specage.yml handle job' },
   { file: 'telegram-session.yml', job: 'respond', label: 'telegram-session.yml respond job' },
+  { file: 'security-researcher.yml', job: 'research', label: 'security-researcher.yml research job' },
 ])('$label', ({ file, job }) => {
   const yamlText = readWorkflow(file);
   const jobBody = extractJobBody(yamlText, job);
@@ -62,8 +63,12 @@ describe.each([
     expect(oneLiners.map(s => s.name)).toEqual([]);
   });
 
+  // The upload step itself is exempt: it intentionally surfaces its own exit
+  // code and redacted stderr in the public log (issue #354) and is covered by
+  // its own describe block below.
   it('makes `exec >> "$LOG_FILE" 2>&1` the first line of every run: step, so nothing streams to the public log', () => {
     const missing = runSteps.filter(s => {
+      if (/^Upload run log/.test(s.name)) return false;
       const firstLineMatch = s.chunk.match(/\n {8}run: \|\n *\n?( *)(.+)/) || s.chunk.match(/\n {8}run: \|\n( *)(.+)/);
       const firstLine = firstLineMatch ? firstLineMatch[2] : null;
       return firstLine !== 'exec >> "$LOG_FILE" 2>&1';
@@ -92,19 +97,6 @@ describe.each([
     expect(jobLevelEnvMatch[1]).toMatch(/LOG_FILE: \/tmp\/run\.log/);
   });
 
-  it('has an "Upload run log on failure" step gated on failure(), not always()', () => {
-    const uploadStep = steps.find(s => s.name === 'Upload run log on failure');
-    expect(uploadStep).toBeTruthy();
-    expect(uploadStep.chunk).toMatch(/\n {8}if: failure\(\)\n/);
-    expect(uploadStep.chunk).not.toMatch(/\n {8}if: always\(\)/);
-  });
-
-  it('runs manage-run-log.js from the upload step, authenticated via DATA_REPO_TOKEN', () => {
-    const uploadStep = steps.find(s => s.name === 'Upload run log on failure');
-    expect(uploadStep.chunk).toMatch(/manage-run-log\.js/);
-    expect(uploadStep.chunk).toMatch(/DATA_REPO_TOKEN: \$\{\{ secrets\.DATA_REPO_TOKEN \}\}/);
-  });
-
   // issue #226: the runner auto-echoes a step's resolved `env:` mapping as a
   // plaintext key/value dump before that step's script ever runs — a second,
   // unrelated leak channel that `exec >> "$LOG_FILE" 2>&1` (checked above)
@@ -120,5 +112,68 @@ describe.each([
       return envBlockMatch ? CONTENT_BEARING_OUTPUT.test(envBlockMatch[1]) : false;
     });
     expect(offenders.map(s => s.name)).toEqual([]);
+  });
+});
+
+// The "Upload run log" step across every job that writes a $LOG_FILE,
+// including the scheduled-session template that new workflows are stamped
+// from. Contract (issues #224/#335/#354): push the accumulated log to
+// the-intern-data, never fail the job doing so, and surface the step's own
+// exit code and (redacted) stderr in the public Actions log — while the log
+// content itself stays out of the public log, artifacts and step summaries.
+describe.each([
+  { file: 'dispatcher.yml', job: 'handle', stepName: 'Upload run log', gate: /\n {8}if: always\(\)\n/ },
+  { file: 'specage.yml', job: 'handle', stepName: 'Upload run log', gate: /\n {8}if: always\(\)\n/ },
+  { file: 'telegram-session.yml', job: 'respond', stepName: 'Upload run log', gate: /\n {8}if: always\(\)\n/ },
+  { file: 'nightly-crawl.yml', job: 'review', stepName: 'Upload run log', gate: /\n {8}if: always\(\)\n/ },
+  { file: 'security-researcher.yml', job: 'research', stepName: 'Upload run log', gate: /\n {8}if: always\(\)\n/ },
+  {
+    file: path.join('..', '..', 'scripts', 'templates', 'scheduled-llm-session.yml'),
+    label: 'scripts/templates/scheduled-llm-session.yml',
+    job: 'research',
+    stepName: 'Upload run log',
+    gate: /\n {8}if: always\(\)\n/,
+  },
+])('$file upload run log step', ({ file, job, stepName, gate }) => {
+  const yamlText = fs.readFileSync(path.resolve(WORKFLOWS_DIR, file), 'utf8');
+  const uploadStep = extractSteps(extractJobBody(yamlText, job)).find(s => s.name === stepName);
+
+  it(`has a "${stepName}" step with continue-on-error`, () => {
+    expect(uploadStep).toBeTruthy();
+    expect(uploadStep.chunk).toMatch(gate);
+    expect(uploadStep.chunk).toMatch(/continue-on-error: true/);
+  });
+
+  it('runs manage-run-log.js authenticated via DATA_REPO_TOKEN', () => {
+    expect(uploadStep.chunk).toMatch(/manage-run-log\.js/);
+    expect(uploadStep.chunk).toMatch(/DATA_REPO_TOKEN: \$\{\{ secrets\.DATA_REPO_TOKEN \}\}/);
+  });
+
+  // issue #354: an exit-1-in-0.08s failure of this step used to be invisible
+  // (its output went into $LOG_FILE — the very file it then failed to push)
+  // and marked the step failed. The step must disarm errexit, default
+  // LOG_FILE, keep node's stdout in the private log, and always exit 0.
+  it('never fails: disarms errexit, defaults LOG_FILE and ends with exit 0', () => {
+    expect(uploadStep.chunk).toMatch(/\n {8}run: \|\n {10}set \+e\n/);
+    expect(uploadStep.chunk).toMatch(/\$\{LOG_FILE:=\/tmp\/run\.log\}/);
+    expect(uploadStep.chunk).toMatch(/\n {10}exit 0\n/);
+  });
+
+  it('surfaces a non-zero exit code of manage-run-log.js as a public ::warning::', () => {
+    expect(uploadStep.chunk).toMatch(/manage-run-log\.js" ?>> "\$LOG_FILE" 2> "\$STDERR_FILE"|manage-run-log\.js >> "\$LOG_FILE" 2> "\$STDERR_FILE"/);
+    expect(uploadStep.chunk).toMatch(/CODE=\$\?/);
+    expect(uploadStep.chunk).toMatch(/::warning::manage-run-log\.js exited with code \$CODE/);
+  });
+
+  it('echoes the captured stderr through credential redaction, never the log file itself', () => {
+    // sed strips URL userinfo (x-access-token:<token>@) and GitHub token shapes
+    // before stderr reaches the public log.
+    expect(uploadStep.chunk).toMatch(/sed -E/);
+    expect(uploadStep.chunk).toMatch(/:\/\/\*\*\*@/);
+    expect(uploadStep.chunk).toMatch(/gh\[pousr\]_\|github_pat_/);
+    expect(uploadStep.chunk).toMatch(/"\$STDERR_FILE"\n/);
+    // The accumulated log must still never reach the public log, an artifact
+    // or a step summary (issue #335).
+    expect(uploadStep.chunk).not.toMatch(/upload-artifact|GITHUB_STEP_SUMMARY|\bcat\b[^\n]*LOG_FILE/);
   });
 });
