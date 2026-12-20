@@ -23,6 +23,7 @@ const store = require('./nightly-crawl-store.js');
 const { readState, updateState } = require('./manage-nightly-crawl-state.js');
 const { postReportComment } = require('./send-report.js');
 const { jobSettings } = require('./lib/job-settings.js');
+const nudge = require('./lib/stale-pr-nudge.js');
 
 const GH_API = 'https://api.github.com';
 const FETCH_TIMEOUT_MS = 30_000;
@@ -243,6 +244,40 @@ function appendOutput(env, key, value) {
   fs.appendFileSync(env.GITHUB_OUTPUT, `${key}=${value}\n`);
 }
 
+// ------------------------------------------------------- stale PR nudge
+
+async function nudgeStalePrs(pool, { dryRun, now }, deps) {
+  const byRef = new Map(pool.map((e) => [e.pr, e]));
+  const stale = nudge.selectStalePrs(pool.map((e) => e.pr), now);
+  const done = [];
+  for (const pr of stale) {
+    if (done.length >= nudge.MAX_NUDGES) break;
+    const { repo, token } = byRef.get(pr);
+    const key = store.prKey(repo, pr.number);
+    try {
+      const comments = await ghPaginate(token, `/repos/${repo}/issues/${pr.number}/comments?per_page=100`, deps.fetchImpl);
+      if (nudge.hasNudgeAsLatest(comments)) continue;
+      const detail = await getPrDetail(token, repo, pr.number, deps);
+      const sha = detail.head?.sha;
+      const inputs = sha ? await fetchCiInputs(token, repo, sha, deps) : {};
+      const ci = { green: sha ? store.isCiGreen(inputs) : false, failing: sha ? store.classifyCiFailures(inputs).failing : [] };
+      const [owner, name] = repo.split('/');
+      const gql = await ghJson(token, '/graphql', {
+        method: 'POST',
+        body: { query: nudge.THREADS_QUERY, variables: { owner, name, number: pr.number } },
+      }, deps.fetchImpl);
+      const threads = nudge.summarizeThreads(gql?.data?.repository?.pullRequest?.reviewThreads?.nodes);
+      const body = nudge.buildNudgeComment({ number: pr.number, threads, ci, mergeable: !store.isConflicting(detail) });
+      if (!dryRun) await postComment(token, repo, pr.number, body, deps);
+      done.push({ key, url: pr.html_url, posted: !dryRun });
+      console.log(`${key}: stale PR nudge${dryRun ? ' (dry run, not posted)' : ' posted'}.`);
+    } catch (err) {
+      console.warn(`::warning::${key}: stale nudge failed: ${err.message}`);
+    }
+  }
+  return done;
+}
+
 // ------------------------------------------------------------------ plan
 
 async function plan(env = process.env, deps = {}) {
@@ -266,10 +301,12 @@ async function plan(env = process.env, deps = {}) {
     rebases: [],
     ciFailures: [],
     reviews: [],
+    nudges: [],
   };
   const dispatchedKeys = [];
   const ciDispatched = [];
   const actionMutations = [];
+  const stalePool = [];
 
   for (const { repo, installationId, defaultBranch } of repos) {
     let pulls;
@@ -282,6 +319,7 @@ async function plan(env = process.env, deps = {}) {
       continue;
     }
     planOut.crawledRepos.push(repo);
+    for (const p of pulls) stalePool.push({ repo, token, pr: p });
     const dependabotPrs = pulls.filter(store.isDependabotPr);
     const alerts = dependabotPrs.length > 0 ? await listOpenAlerts(token, repo, d) : [];
 
@@ -371,6 +409,8 @@ async function plan(env = process.env, deps = {}) {
       }
     }
   }
+
+  planOut.nudges = await nudgeStalePrs(stalePool, { dryRun, now }, d);
 
   const needing = planOut.dependabot.filter((c) => c.needsReview);
   planOut.reviews = needing.slice(0, maxReviews).map(({ key, repo, number, slug, installationId, title }) => ({
@@ -804,6 +844,7 @@ module.exports = {
   dispatchBotCiFailure,
   buildReviewPrompt,
   plan,
+  nudgeStalePrs,
   reviewPrompt,
   recordVerdict,
   loadVerdicts,
