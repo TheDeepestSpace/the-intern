@@ -1,0 +1,4 @@
+{
+  "_comment": "MANUAL fallback list of codex models, used only when `codex debug models` fails. Hand-maintained — keep in sync with the pinned codex CLI (Dockerfile CODEX_VERSION).",
+  "models": ["gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna", "gpt-5.5"]
+}

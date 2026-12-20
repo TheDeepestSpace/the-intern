@@ -10,7 +10,7 @@ on:
   workflow_dispatch: {}
 
 permissions:
-  contents: read
+  contents: write   # publishes the orphan `models` branch (models.json)
 
 jobs:
   update:
@@ -33,3 +33,13 @@ jobs:
           # protected against direct pushes — authenticates the fallback
           # PR-create/merge calls too.
           DATA_REPO_TOKEN: ${{ secrets.DATA_REPO_TOKEN }}
+
+      - name: Install pinned codex CLI (for its model catalog)
+        run: npm install -g @openai/codex@0.178.0   # keep in sync with Dockerfile CODEX_VERSION
+        continue-on-error: true   # falls back to scripts/codex-models.manual.json
+
+      - name: Publish models.json to the `models` branch
+        run: node scripts/publish-models-json.js
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          GITHUB_TOKEN: ${{ github.token }}
