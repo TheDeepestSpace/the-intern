@@ -197,6 +197,15 @@ describe('comment trigger: @the-intern-bot mention -> default', () => {
     expect(body.client_payload.raw.comment.body).toBe('@the-intern-bot backend=codex fix it');
   });
 
+  it('ignores the stale-PR nudge: bot-authored, owner mention + marker only (#367)', async () => {
+    const spy = mockGithubDispatchFlow();
+    const body = '<!-- stale-pr-nudge -->\n@TheDeepestSpace status note: PR #5 has had no activity for 2+ days.\n\nAll threads resolved — ready to merge?';
+    const payload = comment({ comment: { user: { login: 'the-intern-bot[bot]', type: 'Bot' }, body }, sender: { login: 'the-intern-bot[bot]', type: 'Bot' } });
+    const res = await sendComment(payload);
+    expect(await res.text()).not.toBe('ok');
+    expectNoAgentWork(spy);
+  });
+
   it('routes inline review-thread comments too', async () => {
     const spy = mockGithubDispatchFlow();
     const payload = {
