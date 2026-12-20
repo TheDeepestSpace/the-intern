@@ -25,15 +25,15 @@ describe('anthropic WIF', () => {
     await expect(fetchOidcToken({})).rejects.toThrow(/id-token: write/);
   });
 
-  it('main masks tokens and writes GITHUB_ENV', async () => {
+  it('main masks tokens and writes GITHUB_OUTPUT', async () => {
     const envFile = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'wif-')), 'env');
     const f = vi.fn(async (url) => (String(url).includes('oauth') ? ok({ access_token: 'AT' }) : ok({ value: 'JWT' })));
     const log = vi.fn();
     await main(
-      { ACTIONS_ID_TOKEN_REQUEST_URL: 'https://x/y?a=1', ACTIONS_ID_TOKEN_REQUEST_TOKEN: 't', GITHUB_ENV: envFile },
+      { ACTIONS_ID_TOKEN_REQUEST_URL: 'https://x/y?a=1', ACTIONS_ID_TOKEN_REQUEST_TOKEN: 't', GITHUB_OUTPUT: envFile },
       { fetchImpl: f, log }
     );
-    expect(fs.readFileSync(envFile, 'utf8')).toBe('ANTHROPIC_ACCESS_TOKEN=AT\n');
+    expect(fs.readFileSync(envFile, 'utf8')).toBe('access_token=AT\n');
     expect(log).toHaveBeenCalledWith('::add-mask::AT');
     expect(f.mock.calls[0][0]).toContain('audience=');
   });

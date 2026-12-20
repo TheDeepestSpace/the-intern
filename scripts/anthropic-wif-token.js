@@ -1,6 +1,6 @@
 // Exchanges the GitHub Actions OIDC token for a short-lived Anthropic access
 // token via Workload Identity Federation (no long-lived API key), masks it,
-// and exports it to later steps as ANTHROPIC_ACCESS_TOKEN.
+// and exposes it as the step output `access_token` (not GITHUB_ENV, so only steps that reference it get it).
 // Requires `permissions: id-token: write` on the job.
 const fs = require('fs');
 
@@ -44,7 +44,7 @@ async function exchangeToken(jwt, fetchImpl = fetch, ids = DEFAULT_IDS) {
   if (!res.ok) throw new Error(`Anthropic token exchange failed (${res.status}): ${text.split(jwt).join('***')}`);
   let data;
   try { data = JSON.parse(text); } catch { throw new Error('Anthropic token exchange returned non-JSON'); }
-  if (!data.access_token) throw new Error(`Anthropic token exchange returned no access_token: ${text.slice(0, 500)}`);
+  if (!data.access_token) throw new Error(`Anthropic token exchange returned no access_token`);
   return data.access_token;
 }
 
@@ -55,8 +55,8 @@ async function main(env = process.env, deps = {}) {
     log(`::add-mask::${jwt}`);
     const token = await exchangeToken(jwt, fetchImpl);
     log(`::add-mask::${token}`);
-    if (!env.GITHUB_ENV) throw new Error('GITHUB_ENV is not set');
-    fs.appendFileSync(env.GITHUB_ENV, `ANTHROPIC_ACCESS_TOKEN=${token}\n`);
+    if (!env.GITHUB_OUTPUT) throw new Error('GITHUB_OUTPUT is not set');
+    fs.appendFileSync(env.GITHUB_OUTPUT, `access_token=${token}\n`);
     log('Obtained Anthropic access token via WIF.');
   } catch (err) {
     console.error(`::error::${err.message}`);
