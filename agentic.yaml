@@ -400,7 +400,7 @@ agents:
     trigger:
       schedule: { cron: '0 8 * * *' }
     job: update-model-list
-    secrets: [ANTHROPIC_API_KEY, DATA_REPO_TOKEN]
+    secrets: [DATA_REPO_TOKEN]
     permissions: { contents: read }
 
   usage_limit_poller:

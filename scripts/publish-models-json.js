@@ -82,10 +82,10 @@ function publish(doc, { remoteUrl, branch = 'models' }) {
 
 async function main(env = process.env, deps = {}) {
   const { fetchModelsFn = fetchModels, publishFn = publish, loadCodexFn = loadCodexModels } = deps;
-  if (!env.ANTHROPIC_API_KEY) { console.error('::error::ANTHROPIC_API_KEY is required.'); process.exitCode = 1; return; }
+  if (!env.ANTHROPIC_ACCESS_TOKEN) { console.error('::error::ANTHROPIC_ACCESS_TOKEN is required.'); process.exitCode = 1; return; }
   if (!env.GITHUB_TOKEN || !env.GITHUB_REPOSITORY) { console.error('::error::GITHUB_TOKEN and GITHUB_REPOSITORY are required.'); process.exitCode = 1; return; }
   try {
-    const claude = (await fetchModelsFn(env.ANTHROPIC_API_KEY)).map((m) => m.id).sort();
+    const claude = (await fetchModelsFn(env.ANTHROPIC_ACCESS_TOKEN)).map((m) => m.id).sort();
     const codex = loadCodexFn();
     if (codex.source === 'manual') console.warn('::warning::codex catalog unavailable; using manual list.');
     const backends = backendsFromAgentic(fs.readFileSync(path.join(__dirname, '..', 'agentic.yaml'), 'utf8'));
