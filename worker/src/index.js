@@ -92,6 +92,12 @@ async function countRun(env, limitState) {
 export default {
   async fetch(request, env) {
     if (request.method !== 'POST') {
+      // Health check: reports which required config is missing (names only,
+      // never values) so a misconfigured deploy is visible without a POST.
+      const missing = missingConfig(env);
+      if (missing.length > 0) {
+        return new Response(`misconfigured: missing ${missing.join(', ')}`, { status: 503 });
+      }
       return new Response('ok', { status: 200 });
     }
 
@@ -102,6 +108,40 @@ export default {
     return handleGitHub(request, env);
   },
 };
+
+// Splits a comma-separated env value, trimming and dropping blanks, so a
+// value like " , " counts as empty.
+function parseList(value) {
+  return String(value ?? '')
+    .split(',')
+    .map(s => s.trim())
+    .filter(Boolean);
+}
+
+const isBlank = value => String(value ?? '').trim() === '';
+
+// Names of required auth config that is unset/blank. Every auth gate fails
+// closed when its variable is missing, so these must all be set.
+function missingConfig(env) {
+  const missing = [];
+  if (isBlank(env.WEBHOOK_SECRET)) missing.push('WEBHOOK_SECRET');
+  if (parseList(env.ALLOWED_USERS).length === 0) missing.push('ALLOWED_USERS');
+  if (isBlank(env.TG_WEBHOOK_SECRET)) missing.push('TG_WEBHOOK_SECRET');
+  if (isBlank(env.ALLOWED_TG_USER_ID)) missing.push('ALLOWED_TG_USER_ID');
+  return missing;
+}
+
+function misconfigured(name) {
+  console.error(`misconfigured: ${name} is unset or empty; refusing request (fail closed)`);
+  return new Response(`misconfigured: ${name} not set`, { status: 500 });
+}
+
+function constantTimeEqual(a, b) {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return diff === 0;
+}
 
 // Shared dispatch POST used by the generic flow, handleCheckSuite, and
 // handleReview: resolves the configured owner/repo, sets the
@@ -133,12 +173,11 @@ async function handleGitHub(request, env) {
   const body = await request.text();
   const signature = request.headers.get('X-Hub-Signature-256') || '';
 
-  // Verify HMAC-SHA256 signature if secret is configured
-  if (env.WEBHOOK_SECRET) {
-    const valid = await verifySignature(body, signature, env.WEBHOOK_SECRET);
-    if (!valid) {
-      return new Response('bad signature', { status: 401 });
-    }
+  // Verify HMAC-SHA256 signature; fail closed when no secret is configured.
+  if (isBlank(env.WEBHOOK_SECRET)) return misconfigured('WEBHOOK_SECRET');
+  const valid = await verifySignature(body, signature, env.WEBHOOK_SECRET);
+  if (!valid) {
+    return new Response('bad signature', { status: 401 });
   }
 
   const eventType = request.headers.get('X-GitHub-Event');
@@ -171,15 +210,10 @@ async function handleGitHub(request, env) {
     payload.sender?.user?.login;
 
   // Gate on exact username allowlist (ALLOWED_USERS comma-separated list)
-  const allowed = (env.ALLOWED_USERS || '')
-    .split(',')
-    .map(s => s.trim())
-    .filter(Boolean);
-
-  if (allowed.length > 0) {
-    if (!author || !allowed.includes(author)) {
-      return new Response('ignored: author not in allowlist', { status: 200 });
-    }
+  const allowed = parseList(env.ALLOWED_USERS);
+  if (allowed.length === 0) return misconfigured('ALLOWED_USERS');
+  if (!author || !allowed.includes(author)) {
+    return new Response('ignored: author not in allowlist', { status: 200 });
   }
 
   // Filter relevant event types
@@ -1057,7 +1091,12 @@ function pickFileAttachment(message) {
 
 async function handleTelegram(request, env) {
   const secret = request.headers.get('X-Telegram-Bot-Api-Secret-Token');
-  if (env.TG_WEBHOOK_SECRET && secret !== env.TG_WEBHOOK_SECRET) {
+  if (isBlank(env.TG_WEBHOOK_SECRET)) return misconfigured('TG_WEBHOOK_SECRET');
+  if (isBlank(env.ALLOWED_TG_USER_ID)) return misconfigured('ALLOWED_TG_USER_ID');
+  // Optional: unset means no chat restriction, but a present-yet-blank value is
+  // an unusable restriction and must fail closed rather than disable it.
+  if (env.ALLOWED_TG_CHAT_ID != null && isBlank(env.ALLOWED_TG_CHAT_ID)) return misconfigured('ALLOWED_TG_CHAT_ID');
+  if (!secret || !constantTimeEqual(secret, String(env.TG_WEBHOOK_SECRET))) {
     return new Response('bad secret', { status: 401 });
   }
 
@@ -1069,13 +1108,13 @@ async function handleTelegram(request, env) {
     return new Response('ok', { status: 200 });
   }
 
-  // Gate on numeric Telegram user ID check if configured
-  if (env.ALLOWED_TG_USER_ID && String(message.from?.id) !== String(env.ALLOWED_TG_USER_ID)) {
+  // Gate on numeric Telegram user ID (required)
+  if (String(message.from?.id) !== String(env.ALLOWED_TG_USER_ID).trim()) {
     return new Response('ignored: unauthorized sender', { status: 200 });
   }
 
   // Gate on numeric Telegram Chat ID check if configured
-  if (env.ALLOWED_TG_CHAT_ID && String(message.chat?.id) !== String(env.ALLOWED_TG_CHAT_ID)) {
+  if (env.ALLOWED_TG_CHAT_ID != null && String(message.chat?.id) !== String(env.ALLOWED_TG_CHAT_ID).trim()) {
     return new Response('ignored: unauthorized chat_id', { status: 200 });
   }
 
@@ -1193,12 +1232,7 @@ async function verifySignature(body, signatureHeader, secret) {
     'sha256=' +
     [...new Uint8Array(mac)].map(b => b.toString(16).padStart(2, '0')).join('');
 
-  if (expected.length !== signatureHeader.length) return false;
-  let diff = 0;
-  for (let i = 0; i < expected.length; i++) {
-    diff |= expected.charCodeAt(i) ^ signatureHeader.charCodeAt(i);
-  }
-  return diff === 0;
+  return constantTimeEqual(expected, signatureHeader);
 }
 
 function getPrivateKey(env) {

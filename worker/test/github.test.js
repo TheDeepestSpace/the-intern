@@ -98,17 +98,6 @@ describe('handleGitHub allowlist gating', () => {
     expect(await res.text()).toBe('ignored: no agent trigger matches this comment');
   });
 
-  it('skips the allowlist check entirely when ALLOWED_USERS is unset', async () => {
-    const res = await worker.fetch(
-      githubRequest({ eventType: 'star', body: issueCommentPayload() }),
-      baseGithubEnv()
-    );
-
-    // No allowlist configured, so it falls through to the event-type gate.
-    expect(res.status).toBe(200);
-    expect(await res.text()).toBe('ignored: event type');
-  });
-
   it('ignores payloads with no resolvable author when an allowlist is configured', async () => {
     const res = await worker.fetch(
       githubRequest({
@@ -343,6 +332,67 @@ describe('handleGitHub signature verification', () => {
     );
     expect(res.status).toBe(200);
     expect(await res.text()).toBe('ok');
+  });
+});
+
+describe('GitHub auth gates fail closed', () => {
+  for (const [label, value] of [['unset', undefined], ['empty', ''], ['whitespace-only', '  ']]) {
+    it(`returns 500 when WEBHOOK_SECRET is ${label}`, async () => {
+      const spy = vi.spyOn(globalThis, 'fetch');
+      const res = await worker.fetch(
+        githubRequest({ body: issueCommentPayload() }),
+        baseGithubEnv({ WEBHOOK_SECRET: value })
+      );
+      expect(res.status).toBe(500);
+      expect(await res.text()).toBe('misconfigured: WEBHOOK_SECRET not set');
+      expect(spy).not.toHaveBeenCalled();
+    });
+
+    it(`returns 500 when ALLOWED_USERS is ${label}`, async () => {
+      const spy = vi.spyOn(globalThis, 'fetch');
+      const res = await worker.fetch(
+        githubRequest({ body: issueCommentPayload() }),
+        baseGithubEnv({ ALLOWED_USERS: value })
+      );
+      expect(res.status).toBe(500);
+      expect(await res.text()).toBe('misconfigured: ALLOWED_USERS not set');
+      expect(spy).not.toHaveBeenCalled();
+    });
+  }
+
+  it('rejects an unsigned request when WEBHOOK_SECRET is set', async () => {
+    const res = await worker.fetch(
+      new Request('https://example.com/webhook', {
+        method: 'POST',
+        headers: { 'X-GitHub-Event': 'issue_comment' },
+        body: JSON.stringify(issueCommentPayload()),
+      }),
+      baseGithubEnv()
+    );
+    expect(res.status).toBe(401);
+  });
+
+  it('returns 500 when ALLOWED_USERS is only commas/whitespace', async () => {
+    const res = await worker.fetch(
+      githubRequest({ body: issueCommentPayload() }),
+      baseGithubEnv({ ALLOWED_USERS: ' , ' })
+    );
+    expect(res.status).toBe(500);
+  });
+
+  it('health check lists missing config names without values', async () => {
+    const ok = await worker.fetch(new Request('https://example.com/'), { ...baseGithubEnv(), TG_WEBHOOK_SECRET: 't', ALLOWED_TG_USER_ID: '1' });
+    expect(ok.status).toBe(200);
+    const bad = await worker.fetch(
+      new Request('https://example.com/'),
+      { WEBHOOK_SECRET: 'super-secret', ALLOWED_USERS: ' , ' }
+    );
+    expect(bad.status).toBe(503);
+    const text = await bad.text();
+    expect(text).toContain('ALLOWED_USERS');
+    expect(text).toContain('TG_WEBHOOK_SECRET');
+    expect(text).toBe('misconfigured: missing ALLOWED_USERS, TG_WEBHOOK_SECRET, ALLOWED_TG_USER_ID');
+    expect(text).not.toContain('super-secret');
   });
 });
 
