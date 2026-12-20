@@ -807,6 +807,7 @@ jobs:
         if: always() && needs.detect-image.outputs.target_repo != '' && needs.detect-image.outputs.issue_number != ''
         continue-on-error: true
         working-directory: target
+        shell: bash
         run: |
           exec >> "$LOG_FILE" 2>&1
           # Also tee into a dedicated file so the failure alert below can
