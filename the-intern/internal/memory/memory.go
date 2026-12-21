@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 
 	"github.com/TheDeepestSpace/the-intern/the-intern/internal/runconfig"
 )
@@ -68,6 +69,12 @@ func openConvo(spec runconfig.MemorySpec) (Memory, error) {
 	}
 	if st, err := os.Stat(spec.Dir); err == nil && st.IsDir() {
 		// Adopt the existing workspace: use it in place, never delete it.
+		if spec.Branch != "" {
+			out, err := git(spec.Dir, "rev-parse", "--abbrev-ref", "HEAD")
+			if err == nil && strings.TrimSpace(out) != spec.Branch {
+				return nil, fmt.Errorf("adopted checkout %s is on branch %q, expected %q", spec.Dir, strings.TrimSpace(out), spec.Branch)
+			}
+		}
 		return &convo{spec: spec, adopted: true}, nil
 	}
 	if !spec.Adopt {
@@ -121,11 +128,12 @@ func (c *convo) Persist(commitMsg string) error {
 	if out, err := git(dir, "add", c.spec.File); err != nil {
 		return fmt.Errorf("git add: %v: %s", err, out)
 	}
-	if _, err := git(dir, "diff", "--cached", "--quiet"); err == nil {
-		return nil // nothing to commit
-	}
-	if out, err := git(dir, "commit", "-m", commitMsg); err != nil {
-		return fmt.Errorf("git commit: %v: %s", err, out)
+	// A clean index only skips the commit: a previous run may have committed
+	// locally and failed to push, so fall through to publication.
+	if _, err := git(dir, "diff", "--cached", "--quiet"); err != nil {
+		if out, err := git(dir, "commit", "-m", commitMsg); err != nil {
+			return fmt.Errorf("git commit: %v: %s", err, out)
+		}
 	}
 	if c.spec.Remote == "" && c.adopted {
 		// Adopted workspace with no remote configured in the spec: committing
@@ -155,7 +163,19 @@ func (c *convo) Persist(commitMsg string) error {
 }
 
 func git(dir string, args ...string) (string, error) {
+	// Post-agent git must not run worker-planted hooks or config-driven
+	// executables, and must not see privileged credentials.
+	args = append([]string{"-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
+		"-c", "core.sshCommand=ssh", "-c", "core.pager=cat"}, args...)
 	cmd := exec.Command("git", args...)
+	for _, kv := range os.Environ() {
+		name, _, _ := strings.Cut(kv, "=")
+		switch name {
+		case "APP_PRIVATE_KEY", "APP_ID", "WEBHOOK_SECRET", "GIT_SSH_COMMAND", "GIT_EXTERNAL_DIFF", "GIT_ASKPASS":
+		default:
+			cmd.Env = append(cmd.Env, kv)
+		}
+	}
 	if dir != "" {
 		cmd.Dir = dir
 	}

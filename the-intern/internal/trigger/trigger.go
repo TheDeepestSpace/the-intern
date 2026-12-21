@@ -66,9 +66,14 @@ func FromTelegram(raw []byte) (Event, error) {
 
 // tokenRe matches a `key=value` control token anywhere in the text (same
 // pattern as matchAgent's telegram case: /(?:^|\s)([a-z_]\w*)=(\S+)/gi).
-var tokenRe = regexp.MustCompile(`(?i)(?:^|\s)([a-z_]\w*)=(\S+)`)
+// jsSpaceChars is JavaScript's \s set (Go's \s is ASCII-only, so a
+// non-breaking space would not end a token).
+const jsSpaceChars = `\t\n\x{0B}\f\r \x{A0}\x{1680}\x{2000}-\x{200A}\x{2028}\x{2029}\x{202F}\x{205F}\x{3000}\x{FEFF}`
+const jsSpace = `[` + jsSpaceChars + `]`
 
-var collapseRe = regexp.MustCompile(`\s+`)
+var tokenRe = regexp.MustCompile(`(?i)(?:^|` + jsSpace + `)([a-z_]\w*)=((?:[^` + jsSpaceChars + `])+)`)
+
+var collapseRe = regexp.MustCompile(jsSpace + `+`)
 
 // Match extracts the declared `key=value` control tokens from anywhere in the
 // event body (removing them from the request text), mirroring the telegram
@@ -96,7 +101,7 @@ func Match(ev Event, declared map[string]string) (Parsed, error) {
 		for k := range declared {
 			names = append(names, regexp.QuoteMeta(k))
 		}
-		removeRe := regexp.MustCompile(`(?i)(?:^|\s)(?:` + strings.Join(names, "|") + `)=\S+`)
+		removeRe := regexp.MustCompile(`(?i)(?:^|` + jsSpace + `)(?:` + strings.Join(names, "|") + `)=[^` + jsSpaceChars + `]+`)
 		text = removeRe.ReplaceAllString(text, " ")
 	}
 	text = strings.TrimSpace(collapseRe.ReplaceAllString(text, " "))

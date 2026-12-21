@@ -199,6 +199,9 @@ func Resolve(def AgentDef, p trigger.Parsed) (RunConfig, error) {
 	if err != nil {
 		return RunConfig{}, err
 	}
+	if timeout <= 0 {
+		return RunConfig{}, fmt.Errorf("agent definition timeout must be positive, got %q", def.Timeout)
+	}
 
 	// Default-deny: whatever the definition grants, and nothing else. nil in,
 	// empty out — the wide grant only ever appears if the definition spells

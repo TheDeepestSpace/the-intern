@@ -6,10 +6,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -55,7 +57,12 @@ func (c *Client) post(method string, payload any) (int, []byte, error) {
 	req.Header.Set("Content-Type", "application/json")
 	res, err := http.DefaultClient.Do(req)
 	if err != nil {
-		return 0, nil, err
+		// Go's transport errors embed the request URL, which carries the token.
+		msg := err.Error()
+		if c.Token != "" {
+			msg = strings.ReplaceAll(msg, c.Token, "***")
+		}
+		return 0, nil, errors.New(msg)
 	}
 	defer res.Body.Close()
 	var buf bytes.Buffer

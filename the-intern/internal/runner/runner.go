@@ -97,10 +97,7 @@ func Run(cfg runconfig.RunConfig, message string) (Result, error) {
 		workdir = "."
 	}
 
-	sentinel := cfg.SentSentinel
-	if sentinel == "" {
-		sentinel = telegram.DefaultSentinel
-	}
+	sentinel := effectiveSentinel(cfg)
 	// Reset the sent sentinel so the fallback check below only trusts a send
 	// made by this run (issue #201 semantics).
 	_ = os.Remove(sentinel)
@@ -193,11 +190,20 @@ func invokeBackend(cfg runconfig.RunConfig, prompt, workdir string) Result {
 
 	cmd.Dir = workdir
 	cmd.Env = workerEnv(cfg)
-	if err := dropPrivileges(cmd, cfg.Worker.User); err != nil {
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := dropPrivileges(cmd, cfg.Worker.User, finalPath); err != nil {
 		return Result{Result: err.Error(), IsError: true}
 	}
 
-	out, runErr := cmd.Output() // stderr intentionally not mixed into the JSON result
+	cmd.Stderr = os.Stderr // diagnostics reach the coordinator; stdout stays pure JSON
+	cmd.WaitDelay = 5 * time.Second
+	cmd.Cancel = func() error {
+		if cmd.Process == nil {
+			return nil
+		}
+		return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) // whole process group
+	}
+	out, runErr := cmd.Output()
 	if ctx.Err() == context.DeadlineExceeded {
 		return Result{Result: fmt.Sprintf("agent run exceeded the configured timeout of %ds", cfg.TimeoutSeconds), IsError: true}
 	}
@@ -249,12 +255,21 @@ func workerEnv(cfg runconfig.RunConfig) []string {
 	for _, k := range cfg.Worker.StripEnv {
 		deny[k] = true
 	}
+	// Resolved callback settings override anything inherited.
+	override := map[string]string{
+		"CHAT_ID":                     cfg.Callback.ChatID,
+		"REPLY_TO_MESSAGE_ID":         cfg.Callback.ReplyToMessageID,
+		"TELEGRAM_SENT_SENTINEL_PATH": effectiveSentinel(cfg),
+	}
 	var env []string
 	for _, kv := range os.Environ() {
 		name, _, _ := strings.Cut(kv, "=")
-		if !deny[name] {
+		if _, ok := override[name]; !deny[name] && !ok {
 			env = append(env, kv)
 		}
+	}
+	for k, v := range override {
+		env = append(env, k+"="+v)
 	}
 	return env
 }
@@ -262,13 +277,19 @@ func workerEnv(cfg runconfig.RunConfig) []string {
 // dropPrivileges runs the agent as the named unprivileged user when the
 // coordinator is root. A non-root coordinator with a worker user configured
 // is a config error only if the users differ — it cannot switch uids.
-func dropPrivileges(cmd *exec.Cmd, username string) error {
+func dropPrivileges(cmd *exec.Cmd, username, finalPath string) error {
 	if username == "" {
 		return nil
 	}
 	u, err := user.Lookup(username)
 	if err != nil {
 		return fmt.Errorf("worker user %q: %w", username, err)
+	}
+	if u.Uid == "0" {
+		return fmt.Errorf("worker user %q resolves to uid 0", username)
+	}
+	if os.Getenv("APP_PRIVATE_KEY") != "" && u.Uid == strconv.Itoa(os.Getuid()) {
+		return fmt.Errorf("worker user %q shares the supervisor's uid", username)
 	}
 	if os.Getuid() != 0 {
 		if cur, err := user.Current(); err == nil && cur.Uid == u.Uid {
@@ -284,8 +305,12 @@ func dropPrivileges(cmd *exec.Cmd, username string) error {
 	if err != nil {
 		return fmt.Errorf("worker user %q: bad gid: %w", username, err)
 	}
-	cmd.SysProcAttr = &syscall.SysProcAttr{
-		Credential: &syscall.Credential{Uid: uint32(uid), Gid: uint32(gid)},
+	cmd.SysProcAttr.Credential = &syscall.Credential{Uid: uint32(uid), Gid: uint32(gid)}
+	if finalPath != "" {
+		// The worker must be able to write the codex output file.
+		if err := os.Chown(finalPath, uid, gid); err != nil {
+			return fmt.Errorf("chown %s: %w", finalPath, err)
+		}
 	}
 	env := cmd.Env
 	var kept []string
@@ -297,4 +322,11 @@ func dropPrivileges(cmd *exec.Cmd, username string) error {
 	}
 	cmd.Env = append(kept, "HOME="+u.HomeDir, "USER="+u.Username, "LOGNAME="+u.Username)
 	return nil
+}
+
+func effectiveSentinel(cfg runconfig.RunConfig) string {
+	if cfg.SentSentinel != "" {
+		return cfg.SentSentinel
+	}
+	return telegram.DefaultSentinel
 }
