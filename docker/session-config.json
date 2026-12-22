@@ -1,0 +1,16 @@
+{
+  "name": "the-intern-session",
+  "backend": "claude",
+  "turn_timeout_seconds": 2700,
+  "instructions_file": "/opt/the-intern/instructions/session.md",
+  "memory": {
+    "kind": "chat",
+    "key": "session:default",
+    "dir": "/state/memory",
+    "file": "convo.md",
+    "adopt": true
+  },
+  "checkpoint": "turn",
+  "state_dir": "/state",
+  "workdir": "/state/memory"
+}

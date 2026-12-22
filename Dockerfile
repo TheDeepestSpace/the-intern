@@ -88,3 +88,27 @@ RUN cd /tmp && \
     sudo rm ./${DOCKER_OHMYZSH_SCRIPT_NAME}
 
 USER dev
+
+# Session image: the dev image plus the-intern executable, default
+# instructions/config and helper scripts, serving the persistent session
+# protocol by default (the-intern/docs/session-protocol.md). Mount a volume at
+# /state for persistent memory and backend credentials.
+FROM docker.io/golang:1.23.4-bookworm AS the-intern-build
+WORKDIR /src
+COPY the-intern/ ./
+ARG THE_INTERN_VERSION=dev
+RUN CGO_ENABLED=0 go build -trimpath -ldflags "-X main.version=${THE_INTERN_VERSION}" -o /out/the-intern .
+
+FROM dev AS session
+USER root
+COPY --from=the-intern-build /out/the-intern /usr/local/bin/the-intern
+COPY instructions/ /opt/the-intern/instructions/
+COPY docker/session-config.json /opt/the-intern/session-config.json
+COPY docker/session-entrypoint.sh /usr/local/bin/session-entrypoint.sh
+RUN chmod 0755 /usr/local/bin/session-entrypoint.sh && \
+    chmod -R a+rX /opt/the-intern && \
+    mkdir -p /state && chown dev:dev /state
+ENV THE_INTERN_STATE_DIR=/state
+VOLUME ["/state"]
+USER dev
+ENTRYPOINT ["/usr/bin/dumb-init", "--", "/usr/local/bin/session-entrypoint.sh"]

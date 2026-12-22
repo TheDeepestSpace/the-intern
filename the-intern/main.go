@@ -21,6 +21,7 @@ import (
 
 	"github.com/TheDeepestSpace/the-intern/the-intern/internal/runconfig"
 	"github.com/TheDeepestSpace/the-intern/the-intern/internal/runner"
+	"github.com/TheDeepestSpace/the-intern/the-intern/internal/session"
 	"github.com/TheDeepestSpace/the-intern/the-intern/internal/telegram"
 	"github.com/TheDeepestSpace/the-intern/the-intern/internal/trigger"
 )
@@ -38,6 +39,8 @@ func main() {
 		err = cmdResolve(os.Args[2:])
 	case "run":
 		err = cmdRun(os.Args[2:])
+	case "session":
+		err = cmdSession(os.Args[2:])
 	case "send":
 		err = cmdSend(os.Args[2:])
 	case "react":
@@ -62,6 +65,7 @@ func usage() {
 commands:
   resolve --trigger <file> --agent <file> [--out <file>] [--request-out <file>]
   run     --config <file> [--message-file <file>]
+  session --stdio [--config <file>]
   send    [--chat-id id] [--reply-to id] [text | stdin | MESSAGE_TEXT]
   react   [--chat-id id] [--message-id id] [--emoji e]
   version
@@ -168,6 +172,30 @@ func cmdRun(args []string) error {
 	}
 	// Structural outcome only; the result text itself stays in result.json.
 	fmt.Printf("run complete agent=%s backend=%s is_error=%v\n", cfg.Agent, cfg.Backend, res.IsError)
+	return nil
+}
+
+// cmdSession: persistent, transport-independent session over stdio (NDJSON
+// requests in, NDJSON events out — see docs/session-protocol.md).
+func cmdSession(args []string) error {
+	fs := flag.NewFlagSet("session", flag.ExitOnError)
+	stdio := fs.Bool("stdio", false, "serve the session protocol on stdin/stdout")
+	configFile := fs.String("config", "", "session config JSON (else the initialize request must carry it)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if !*stdio {
+		return fmt.Errorf("session requires --stdio (the only transport in this build)")
+	}
+	var fileConfig []byte
+	if *configFile != "" {
+		raw, err := os.ReadFile(*configFile)
+		if err != nil {
+			return err
+		}
+		fileConfig = raw
+	}
+	os.Exit(session.ServeStdio(fileConfig, os.Stdin, os.Stdout, version))
 	return nil
 }
 

@@ -1,4 +1,4 @@
-# `the-intern` — coordinator executable (v1)
+# `the-intern` — coordinator executable
 
 A self-contained single binary (Go, stdlib only) that acts as the coordinator
 for the Telegram-style session flow, by **duplicating** the existing Telegram
@@ -6,6 +6,9 @@ coordinator logic (telegram-session.yml + the scripts it calls). It does not
 replace or refactor that setup — dispatcher.yml, telegram-session, specage,
 nightly-crawl and security-researcher stay as-is (issue #377). Once the binary
 settles, a shared-engine extraction may be revisited.
+
+Besides the one-shot `resolve`/`run` flow it serves a **persistent,
+transport-independent session** (`session --stdio`, see below).
 
 ```
 cd the-intern
@@ -64,6 +67,70 @@ path), memory spec, callback config, worker config. Steps:
 4. Fallback reply: if the session never sent anything (no sent-sentinel) and
    produced a clean answer, deliver it to the callback chat.
 5. Persist memory (commit `convo.md`, push with the fetch-rebase retry loop).
+
+### `session` — persistent stdio session
+
+```
+the-intern session --stdio [--config session-config.json]
+```
+
+Serves the NDJSON session protocol on stdin/stdout — initialization,
+readiness, successive turns, progress, answers, interruption, graceful
+shutdown. The full interface contract (request/event schema, example
+exchanges, session config) is **[docs/session-protocol.md](docs/session-protocol.md)**.
+
+Key properties (all covered by `internal/session` / `internal/backend` /
+`internal/githubauth` tests):
+
+- **Persistent backend conversation**: the same Claude conversation
+  (`--resume <session_id>` from the stream-json result) or Codex thread
+  (`codex exec resume <thread_id>`) and the same working directory across
+  turns. The first turn carries instructions + bounded memory context; later
+  turns send the message alone. Memory loads at initialize and checkpoints
+  after every turn (or at shutdown, per config); shutdown always checkpoints.
+- **Transport-independent**: no Telegram credentials, callbacks or
+  Telegram-specific instructions — answers return through the protocol's
+  `answer` event (`instructions/session.md` is the transport-neutral default
+  instruction set).
+- **Self-hosted GitHub auth**: with a `github` config block, installation
+  tokens are minted and renewed (10-minute pre-expiry window) from
+  env-provided `APP_ID`/`APP_PRIVATE_KEY` (+ optional `APP_INSTALLATION_ID`),
+  scoped default-deny to the access list, and handed to the backend process
+  per turn as `GH_TOKEN`/`GITHUB_TOKEN`. The supervisor rule from `run`
+  applies unchanged: holding the signing key requires an unprivileged
+  `worker.user`, and the privileged denylist never reaches the backend.
+- **Persistent backend credentials**: `state_dir` points
+  `CLAUDE_CONFIG_DIR`/`CODEX_HOME` at `<state_dir>/claude` /
+  `<state_dir>/codex` (0700, worker-owned), so independently provisioned
+  Claude and Codex logins survive restarts on a mounted volume.
+- **Reliable lifecycle**: interruption, parent termination (pdeathsig on
+  Linux + stdin-closed fallback), stdin closure and signals all kill the
+  active backend's whole process group (Setpgid + group SIGKILL + `WaitDelay`)
+  and checkpoint memory on the way out. Backend failures are explicit: the
+  `answer` event carries a `failure` field naming the cause (spawn error,
+  non-zero exit, turn timeout).
+
+WebSocket serving is intentionally not implemented; the protocol is
+transport-agnostic so it can be added later.
+
+### Session OCI image
+
+The `session` Dockerfile target (published by docker-build.yml as
+`ghcr.io/<owner>/<repo>-session`, tagged `latest` / `branch-*` / `sha-<commit>`,
+binary version stamped with the commit SHA) layers onto the dev image
+(`the-intern-dev`): the executable, the backend CLIs (claude/codex/gh from the
+base), default instructions under `/opt/the-intern/instructions/`, a default
+session config, and the entrypoint helper. Run it with a persistent state
+volume:
+
+```
+docker run -i -v intern-state:/state ghcr.io/<owner>/<repo>-session:sha-<commit>
+```
+
+The entrypoint prepares `/state` (credential dirs + a local-git default memory
+workspace) and serves `session --stdio`; with arguments it runs the CLI
+directly (`docker run … the-intern-session resolve …`). Override the config
+with `THE_INTERN_SESSION_CONFIG=/path/to/config.json`.
 
 ### `send` / `react`
 
