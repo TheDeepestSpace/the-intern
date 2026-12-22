@@ -31,7 +31,12 @@ function render(name, agent, template, defaults = {}) {
     TIMEOUT_MINUTES: String(parseDuration(agent.timeout ?? defaults.timeout ?? '360m') / 60),
     CONCURRENCY: agent.concurrency,
   };
-  const body = template.replace(/__([A-Z_]+)__/g, (m, k) => {
+  // `# {{#SAVE_REPORT}}` … `# {{/SAVE_REPORT}}` marker lines delimit blocks kept
+  // only for agents with `save_report` (the markers themselves never appear).
+  const keep = Boolean(agent.save_report);
+  const templ = template.replace(/^[ \t]*# \{\{#SAVE_REPORT\}\}\n([\s\S]*?)^[ \t]*# \{\{\/SAVE_REPORT\}\}\n/gm, (m, inner) => (keep ? inner : ''));
+  vars.REPORT_BRANCH = agent.save_report || '';
+  const body = templ.replace(/__([A-Z_]+)__/g, (m, k) => {
     if (!(k in vars)) throw new Error(`unknown template variable ${m}`);
     return vars[k];
   });
