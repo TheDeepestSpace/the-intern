@@ -424,7 +424,7 @@ agents:
   # permissions (no issue/PR comment fallback), so the agent cannot push,
   # comment or open issues/PRs anywhere. Onboarding another project = adding
   # its alias to `repos:` and listing it here. Cron offset from the other
-  # nightly jobs (04:30 crawl, 06:00 ci, 07:00 cleanup, 08:00 model list).
+  # nightly jobs (04:30 crawl, 07:00 cleanup, 08:00 model list).
   security_researcher:
     trigger:
       schedule:
@@ -445,7 +445,7 @@ agents:
   # Daily scheduled LLM session (dead-code-hunter.yml, GENERATED like
   # security-researcher.yml): same stateless date-hash pick and read-only token,
   # but hunts for dead code in the picked repo and reports via Telegram only.
-  # Cron offset from the other jobs (04:30 crawl, 05:30 security, 06:00 ci,
+  # Cron offset from the other jobs (04:30 crawl, 05:30 security,
   # 07:00 cleanup, 08:00 model list).
   dead_code_hunter:
     trigger:
