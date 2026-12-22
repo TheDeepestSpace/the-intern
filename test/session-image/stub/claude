@@ -1,0 +1,75 @@
+#!/usr/bin/env node
+// Stub `claude` CLI for the session-image integration tests (test/session-image).
+//
+// Mounted at /stub and put first on PATH, it replaces the real backend and
+// reports — through the normal stream-json result event — what the backend
+// process actually experienced: its uid/groups, whether sudo works, which
+// GitHub tokens it was handed, and whether the workspace, convo.md and the
+// credential directories are writable. The driver asserts on this report, so
+// privilege separation is verified from inside the worker process itself.
+'use strict';
+const fs = require('fs');
+const path = require('path');
+const { execFileSync } = require('child_process');
+
+const report = {
+  uid: process.getuid(),
+  gid: process.getgid(),
+  cwd: process.cwd(),
+  sudo: 'unknown',
+  groups: [],
+  env: {},
+  writes: {},
+  calls: 0,
+};
+
+try {
+  report.groups = execFileSync('id', ['-nG']).toString().trim().split(/\s+/);
+} catch (e) {
+  report.groups = [`id-failed: ${e.message}`];
+}
+try {
+  execFileSync('sudo', ['-n', 'true'], { stdio: 'ignore' });
+  report.sudo = 'ALLOWED';
+} catch {
+  report.sudo = 'blocked';
+}
+for (const k of ['GH_TOKEN', 'GITHUB_TOKEN', 'CLAUDE_CONFIG_DIR', 'CODEX_HOME']) {
+  report.env[k] = process.env[k] === undefined ? null : process.env[k];
+}
+report.privilegedEnvVisible = ['APP_PRIVATE_KEY', 'APP_ID', 'WEBHOOK_SECRET', 'DATA_REPO_PAT']
+  .filter((k) => k in process.env);
+
+const tryWrite = (label, fn) => {
+  try {
+    fn();
+    report.writes[label] = 'ok';
+  } catch (e) {
+    report.writes[label] = `FAIL: ${e.message}`;
+  }
+};
+
+// Per-container call counter, persisted in the workdir: lets the driver prove
+// that a failed-closed turn never spawned a backend process.
+const counter = path.join(process.cwd(), 'stub-calls.log');
+tryWrite('workdir', () => fs.appendFileSync(counter, `call ${new Date().toISOString()}\n`));
+try {
+  report.calls = fs.readFileSync(counter, 'utf8').split('\n').filter(Boolean).length;
+} catch {
+  report.calls = 0;
+}
+tryWrite('convo.md', () => fs.appendFileSync(path.join(process.cwd(), 'convo.md'), `stub turn ${report.calls}\n`));
+if (process.env.CLAUDE_CONFIG_DIR) {
+  tryWrite('claude_config_dir', () => fs.writeFileSync(path.join(process.env.CLAUDE_CONFIG_DIR, 'stub-probe'), 'x'));
+}
+if (process.env.CODEX_HOME) {
+  tryWrite('codex_home', () => fs.writeFileSync(path.join(process.env.CODEX_HOME, 'stub-probe'), 'x'));
+}
+
+console.log(JSON.stringify({ type: 'system', subtype: 'init', session_id: 'stub-session' }));
+console.log(JSON.stringify({
+  type: 'result',
+  result: JSON.stringify(report),
+  is_error: false,
+  session_id: 'stub-session',
+}));

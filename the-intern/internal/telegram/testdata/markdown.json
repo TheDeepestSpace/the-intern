@@ -1,0 +1,67 @@
+[
+  {
+    "name": "plain-punctuation",
+    "input": "Done! PR #42 is ready. Cost: $1.50 (approx) - see notes_here.",
+    "expect": "Done\\! PR \\#42 is ready\\. Cost: $1\\.50 \\(approx\\) \\- see notes\\_here\\."
+  },
+  {
+    "name": "bold",
+    "input": "This is **important stuff** indeed.",
+    "expect": "This is *important stuff* indeed\\."
+  },
+  {
+    "name": "inline-code",
+    "input": "Run `npm test` and check `scripts/x.js`.",
+    "expect": "Run `npm test` and check `scripts/x.js`\\."
+  },
+  {
+    "name": "code-block",
+    "input": "Here:\n```\ngit status\necho `hi` \\ test\n```\ndone.",
+    "expect": "Here:\n```\ngit status\necho \\`hi\\` \\\\ test\n```\ndone\\."
+  },
+  {
+    "name": "code-block-lang",
+    "input": "```bash\nls -la | grep foo\n```",
+    "expect": "```bash\nls -la | grep foo\n```"
+  },
+  {
+    "name": "link",
+    "input": "See [the docs](https://example.com/a_b(c)) for more.",
+    "expect": "See [the docs](https://example.com/a_b(c\\)) for more\\."
+  },
+  {
+    "name": "link-wiki-parens",
+    "input": "Read [Function](https://en.wikipedia.org/wiki/Function_(mathematics)) now.",
+    "expect": "Read [Function](https://en.wikipedia.org/wiki/Function_(mathematics\\)) now\\."
+  },
+  {
+    "name": "mixed",
+    "input": "**Bold** then `code` and [x](https://x.io/path-1.html) plus plain * stars * and _unders_.",
+    "expect": "*Bold* then `code` and [x](https://x.io/path-1.html) plus plain \\* stars \\* and \\_unders\\_\\."
+  },
+  {
+    "name": "backslashes-in-code",
+    "input": "Path: `C:\\Users\\dev` ok",
+    "expect": "Path: `C:\\\\Users\\\\dev` ok"
+  },
+  {
+    "name": "unterminated-bold",
+    "input": "A ** dangling bold marker",
+    "expect": "A \\*\\* dangling bold marker"
+  },
+  {
+    "name": "nested-ticks",
+    "input": "Say ``` ```",
+    "expect": "Say ``` ```"
+  },
+  {
+    "name": "empty",
+    "input": "",
+    "expect": ""
+  },
+  {
+    "name": "multiline-bold",
+    "input": "A **bold\nacross lines** B",
+    "expect": "A *bold\nacross lines* B"
+  }
+]

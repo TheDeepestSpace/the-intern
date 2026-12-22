@@ -1,0 +1,184 @@
+[
+  {
+    "name": "plain-text",
+    "payload": {
+      "chat_id": 12345,
+      "message_id": 7,
+      "text": "hello there, what is new?"
+    },
+    "expect": {
+      "chat_id": "12345",
+      "message_id": "7",
+      "params": {},
+      "text": "hello there, what is new?"
+    }
+  },
+  {
+    "name": "params-anywhere",
+    "payload": {
+      "chat_id": 12345,
+      "message_id": 8,
+      "text": "please backend=codex check the model=gpt-5.6-sol CI effort=high status"
+    },
+    "expect": {
+      "chat_id": "12345",
+      "message_id": "8",
+      "params": {
+        "backend": "codex",
+        "model": "gpt-5.6-sol",
+        "effort": "high"
+      },
+      "text": "please check the CI status"
+    }
+  },
+  {
+    "name": "param-leading",
+    "payload": {
+      "chat_id": -100987,
+      "message_id": 9,
+      "text": "model=claude-fable-5 summarize the open PRs"
+    },
+    "expect": {
+      "chat_id": "-100987",
+      "message_id": "9",
+      "params": {
+        "model": "claude-fable-5"
+      },
+      "text": "summarize the open PRs"
+    }
+  },
+  {
+    "name": "undeclared-param-kept",
+    "payload": {
+      "chat_id": 1,
+      "message_id": 10,
+      "text": "set DEBUG=true in the config foo=bar backend=claude"
+    },
+    "expect": {
+      "chat_id": "1",
+      "message_id": "10",
+      "params": {
+        "backend": "claude"
+      },
+      "text": "set DEBUG=true in the config foo=bar"
+    }
+  },
+  {
+    "name": "caption-fallback",
+    "payload": {
+      "chat_id": 2,
+      "message_id": 11,
+      "caption": "what is in this image? model=default"
+    },
+    "expect": {
+      "chat_id": "2",
+      "message_id": "11",
+      "params": {
+        "model": "default"
+      },
+      "text": "what is in this image?"
+    }
+  },
+  {
+    "name": "bot-api-shape",
+    "payload": {
+      "chat": {
+        "id": 445566
+      },
+      "message_id": 12,
+      "text": "effort=low ping"
+    },
+    "expect": {
+      "chat_id": "445566",
+      "message_id": "12",
+      "params": {
+        "effort": "low"
+      },
+      "text": "ping"
+    }
+  },
+  {
+    "name": "mixed-case-keys",
+    "payload": {
+      "chat_id": 3,
+      "message_id": 13,
+      "text": "Backend=CODEX do the thing MODEL=o4"
+    },
+    "expect": {
+      "chat_id": "3",
+      "message_id": "13",
+      "params": {
+        "backend": "CODEX",
+        "model": "o4"
+      },
+      "text": "do the thing"
+    }
+  },
+  {
+    "name": "empty-text",
+    "payload": {
+      "chat_id": 4,
+      "message_id": 14,
+      "text": "backend=claude model=default effort=default"
+    },
+    "expect": {
+      "chat_id": "4",
+      "message_id": "14",
+      "params": {
+        "backend": "claude",
+        "model": "default",
+        "effort": "default"
+      },
+      "text": ""
+    }
+  },
+  {
+    "name": "equals-inside-word",
+    "payload": {
+      "chat_id": 5,
+      "message_id": 15,
+      "text": "x backend=codex ymodel=z effort=high"
+    },
+    "expect": {
+      "chat_id": "5",
+      "message_id": "15",
+      "params": {
+        "backend": "codex",
+        "effort": "high"
+      },
+      "text": "x ymodel=z"
+    }
+  },
+  {
+    "name": "whitespace-collapse",
+    "payload": {
+      "chat_id": 6,
+      "message_id": 16,
+      "text": "  lots    of\n\n whitespace   model=opus  here "
+    },
+    "expect": {
+      "chat_id": "6",
+      "message_id": "16",
+      "params": {
+        "model": "opus"
+      },
+      "text": "lots of whitespace here"
+    }
+  },
+  {
+    "name": "invalid-backend-value-kept-as-param",
+    "payload": {
+      "chat_id": 7,
+      "message_id": 17,
+      "text": "backend=banana do stuff"
+    },
+    "expect": {
+      "chat_id": "7",
+      "message_id": "17",
+      "params": {
+        "backend": "banana"
+      },
+      "text": "do stuff"
+    }
+  }
+]
