@@ -1,0 +1,80 @@
+name: repo schedules
+# Hourly collector for cross-repo scheduled jobs (docs/repo-schedules.md): reads
+# .intern/schedules.yaml from the repos listed in agentic.yaml
+# `repo_schedules.repos`, records state on the-intern-data's `repo-schedules`
+# orphan branch, and fires dispatcher.yml (dispatch_agent) once per due job.
+# Its own tick on purpose: the nightly crawl is daily and has its own budget.
+on:
+  schedule:
+    - cron: '7 * * * *'
+  workflow_dispatch:
+    inputs:
+      repos:
+        description: 'Comma-separated owner/repo list narrowing the allowlist (never widening it)'
+        required: false
+      dry_run:
+        description: 'Plan only: no state write, dispatch or Telegram'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+# Ticks never overlap: the plan writes state that the next tick reads.
+concurrency:
+  group: repo-schedules
+  cancel-in-progress: false
+
+jobs:
+  collect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      # workflow_dispatch of dispatcher.yml needs actions: write; the actor of
+      # that dispatch is github-actions[bot], the caller entry in agentic.yaml.
+      actions: write
+      contents: read
+    steps:
+      - name: Checkout agent-infra
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install root dependencies (agentic.yaml parser)
+        run: npm ci --omit=dev --include=prod --no-audit --no-fund
+
+      - name: Collect and dispatch due jobs
+        run: node scripts/repo-schedules.js
+        env:
+          APP_ID: ${{ secrets.APP_ID }}
+          APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
+          DATA_REPO_TOKEN: ${{ secrets.DATA_REPO_TOKEN }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          DISPATCH_REF: ${{ github.ref_name }}
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          TG_ADMIN_CHAT_ID: ${{ secrets.TG_ADMIN_CHAT_ID }}
+          REPO_SCHEDULES_REPOS: ${{ github.event.inputs.repos }}
+          DRY_RUN: ${{ github.event.inputs.dry_run == 'true' && 'true' || 'false' }}
+
+  notify-failure:
+    needs: collect
+    if: always() && needs.collect.result == 'failure'
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Checkout agent-infra
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Notify maintainer via Telegram
+        run: node scripts/notify-failure.js
+        env:
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          TG_ADMIN_CHAT_ID: ${{ secrets.TG_ADMIN_CHAT_ID }}
+          REPO: ${{ github.repository }}
+          WORKFLOW_NAME: repo schedules
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          FAILED_JOBS: collect

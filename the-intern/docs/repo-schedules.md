@@ -4,10 +4,12 @@ Other repos declare scheduled agent jobs (a prompt + a cron); the-intern runs
 them. the-intern never learns what a job does: the prompt stays in the
 declaring repo.
 
-**Status.** Implemented and tested: schema validation, cron/due logic, state
-transitions, caps, skip-if-PR-open (`scripts/lib/repo-schedules.js`, pure, no
-I/O). **Not wired yet** (see Open questions): the hourly workflow, GitHub/data
-repo I/O and the dispatch hop.
+**Status.** Implemented: schema + planner (`scripts/lib/repo-schedules.js`,
+pure), collector (`scripts/repo-schedules.js`), state branch I/O
+(`scripts/manage-repo-schedules-state.js`), hourly workflow
+(`.github/workflows/repo-schedules.yml`), the `repo_schedules` allowlist and the
+`github-actions[bot]` dispatch caller in `agentic.yaml`. Owner decisions on the
+original open questions are folded in below.
 
 ## Schema: `.intern/schedules.yaml` (default branch only)
 
@@ -21,10 +23,11 @@ jobs:
     backend: claude              # claude|codex|agy, default: the-intern default
     model: default
     timeout: 90m                 # default 60m, max 360m
+    access: read                 # read (default) | read/write, see Security model
     skip_if_pr_open: true        # default true
 ```
 
-Unknown keys are errors, so `secrets`, `repos`, `access` can't be declared. At
+Unknown keys are errors, so `secrets` and other repos can't be declared. At
 most 10 jobs per file. A separate schema from `agentic.yaml` on purpose:
 `agentic.yaml` is the owner-reviewed security boundary, and this file is
 writable by anyone with push rights to the declaring repo.
@@ -38,49 +41,81 @@ has a 30m job budget and its own concurrency group; failures here shouldn't
 block Dependabot sweeps. Hourly matches the "at most hourly" cron rule.
 
 Per tick:
-1. List the app installation's repos (excluding archived/forks/empty).
-2. For each, read `.intern/schedules.yaml` **at the default branch head**
-   via the contents API (`ref=<default_branch>`). Absent = skip silently.
-3. `planTick()`: validate; compute due jobs; apply skip-if-PR-open (open PRs
-   whose head branch starts `intern/<job-name>/` or carry label
-   `intern-job:<name>`); apply the per-tick cap (default 5; the rest stay due
-   and go next tick).
-4. Persist state, then dispatch each due job. Report invalid files / missed /
-   deferred jobs to the owner via Telegram.
+1. Take the allowlist `agentic.yaml` `repo_schedules.repos` (aliases or
+   owner/repo, no wildcards, default-deny; empty = nothing runs). Installing
+   the app and adding a file is not enough. Archived repos are skipped.
+2. For each, with a read-only token scoped to that repo (contents + PRs), read
+   `.intern/schedules.yaml` **at the default branch head**. Absent = skip
+   silently. A repo that can't be read this tick keeps its state and is retried.
+3. `planTick()`: validate; compute due jobs; record the PR a previous run
+   opened; apply skip-if-PR-open; apply the per-tick cap (default 5; the rest
+   stay due and go next tick).
+4. Persist state, then dispatch each due job. Report problems via Telegram.
 
 ## State (data repo)
 
-`repo-schedules` branch of the-intern-data, one `repo-schedules.json`, same
-git-branch-as-datastore pattern as `pending-retries`:
-`{"o/r#job": {"lastFire": <cron fire ms>, "firedAt", "outcome"}}`.
-- Due = latest cron fire time `> lastFire`. Several missed fires coalesce into one run.
+Orphan branch `repo-schedules` of the-intern-data, one `repo-schedules.json`
+(same git-branch-as-datastore pattern as `pending-retries`; pushes retry on
+non-fast-forward):
+`{"o/r#job": {"lastFire": <cron fire ms>, "firedAt", "outcome", "pr"}, "_invalid": {"o/r": "<error set>"}}`
+- `lastFire`: the schedule slot last handled. Due = latest cron fire time `> lastFire`,
+  so a slot is never picked up twice. Several missed fires coalesce into one run.
+- `firedAt` / `outcome`: when, and `dispatched | skipped-open-pr | missed | dispatch-failed`.
+- `pr`: number of the PR the run opened. The agent is told the convention in
+  the dispatch context (branch prefix `intern/<job>/`, label `intern-job:<job>`);
+  on later ticks the collector looks at the repo's 50 most recent PRs for one
+  created after `firedAt` that matches, and records its number.
 - A fire more than 6h late is recorded `missed` and reported, not run
   (no surprise catch-up after an outage).
 - State is written **before** dispatch (at-most-once: a crash between the two
-  loses one run, never doubles it), and the workflow has a concurrency group so
-  ticks never overlap.
-- Job keys for repos/jobs no longer present are pruned.
+  loses one run, never doubles it; a failed dispatch is recorded and reported,
+  not retried), and the workflow has a concurrency group so ticks never overlap.
+- Job keys for repos/jobs no longer present (or off the allowlist) are pruned.
+- `_invalid` makes the invalid-file report fire once per distinct error set.
+
+### Skip-if-PR-open
+
+When `skip_if_pr_open` (default true) and the job's last recorded `pr` is still
+open, the slot is recorded `skipped-open-pr` and nothing is dispatched. Fallback
+(no recorded PR yet, or it fell out of the 50-PR window): any open PR whose head
+branch starts `intern/<job>/` or carries label `intern-job:<job>`.
 
 ## Security model
 
-- The repo is the boundary. A job's session gets a token minted for the
-  declaring repo only, read/write (like an issue agent on that repo). It may
-  not declare secrets, other repos or extra access; the-intern supplies
-  those. The prompt is fetched from the default branch via the existing
-  `fetch-prompt-file.js`, pinned to a sha recorded in the run summary.
+- The repo is the boundary. The token is scoped **only to the declaring repo**:
+  no other repos, no secrets (the dispatch entry grants no extra access,
+  callbacks or inline prompts). Per-job `access` picks the scope:
+  - `read` (**default**): read-only token. The job can analyse and report but
+    cannot push or open PRs.
+  - `read/write`: contents/PRs write on that one repo, like an issue agent.
+  Opting into write is a line in a file reviewed with the repo's own PRs.
+- The prompt is fetched from the default branch (`@$default`, pinned to a sha
+  recorded in the run summary) via `fetch-prompt-file.js`, only from the target
+  repo's `.intern/prompts/*`.
 - Default branch only: a PR can't plant or alter a job until it is merged.
-- Anything with push access to the default branch can run an agent with that
-  repo's write token, so installation is the opt-in: the owner decides which
-  repos get the app. Consider an `agentic.yaml` allowlist `repo_schedules.repos`
-  (default-deny, matches how `repos:` onboarding works today).
-- Caps: jobs/tick, 10 jobs/file, hourly minimum cadence, timeout <= 360m,
-  per-job concurrency key `repo-schedule-<repo>#<job>`.
+- **Allowlist only**: `repo_schedules.repos` in `agentic.yaml` (owner-reviewed).
+- **Dispatch hop.** The collector fires `dispatcher.yml` with the workflow's
+  `GITHUB_TOKEN`, so the actor is `github-actions[bot]`: that login is the
+  `scheduler` caller in `dispatch.callers`. Limits: repos `TheDeepestSpace/*`;
+  no extra access/callbacks/inline prompts; prompts only `{repo: $target,
+  paths: ['.intern/prompts/*'], refs: ['$default']}`. New validator support:
+  `$target` as a prompt repo (must equal the dispatch's `repo`), the `$default`
+  ref (matches only a literal `$default` entry, never a glob), caller
+  `target_scope` (ceiling for the target repo's scope) and request fields
+  `repo_scope` and `timeout` (can only lower the agent timeout). The allowlist
+  itself is enforced by the collector; the caller entry is the backstop, not a
+  second allowlist. Anything in this repo with `actions: write` can use the
+  same actor, which is why the entry is so narrow.
+- Caps: 5 jobs/tick, 10 jobs/file, hourly minimum cadence, timeout <= 360m.
+  Dispatched runs of one repo serialize (dispatcher concurrency group is per
+  target repo/issue).
 - Prompt text is untrusted-but-allowlisted, same as `dispatch_agent` prompts.
 
 ## Failure reporting
 
-Telegram (admin chat) on: invalid schedules file (once per distinct error
-set, not hourly), missed fire, deferred by cap, dispatch failure. A job's own
+Telegram only (admin chat), no data-repo report log: invalid schedules file
+(once per distinct error set, not hourly), missed fire, deferred by cap,
+dispatch failure. A collector crash goes through `notify-failure`. A job's own
 failure goes through the existing `notify-failure` / outcome handling.
 
 ## Reuse of `agentic.yaml` + `generate-schedule-workflows.js`?
@@ -101,6 +136,7 @@ jobs:
     cron: '0 3 * * *'
     prompt_file: .intern/prompts/urban-generator.md
     timeout: 120m
+    access: read/write
 ```
 `.intern/prompts/urban-generator.md` (in tbgwaf) tells the agent to read
 `.intern/done.md` (types already built), skip the night if a PR labelled
@@ -111,19 +147,15 @@ PR, and open the PR with that label and branch prefix `intern/urban-generator/`.
 The done-list lives in the repo (not the-intern state) so it is reviewed with
 the PR and stays the repo's concern.
 
-## Open questions for the owner
+## Decisions (formerly open questions)
 
-1. **Dispatch hop.** `dispatcher.yml` refuses `the-intern-bot[bot]` as caller
-   (loop avoidance) and `dispatch.callers` is keyed by actor. Options: (a) add
-   a `scheduler` caller entry for the identity the collector fires with and
-   allow `repos: ['TheDeepestSpace/*']`, prompts `{repo: $target, paths:
-   ['.intern/prompts/*'], refs: [default]}`; (b) a dedicated internal path like
-   `execute-actions.js` uses. Preference: (a), small change, but `$target` as a
-   prompt repo needs a validator extension. Which?
-2. **Allowlist or opt-in by file?** Should every installed repo with a file run
-   (current sketch), or only repos listed in `agentic.yaml`?
-3. **Write scope.** Is read/write on the declaring repo right, or should jobs
-   open PRs from a fork-like branch only (token can't push to default)?
-4. **Skip-if-PR-open detection** convention (branch prefix vs label) — the
-   planner takes a precomputed set, so either works.
-5. **Cap/cadence defaults** (5 jobs/tick, hourly, 6h lateness window).
+1. Dispatch hop: option (a), a caller entry in `dispatch.callers`.
+2. Allowlist only (`repo_schedules.repos`).
+3. Write scope per job (`access: read | read/write`, default `read`), token
+   limited to the declaring repo either way.
+4. State on the `repo-schedules` orphan branch incl. PR number; skip-if-PR-open
+   uses the recorded PR, label/branch prefix as fallback.
+5. Defaults kept: 5 jobs/tick, 10 jobs/file, at most hourly, 6h lateness
+   cutoff, timeout <= 360m. Reporting is Telegram only.
+
+Onboarding a repo: add it to `repo_schedules.repos` (currently empty) in a PR.

@@ -8,6 +8,8 @@ const SCHEDULES_PATH = '.intern/schedules.yaml';
 const BACKENDS = ['claude', 'codex', 'agy'];
 const NAME_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 const PROMPT_PATH_RE = /^(?!\/)(?!.*\.\.)[\w.\/-]+$/;
+const ACCESS_LEVELS = ['read', 'read/write'];
+const DEFAULT_ACCESS = 'read';
 const DEFAULT_TIMEOUT_MIN = 60;
 const MAX_TIMEOUT_MIN = 360;
 const MAX_JOBS_PER_REPO = 10;
@@ -96,7 +98,7 @@ function parseSchedulesFile(text) {
     const w = `jobs[${i}]`;
     if (!j || typeof j !== 'object' || Array.isArray(j)) { errors.push(`${w}: must be a mapping`); return; }
     for (const k of Object.keys(j)) {
-      if (!['name', 'cron', 'prompt_file', 'backend', 'model', 'timeout', 'skip_if_pr_open'].includes(k)) errors.push(`${w}: unknown key "${k}" (secrets, access and repos cannot be declared)`);
+      if (!['name', 'cron', 'prompt_file', 'backend', 'model', 'timeout', 'skip_if_pr_open', 'access'].includes(k)) errors.push(`${w}: unknown key "${k}" (secrets and other repos cannot be declared)`);
     }
     if (typeof j.name !== 'string' || !NAME_RE.test(j.name)) errors.push(`${w}.name: lowercase letters, digits, - or _`);
     else if (seen.has(j.name)) errors.push(`${w}.name: duplicate "${j.name}"`);
@@ -112,22 +114,26 @@ function parseSchedulesFile(text) {
       timeout = parseTimeoutMinutes(j.timeout);
       if (!timeout || timeout < 1 || timeout > MAX_TIMEOUT_MIN) { errors.push(`${w}.timeout: 1m..${MAX_TIMEOUT_MIN}m`); timeout = DEFAULT_TIMEOUT_MIN; }
     }
+    if (j.access !== undefined && !ACCESS_LEVELS.includes(j.access)) errors.push(`${w}.access: one of ${ACCESS_LEVELS.join('|')}`);
     if (j.skip_if_pr_open !== undefined && typeof j.skip_if_pr_open !== 'boolean') errors.push(`${w}.skip_if_pr_open: boolean`);
     jobs.push({
       name: j.name, cron: j.cron, promptFile: j.prompt_file,
       backend: j.backend || null, model: j.model || null,
-      timeoutMinutes: timeout, skipIfPrOpen: j.skip_if_pr_open !== false,
+      timeoutMinutes: timeout, access: j.access || DEFAULT_ACCESS, skipIfPrOpen: j.skip_if_pr_open !== false,
     });
   });
   return errors.length ? { jobs: [], errors } : { jobs, errors: [] };
 }
 
 const jobKey = (repo, name) => `${repo}#${name}`;
+const INVALID_KEY = '_invalid'; // { [repo]: error-set string }; job keys all contain '#', so no collision
 
-// state: { [jobKey]: { lastFire, firedAt, outcome } } where lastFire is the
-// cron fire time (ms) already handled. A job is due when its latest fire time
-// is newer than lastFire. Several missed fires coalesce into one run; a fire
-// older than MAX_LATENESS_MS is recorded as missed instead of run.
+// state: { [jobKey]: { lastFire, firedAt, outcome, pr } } where lastFire is the
+// cron fire time (ms) already handled, firedAt when it was handled, outcome
+// what happened (dispatched | skipped-open-pr | missed | dispatch-failed) and
+// pr the number of the PR the run opened (null until found). A job is due when
+// its latest fire time is newer than lastFire. Several missed fires coalesce
+// into one run; a fire older than MAX_LATENESS_MS is recorded as missed.
 function dueDecision(job, entry, now) {
   const fire = lastFireAt(job.cron, now);
   if (fire === null) return { action: 'none' };
@@ -136,41 +142,99 @@ function dueDecision(job, entry, now) {
   return { action: 'run', fire };
 }
 
-// repos: [{ repo, defaultBranch, file: {text}|{absent:true}, openJobPrs: Set<name> }]
-// Returns { dispatches, state, reports } — state is a new object; reports are
+// PR conventions the job's prompt is told to follow (fallback detection).
+const branchPrefix = (name) => `intern/${name}/`;
+const labelName = (name) => `intern-job:${name}`;
+const matchesJob = (pr, name) => String(pr.head || '').startsWith(branchPrefix(name)) || (pr.labels || []).includes(labelName(name));
+
+// The PR a run opened: newest PR created at/after the fire that matches the convention.
+function findRunPr(prs, name, sinceMs) {
+  const hits = (prs || []).filter((p) => matchesJob(p, name) && Date.parse(p.createdAt) >= sinceMs);
+  hits.sort((a, b) => b.number - a.number);
+  return hits.length ? hits[0].number : null;
+}
+
+// Open PR for this job: the recorded number first, else the branch/label fallback.
+function hasOpenPr(entry, prs, name) {
+  const list = prs || [];
+  if (entry && entry.pr) {
+    const rec = list.find((p) => p.number === entry.pr);
+    if (rec) return rec.state === 'open';
+    // Not in the recent window the collector fetched: it is old; the fallback decides.
+  }
+  return list.some((p) => p.state === 'open' && matchesJob(p, name));
+}
+
+// repos: [{ repo, defaultBranch, file: {text}|{absent:true}|{error}, prs: [{number, state, head, labels, createdAt}] }]
+// (only allowlisted repos: agentic.yaml repo_schedules.repos). Returns
+// { dispatches, state, reports } — state is a new object; reports are
 // owner-facing strings (invalid files, cap hits, missed runs).
 function planTick({ repos, state = {}, now = Date.now(), maxJobsPerTick = 5 }) {
   const next = { ...state };
+  const invalid = { ...(state[INVALID_KEY] || {}) };
   const dispatches = [];
   const reports = [];
+  const live = new Set(repos.map((r) => r.repo));
+  for (const k of Object.keys(next)) if (k !== INVALID_KEY && !live.has(k.slice(0, k.indexOf('#')))) delete next[k];
+  for (const k of Object.keys(invalid)) if (!live.has(k)) delete invalid[k];
+  const prune = (repo, keep) => {
+    for (const k of Object.keys(next)) if (k !== INVALID_KEY && k.startsWith(`${repo}#`) && !keep.has(k)) delete next[k];
+  };
   for (const r of repos) {
-    if (!r.file || r.file.absent) continue;
+    if (!r.file || r.file.error) continue; // unreadable this tick: keep state, retry next tick
+    if (r.file.absent) { prune(r.repo, new Set()); delete invalid[r.repo]; continue; }
     const { jobs, errors } = parseSchedulesFile(r.file.text);
-    if (errors.length) { reports.push(`${r.repo}: invalid ${SCHEDULES_PATH} on ${r.defaultBranch}: ${errors.join('; ')}`); continue; }
+    if (errors.length) {
+      // Once per distinct error set, not hourly.
+      const sig = errors.join('; ');
+      if (invalid[r.repo] !== sig) {
+        invalid[r.repo] = sig;
+        reports.push(`${r.repo}: invalid ${SCHEDULES_PATH} on ${r.defaultBranch}: ${sig}`);
+      }
+      continue;
+    }
+    delete invalid[r.repo];
+    prune(r.repo, new Set(jobs.map((j) => jobKey(r.repo, j.name))));
     for (const job of jobs) {
       const key = jobKey(r.repo, job.name);
+      // Record the PR the last run opened, once it shows up.
+      const prev = next[key];
+      if (prev && prev.outcome === 'dispatched' && !prev.pr && prev.firedAt) {
+        const pr = findRunPr(r.prs, job.name, prev.firedAt);
+        if (pr) next[key] = { ...prev, pr };
+      }
       const d = dueDecision(job, state[key], now);
       if (d.action === 'none') continue;
+      const old = next[key];
       if (d.action === 'missed') {
-        next[key] = { lastFire: d.fire, firedAt: null, outcome: 'missed' };
+        next[key] = { lastFire: d.fire, firedAt: null, outcome: 'missed', pr: old?.pr ?? null };
         reports.push(`${key}: missed fire at ${new Date(d.fire).toISOString()} (older than ${MAX_LATENESS_MS / 3600000}h)`);
         continue;
       }
-      if (job.skipIfPrOpen && r.openJobPrs && r.openJobPrs.has(job.name)) {
-        next[key] = { lastFire: d.fire, firedAt: null, outcome: 'skipped-open-pr' };
+      if (job.skipIfPrOpen && hasOpenPr(old, r.prs, job.name)) {
+        next[key] = { lastFire: d.fire, firedAt: null, outcome: 'skipped-open-pr', pr: old?.pr ?? null };
         continue;
       }
       if (dispatches.length >= maxJobsPerTick) { reports.push(`${key}: deferred, cap of ${maxJobsPerTick} jobs per tick reached`); continue; }
-      next[key] = { lastFire: d.fire, firedAt: now, outcome: 'dispatched' };
+      next[key] = { lastFire: d.fire, firedAt: now, outcome: 'dispatched', pr: null };
       dispatches.push({
         key, repo: r.repo, ref: r.defaultBranch, job: job.name, fire: d.fire,
         promptFile: job.promptFile, backend: job.backend, model: job.model,
-        timeoutMinutes: job.timeoutMinutes,
+        timeoutMinutes: job.timeoutMinutes, access: job.access,
         concurrency: `repo-schedule-${key}`,
       });
     }
   }
+  if (Object.keys(invalid).length) next[INVALID_KEY] = invalid; else delete next[INVALID_KEY];
   return { dispatches, state: next, reports };
 }
 
-module.exports = { SCHEDULES_PATH, parseCron, lastFireAt, minIntervalMinutes, parseSchedulesFile, dueDecision, planTick, jobKey };
+// A dispatch that could not be fired: record it (the slot is not retried, at-most-once).
+function markDispatchFailed(state, key) {
+  return state[key] ? { ...state, [key]: { ...state[key], outcome: 'dispatch-failed' } } : state;
+}
+
+module.exports = {
+  SCHEDULES_PATH, INVALID_KEY, parseCron, lastFireAt, minIntervalMinutes, parseSchedulesFile, dueDecision, planTick, jobKey,
+  markDispatchFailed, findRunPr, hasOpenPr, branchPrefix, labelName,
+};
