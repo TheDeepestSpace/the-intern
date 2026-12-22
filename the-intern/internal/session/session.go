@@ -123,6 +123,18 @@ func New(cfg Config, out *protocol.Writer, requestID, version string) (*Session,
 			"the supervisor may not share a uid with backend-executed code")
 	}
 
+	// Preflight (see preflight.go): the backend executable, the worker
+	// identity, the auth configuration and the workspace permissions are all
+	// vetted here so a broken deployment fails its initialize, never its
+	// first turn.
+	if err := validateBackendBinary(cfg.Backend); err != nil {
+		return nil, err
+	}
+	worker, err := validateWorker(cfg.Worker.User)
+	if err != nil {
+		return nil, err
+	}
+
 	s := &Session{cfg: cfg, out: out, version: version}
 
 	if cfg.GitHub != nil {
@@ -156,6 +168,18 @@ func New(cfg Config, out *protocol.Writer, requestID, version string) (*Session,
 	}
 	if s.workdir == "" {
 		s.workdir = "."
+	}
+
+	// A root supervisor hands the memory workspace to the worker (the agent
+	// writes convo.md and its workspace files as the worker), then verifies
+	// every path the worker must be able to write.
+	if worker != nil && os.Getuid() == 0 && mem.Dir() != "" {
+		if err := backend.ChownTreeToWorker(mem.Dir(), cfg.Worker.User); err != nil {
+			return nil, err
+		}
+	}
+	if err := validateWorkspace(cfg, s.workdir, mem.Dir(), worker); err != nil {
+		return nil, err
 	}
 
 	s.conv = &backend.Conversation{
@@ -228,7 +252,11 @@ func prepareStateDir(dir, workerUser string) error {
 // workerEnv builds the backend process env for the current turn: the
 // coordinator env minus everything privileged, plus the freshly renewed
 // scoped token and the persistent credential paths.
-func (s *Session) workerEnv() []string {
+//
+// With managed GitHub auth enabled the inherited GH_TOKEN/GITHUB_TOKEN are
+// always stripped, and a renewal failure fails the turn (fail closed) —
+// the backend never runs on ambient or stale credentials.
+func (s *Session) workerEnv() ([]string, error) {
 	deny := map[string]bool{}
 	for _, k := range privilegedEnv {
 		deny[k] = true
@@ -236,17 +264,18 @@ func (s *Session) workerEnv() []string {
 	for _, k := range s.cfg.Worker.StripEnv {
 		deny[k] = true
 	}
+	if s.cfg.GitHub != nil {
+		deny["GH_TOKEN"] = true
+		deny["GITHUB_TOKEN"] = true
+	}
 	override := map[string]string{}
 	if s.tokens != nil {
 		tok, err := s.tokens.Token(context.Background())
 		if err != nil {
-			// Renewal failure must not silently hand the backend a stale or
-			// absent token without a trace.
-			fmt.Fprintf(os.Stderr, "warning: installation token renewal failed: %v\n", err)
-		} else {
-			override["GH_TOKEN"] = tok
-			override["GITHUB_TOKEN"] = tok
+			return nil, fmt.Errorf("github installation token renewal failed; failing closed instead of falling back to inherited credentials: %w", err)
 		}
+		override["GH_TOKEN"] = tok
+		override["GITHUB_TOKEN"] = tok
 	}
 	if s.cfg.StateDir != "" {
 		override["CLAUDE_CONFIG_DIR"] = filepath.Join(s.cfg.StateDir, "claude")
@@ -262,7 +291,7 @@ func (s *Session) workerEnv() []string {
 	for k, v := range override {
 		env = append(env, k+"="+v)
 	}
-	return env
+	return env, nil
 }
 
 // firstTurnPrompt assembles instructions + memory context + the message for

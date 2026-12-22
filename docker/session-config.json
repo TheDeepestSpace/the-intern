@@ -12,5 +12,8 @@
   },
   "checkpoint": "turn",
   "state_dir": "/state",
-  "workdir": "/state/memory"
+  "workdir": "/state/memory",
+  "worker": {
+    "user": "intern"
+  }
 }

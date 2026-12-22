@@ -165,8 +165,18 @@ func (c *convo) Persist(commitMsg string) error {
 func git(dir string, args ...string) (string, error) {
 	// Post-agent git must not run worker-planted hooks or config-driven
 	// executables, and must not see privileged credentials.
-	args = append([]string{"-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
-		"-c", "core.sshCommand=ssh", "-c", "core.pager=cat"}, args...)
+	safe := []string{}
+	if dir != "" {
+		// The workspace is deliberately owned by the unprivileged worker; the
+		// supervisor's own git commands must still work in it (the dubious-
+		// ownership check would otherwise refuse). Hooks/fsmonitor/ssh/pager
+		// are pinned right below, which is what that check exists to protect.
+		if abs, err := filepath.Abs(dir); err == nil {
+			safe = []string{"-c", "safe.directory=" + abs}
+		}
+	}
+	args = append(append(safe, "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
+		"-c", "core.sshCommand=ssh", "-c", "core.pager=cat"), args...)
 	cmd := exec.Command("git", args...)
 	for _, kv := range os.Environ() {
 		name, _, _ := strings.Cut(kv, "=")

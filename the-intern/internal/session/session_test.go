@@ -376,7 +376,10 @@ func TestWorkerEnvOverridesAndStateDir(t *testing.T) {
 		StateDir: state,
 		Worker:   runconfig.Worker{StripEnv: []string{"CUSTOM_SECRET"}},
 	}}
-	env := s.workerEnv()
+	env, err := s.workerEnv()
+	if err != nil {
+		t.Fatal(err)
+	}
 	joined := "\n" + strings.Join(env, "\n") + "\n"
 	for _, banned := range []string{"\nAPP_PRIVATE_KEY=", "\nWEBHOOK_SECRET=", "\nCUSTOM_SECRET="} {
 		if strings.Contains(joined, banned) {

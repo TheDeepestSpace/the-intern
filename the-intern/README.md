@@ -96,9 +96,18 @@ Key properties (all covered by `internal/session` / `internal/backend` /
   tokens are minted and renewed (10-minute pre-expiry window) from
   env-provided `APP_ID`/`APP_PRIVATE_KEY` (+ optional `APP_INSTALLATION_ID`),
   scoped default-deny to the access list, and handed to the backend process
-  per turn as `GH_TOKEN`/`GITHUB_TOKEN`. The supervisor rule from `run`
-  applies unchanged: holding the signing key requires an unprivileged
-  `worker.user`, and the privileged denylist never reaches the backend.
+  per turn as `GH_TOKEN`/`GITHUB_TOKEN`. Managed auth **fails closed**:
+  inherited `GH_TOKEN`/`GITHUB_TOKEN` are always stripped from the backend
+  env, and a mint/renewal failure fails the turn (explicit `failure`) before
+  any backend process spawns. The supervisor rule from `run` applies
+  unchanged: holding the signing key requires an unprivileged `worker.user`,
+  and the privileged denylist never reaches the backend.
+- **Preflight validation gates `ready`**: initialization verifies the backend
+  CLI executable, mints a first token when GitHub auth is configured, vets
+  the worker identity (exists, non-root, not sudo-capable, distinct from a
+  key-holding supervisor) and checks the worker can write and reach the
+  workspace, `convo.md` and the credential dirs — a broken deployment fails
+  its initialize, never its first turn.
 - **Persistent backend credentials**: `state_dir` points
   `CLAUDE_CONFIG_DIR`/`CODEX_HOME` at `<state_dir>/claude` /
   `<state_dir>/codex` (0700, worker-owned), so independently provisioned
@@ -127,10 +136,27 @@ volume:
 docker run -i -v intern-state:/state ghcr.io/<owner>/<repo>-session:sha-<commit>
 ```
 
+The image runs as **root**, acting as the privileged supervisor, and drops
+every backend process to the baked-in `intern` worker user — genuinely
+unprivileged (no sudo group; initialization refuses any sudo-capable worker).
+The supervisor chowns `/state/memory`, `/state/claude` and `/state/codex` to
+the worker at initialize and validates it can write them before `ready`.
+
 The entrypoint prepares `/state` (credential dirs + a local-git default memory
 workspace) and serves `session --stdio`; with arguments it runs the CLI
 directly (`docker run … the-intern-session resolve …`). Override the config
-with `THE_INTERN_SESSION_CONFIG=/path/to/config.json`.
+with `THE_INTERN_SESSION_CONFIG=/path/to/config.json`, or enable managed
+GitHub auth purely by env (`APP_ID`, `APP_PRIVATE_KEY`,
+`THE_INTERN_GITHUB_ACCESS='[{"repo":"owner/repo","scope":"read/write"}]'`,
+optional `APP_INSTALLATION_ID` / `THE_INTERN_GITHUB_API_BASE`).
+
+`test/session-image/run.js` runs integration tests against every published
+session image in CI (docker-build.yml `test_session_image`): worker
+uid/groups/sudo, workspace + credential writability, token scoping,
+fail-closed renewal, and initialize-time validation — asserted from inside
+the backend process via a stub `claude` CLI. The same suite runs without
+docker against a local binary (`sudo node test/session-image/run.js --binary
+… --worker <sudo-less user>`).
 
 ### `send` / `react`
 

@@ -37,14 +37,16 @@ type Result struct {
 var modelAllowlist = regexp.MustCompile(`^[a-zA-Z0-9._-]+$`)
 
 // Conversation is a persistent backend conversation. EnvFn is called per turn
-// so the supervisor can hand the worker a freshly renewed scoped token.
+// so the supervisor can hand the worker a freshly renewed scoped token; an
+// EnvFn error (e.g. a failed token renewal) fails the turn before the backend
+// process is spawned — fail closed, never run on stale or ambient credentials.
 type Conversation struct {
 	Backend    string // claude | codex | agy
 	Model      string
 	Workdir    string
-	EnvFn      func() []string // full env for the backend process (already privilege-stripped)
-	WorkerUser string          // run the backend as this unprivileged user when set
-	SystemNote string          // appended system prompt (claude only)
+	EnvFn      func() ([]string, error) // full env for the backend process (already privilege-stripped)
+	WorkerUser string                   // run the backend as this unprivileged user when set
+	SystemNote string                   // appended system prompt (claude only)
 
 	resumeID string
 }
@@ -80,7 +82,11 @@ func (c *Conversation) command(ctx context.Context, name string, args ...string)
 	cmd := exec.CommandContext(ctx, name, args...)
 	cmd.Dir = c.Workdir
 	if c.EnvFn != nil {
-		cmd.Env = c.EnvFn()
+		env, err := c.EnvFn()
+		if err != nil {
+			return nil, fmt.Errorf("backend env: %w", err)
+		}
+		cmd.Env = env
 	}
 	setSysProcAttr(cmd)
 	if err := dropPrivileges(cmd, c.WorkerUser); err != nil {
