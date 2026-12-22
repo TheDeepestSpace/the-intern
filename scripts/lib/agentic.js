@@ -26,6 +26,10 @@ const ALL_REPOS = '*';
 const ACTION_KINDS = ['dispatch_agent', 'dispatch_workflow', 'comment', 'label', 'open_issue'];
 const PARAM_TYPES = ['string', 'integer', 'boolean'];
 const COMMENT_ON = ['issue', 'pr', 'review_thread'];
+// `id-token` is a GitHub Actions workflow permission, not an installation-token
+// one: only scheduled job agents may declare it (see validateAgent).
+const JOB_ONLY_PERMISSIONS = ['id-token'];
+const INPUT_TYPES = ['string', 'boolean'];
 const PERMISSIONS = ['contents', 'issues', 'pull_requests', 'workflows', 'actions', 'checks', 'statuses'];
 const AGENT_KEYS = ['trigger', 'access', 'prompt', 'prompt_file', 'prompt_append', 'backend', 'model',
   'effort', 'timeout', 'limits', 'actions', 'permissions', 'secrets', 'network', 'tools',
@@ -311,7 +315,7 @@ function validateTrigger(name, trigger, spec, errors) {
       break;
     }
     case 'schedule':
-      unknownKeys(def, ['cron', 'projects'], w, errors);
+      unknownKeys(def, ['cron', 'projects', 'inputs'], w, errors);
       if (typeof def.cron !== 'string' || def.cron.trim().split(/\s+/).length !== 5) {
         errors.push(`${w}.cron: 5-field cron expression required`);
       }
@@ -325,6 +329,22 @@ function validateTrigger(name, trigger, spec, errors) {
           for (const p of def.projects) {
             if (!(p in spec.repos)) errors.push(`${w}.projects: undefined repo alias '${p}' (projects are picked from 'repos:')`);
           }
+        }
+      }
+      // `inputs`: workflow_dispatch inputs of the generated workflow
+      // (manual dry-runs); the job's script reads them from the event.
+      if (def.inputs !== undefined) {
+        if (!isObj(def.inputs)) errors.push(`${w}.inputs: must be a map of input name -> spec`);
+        else for (const [k, v] of Object.entries(def.inputs)) {
+          const iw = `${w}.inputs.${k}`;
+          if (!/^[a-z][a-z0-9_]*$/.test(k)) errors.push(`${iw}: invalid input name`);
+          if (!isObj(v)) { errors.push(`${iw}: must be a map`); continue; }
+          unknownKeys(v, ['description', 'type', 'default', 'required'], iw, errors);
+          if (typeof v.description !== 'string' || !v.description.trim()) errors.push(`${iw}.description: required`);
+          const type = v.type ?? 'string';
+          if (!INPUT_TYPES.includes(type)) errors.push(`${iw}.type: must be ${INPUT_TYPES.join('|')}`);
+          if (v.default !== undefined && typeof v.default !== type) errors.push(`${iw}.default: must be a ${type}`);
+          if (v.required !== undefined && typeof v.required !== 'boolean') errors.push(`${iw}.required: must be a boolean`);
         }
       }
       break;
@@ -393,7 +413,7 @@ function validateAgent(name, agent, spec, errors) {
   if (agent.permissions !== undefined) {
     if (!isObj(agent.permissions)) errors.push(`${where}.permissions: must be a map`);
     else for (const [k, v] of Object.entries(agent.permissions)) {
-      if (!PERMISSIONS.includes(k)) errors.push(`${where}.permissions.${k}: unknown permission`);
+      if (!PERMISSIONS.includes(k) && !(JOB_ONLY_PERMISSIONS.includes(k) && agent.job !== undefined)) errors.push(`${where}.permissions.${k}: unknown permission`);
       else if (!['read', 'write'].includes(v)) errors.push(`${where}.permissions.${k}: must be read|write`);
     }
   }
@@ -414,6 +434,8 @@ function validateAgent(name, agent, spec, errors) {
     if (kind === 'schedule' && tdef.projects !== undefined) {
       errors.push(`${where}.trigger.schedule.projects: only valid on a scheduled LLM agent (jobs take no pick)`);
     }
+  } else if (kind === 'schedule' && tdef.inputs !== undefined) {
+    errors.push(`${where}.trigger.schedule.inputs: only valid on a job agent (LLM agents have the fixed \`project\` input)`);
   }
   // Scheduled LLM sessions run with nobody watching, so their reach is locked
   // down harder than event-triggered agents: never '*', only declared `repos:`
