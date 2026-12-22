@@ -24,6 +24,7 @@ const { readState, updateState } = require('./manage-nightly-crawl-state.js');
 const { postReportComment } = require('./send-report.js');
 const { jobSettings } = require('./lib/job-settings.js');
 const nudge = require('./lib/stale-pr-nudge.js');
+const { withHeader } = require('./lib/comment-header.js');
 
 const GH_API = 'https://api.github.com';
 const FETCH_TIMEOUT_MS = 30_000;
@@ -538,8 +539,9 @@ async function addLabel(token, repo, number, name, deps) {
   await ghJson(token, `/repos/${repo}/issues/${number}/labels`, { method: 'POST', body: { labels: [name] } }, deps.fetchImpl);
 }
 
-async function postComment(token, repo, number, body, deps) {
-  await ghJson(token, `/repos/${repo}/issues/${number}/comments`, { method: 'POST', body: { body } }, deps.fetchImpl);
+// `raw` skips the attribution header (needed for bot commands like `@dependabot rebase`).
+async function postComment(token, repo, number, body, deps, { raw = false } = {}) {
+  await ghJson(token, `/repos/${repo}/issues/${number}/comments`, { method: 'POST', body: { body: raw ? body : withHeader(body) } }, deps.fetchImpl);
 }
 
 async function pickMergeMethod(token, repo, cache, deps) {
@@ -586,7 +588,7 @@ async function maintainDependabotPr({ token, repo, detail, key, state, dryRun, n
       return out;
     }
     if (!dryRun) {
-      await postComment(token, repo, detail.number, store.REBASE_COMMENT, deps);
+      await postComment(token, repo, detail.number, store.REBASE_COMMENT, deps, { raw: true });
       out.mutations.push((s) => store.markRebaseRequested(s, key, now));
     }
     out.rebase = { key, url: detail.html_url, requested: !dryRun, reason: detail.mergeable_state || 'conflicting' };

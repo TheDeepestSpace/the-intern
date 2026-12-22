@@ -8,6 +8,7 @@
 //
 // Needs REPORT_TOKEN with `issues: write` on REPORT_REPO (the workflow's
 // GITHUB_TOKEN works). Optional: REPORT_MENTION (default TheDeepestSpace).
+const { withHeader } = require('./lib/comment-header.js');
 const FETCH_TIMEOUT_MS = 30_000;
 const ISSUE_TITLE = 'Nightly crawl reports';
 const ISSUE_BODY = 'Static issue: the nightly crawl posts its report here as a comment so the owner gets a notification email. Keep it open.';
@@ -100,7 +101,7 @@ async function postReportComment({ subject, text }, env = process.env, fetchImpl
   const repo = env.REPORT_REPO || 'TheDeepestSpace/the-intern';
   const mention = env.REPORT_MENTION || 'TheDeepestSpace';
   const number = await findOrCreateIssue(repo, env, fetchImpl);
-  const body = `@${mention} **${escapeMd(subject)}**\n\n${reportToMarkdown(text)}`;
+  const body = withHeader(`@${mention} **${escapeMd(subject)}**\n\n${reportToMarkdown(text)}`);
   const data = await gh(`/repos/${repo}/issues/${number}/comments`, env, fetchImpl, {
     method: 'POST',
     body: JSON.stringify({ body }),
