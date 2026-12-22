@@ -165,6 +165,51 @@ async function getPrDetail(token, repo, number, deps) {
   return pr;
 }
 
+// PR-triggered workflows' `pull_request` triggers on the default branch.
+async function loadPrTriggers(token, repo, ref, deps) {
+  let listing;
+  try {
+    listing = await ghJson(token, `/repos/${repo}/contents/.github/workflows?ref=${encodeURIComponent(ref)}`, {}, deps.fetchImpl);
+  } catch (err) {
+    if (err.status === 404) return [];
+    throw err;
+  }
+  const triggers = [];
+  for (const f of Array.isArray(listing) ? listing : []) {
+    if (!/\.ya?ml$/.test(f.name)) continue;
+    const res = await ghRequest(token, `/repos/${repo}/contents/${f.path}?ref=${encodeURIComponent(ref)}`, { accept: 'application/vnd.github.raw+json' }, deps.fetchImpl);
+    const t = store.parsePullRequestTrigger(await res.text());
+    if (t) triggers.push(t);
+  }
+  return triggers;
+}
+
+// Bot PR with no CI: retrigger once per head sha via close/reopen when a
+// PR-triggered workflow's path filter covers the changed files.
+async function handleMissingCi({ token, repo, detail, key, state, dryRun, triggerCache }, deps) {
+  const sha = detail.head?.sha;
+  const runs = await ghJson(token, `/repos/${repo}/actions/runs?head_sha=${sha}&per_page=1`, {}, deps.fetchImpl);
+  if ((runs?.total_count || 0) > 0) return null;
+  const baseRef = detail.base?.ref;
+  if (!triggerCache.has(repo)) triggerCache.set(repo, await loadPrTriggers(token, repo, baseRef, deps));
+  const files = (await ghPaginate(token, `/repos/${repo}/pulls/${detail.number}/files?per_page=100`, deps.fetchImpl)).map((f) => f.filename);
+  const covered = store.anyWorkflowCovers(triggerCache.get(repo), files);
+  const decision = store.decideCiRetrigger({ key, state, headSha: sha, covered });
+  const commit = await ghJson(token, `/repos/${repo}/commits/${sha}`, {}, deps.fetchImpl).catch(() => null);
+  const info = {
+    key, url: detail.html_url, sha,
+    openedBy: detail.user?.login,
+    headCommitter: commit?.committer?.login || commit?.commit?.committer?.name,
+  };
+  if (decision.action === 'retrigger' && !dryRun) {
+    for (const s of ['closed', 'open']) {
+      await ghJson(token, `/repos/${repo}/pulls/${detail.number}`, { method: 'PATCH', body: { state: s } }, deps.fetchImpl);
+    }
+  }
+  console.log(`${key}: no CI runs on ${sha.slice(0, 7)} (opened by ${info.openedBy}, head by ${info.headCommitter}) — ${decision.action}${dryRun && decision.action === 'retrigger' ? ' (dry run)' : ''}.`);
+  return { ...info, action: decision.action };
+}
+
 async function getPrDiff(token, repo, number, deps) {
   const res = await ghRequest(token, `/repos/${repo}/pulls/${number}`, { accept: 'application/vnd.github.diff' }, deps.fetchImpl);
   return res.text();
@@ -301,6 +346,7 @@ async function plan(env = process.env, deps = {}) {
     dependabot: [],
     rebases: [],
     ciFailures: [],
+    ciRetriggers: [],
     reviews: [],
     nudges: [],
   };
@@ -308,6 +354,8 @@ async function plan(env = process.env, deps = {}) {
   const ciDispatched = [];
   const actionMutations = [];
   const stalePool = [];
+  const triggerCache = new Map();
+  const ciRetriggerMarks = [];
 
   for (const { repo, installationId, defaultBranch } of repos) {
     let pulls;
@@ -334,6 +382,14 @@ async function plan(env = process.env, deps = {}) {
             // Not conflicting: safety net for a head that has stayed red.
             const sha = detail.head?.sha;
             const inputs = sha ? await fetchCiInputs(token, repo, sha, d) : null;
+            if (inputs && inputs.checkRuns.length === 0) {
+              const missing = await handleMissingCi({ token, repo, detail, key, state, dryRun, triggerCache }, d);
+              if (missing) {
+                planOut.ciRetriggers.push(missing);
+                if (missing.action === 'retrigger' && !dryRun) ciRetriggerMarks.push({ key, sha });
+                continue;
+              }
+            }
             if (!inputs || store.classifyCiFailures(inputs).failing.length === 0) continue;
             const failing = store.classifyCiFailures(inputs).failing;
             // Same safeguard as the worker's skip_preexisting: ignore failures that also fail on the base.
@@ -421,11 +477,12 @@ async function plan(env = process.env, deps = {}) {
     console.log(`${needing.length - planOut.reviews.length} review(s) deferred to a later run (MAX_REVIEWS=${maxReviews}).`);
   }
 
-  if (dispatchedKeys.length > 0 || ciDispatched.length > 0 || actionMutations.length > 0) {
+  if (dispatchedKeys.length > 0 || ciDispatched.length > 0 || ciRetriggerMarks.length > 0 || actionMutations.length > 0) {
     await (deps.updateState || updateState)((current) => {
       let next = current;
       for (const key of dispatchedKeys) next = store.markConflictDispatched(next, key, now);
       for (const c of ciDispatched) next = store.markBotCiDispatched(next, c.key, c.sha, now);
+      for (const c of ciRetriggerMarks) next = store.markCiRetriggered(next, c.key, c.sha, now);
       for (const m of actionMutations) next = m(next);
       return { state: next };
     });
@@ -637,6 +694,9 @@ async function act(env = process.env, deps = {}) {
     conflicts: planOut.conflicts.filter((c) => c.dispatched),
     rebases: (planOut.rebases || []).filter((r) => r.requested),
     ciFixes: (planOut.ciFailures || []).filter((c) => c.dispatched),
+    ciRetriggered: (planOut.ciRetriggers || []).filter((c) => c.action === 'retrigger' && !planOut.dryRun),
+    ciNeverStarted: (planOut.ciRetriggers || []).filter((c) => c.action === 'never-started'),
+    noCiExpected: (planOut.ciRetriggers || []).filter((c) => c.action === 'no-ci-expected'),
   };
   const mutations = [];
   const mergeMethods = new Map();
