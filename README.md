@@ -296,3 +296,26 @@ The nightly `update-model-list.yml` also force-publishes `models.json` (single o
 - `updated`: ISO8601 string. `backends`: object of backend name → non-empty, duplicate-free array of `model=` values.
 - Backend names come from `agentic.yaml`; Claude models from `GET /v1/models`; codex models from the pinned CLI's `codex debug models` (visible entries), falling back to the **manual** list in `scripts/codex-models.manual.json`.
 - Output is validated before pushing; a failed or empty result never overwrites the branch.
+
+## Auto-reviewer for the-intern PRs (building blocks)
+
+Logic in `scripts/lib/pr-review.js`, round state in `scripts/manage-review-rounds.js`
+(`review-rounds.json` on the `review-rounds` branch of the-intern-data, keyed by
+`repo#pr`).
+
+- **Reviewer backend** is the author's opposite (`claude`⇄`codex`), read from the
+  #382 marker; the map is overridable (`pickReviewer`).
+- **Round limit**: default 3 per PR (`MAX_ROUNDS`). At the limit no review runs; a
+  single "review depth limit reached" comment hands the PR to the owner and
+  auto-fix stops. A head already reviewed is a `duplicate` (debounce: only the
+  latest head is reviewed).
+- **Owner override**: `@the-intern-bot review` (`MANUAL=1`) runs one more review
+  and **resets the counter** to 1.
+- **Output**: `checkRunPayload` builds the `the-intern review` check run (failure
+  on any blocking finding, with line annotations); `buildReviewBody` the labeled comment.
+  Drafts are skipped; only blocking findings trigger auto-fix (`shouldAutoFix`).
+- **No self-trigger**: everything posted goes through `sanitizeNoWake`, which
+  breaks `@the-intern-bot` mentions and strips author markers.
+
+Not yet wired: the dispatch from the session outcome, the reviewer agent in
+`agentic.yaml`, and posting the check run / auto-fix dispatch.
