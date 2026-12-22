@@ -7,12 +7,14 @@ const { beginRound, DEFAULT_MAX_ROUNDS } = require('./lib/pr-review.js');
 
 const STORE = { branch: 'review-rounds', file: 'review-rounds.json' };
 
+// Claims the next round for a PR (one git commit on the review-rounds branch).
+async function claim({ repo, pr, headSha, max, manual = false }, update = updateEntries) {
+  return update((entries) => beginRound(entries, { repo, pr, headSha, max, manual }), STORE);
+}
+
 async function main(env = process.env, update = updateEntries) {
   const max = Number(env.MAX_ROUNDS) > 0 ? Number(env.MAX_ROUNDS) : DEFAULT_MAX_ROUNDS;
-  const result = await update(
-    (entries) => beginRound(entries, { repo: env.REPO, pr: env.PR, headSha: env.HEAD_SHA, max, manual: env.MANUAL === '1' }),
-    STORE
-  );
+  const result = await claim({ repo: env.REPO, pr: env.PR, headSha: env.HEAD_SHA, max, manual: env.MANUAL === '1' }, update);
   console.log(JSON.stringify(result));
   return result;
 }
@@ -20,4 +22,4 @@ async function main(env = process.env, update = updateEntries) {
 if (require.main === module) {
   main().catch((e) => { console.error(e); process.exitCode = 1; });
 }
-module.exports = { main, STORE };
+module.exports = { main, claim, STORE };

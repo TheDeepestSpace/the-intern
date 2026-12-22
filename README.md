@@ -297,25 +297,80 @@ The nightly `update-model-list.yml` also force-publishes `models.json` (single o
 - Backend names come from `agentic.yaml`; Claude models from `GET /v1/models`; codex models from the pinned CLI's `codex debug models` (visible entries), falling back to the **manual** list in `scripts/codex-models.manual.json`.
 - Output is validated before pushing; a failed or empty result never overwrites the branch.
 
-## Auto-reviewer for the-intern PRs (building blocks)
+## Auto-reviewer for the-intern PRs
 
-Logic in `scripts/lib/pr-review.js`, round state in `scripts/manage-review-rounds.js`
-(`review-rounds.json` on the `review-rounds` branch of the-intern-data, keyed by
-`repo#pr`).
+Every PR the bot opens or pushes to is reviewed by the *other* backend (Codex
+reviews Claude PRs and vice versa), results land as one real PR review plus a
+`the-intern review` check run, and blocking findings wake the author to fix them
+(up to 3 rounds). Config: the `review:` block and the `reviewer` /
+`reviewer_manual` agents in `agentic.yaml`.
 
-- **Reviewer backend** is the author's opposite (`claude`⇄`codex`), read from the
-  #382 marker; the map is overridable (`pickReviewer`).
-- **Round limit**: default 3 per PR (`MAX_ROUNDS`). At the limit no review runs; a
-  single "review depth limit reached" comment hands the PR to the owner and
-  auto-fix stops. A head already reviewed is a `duplicate` (debounce: only the
-  latest head is reviewed).
-- **Owner override**: `@the-intern-bot review` (`MANUAL=1`) runs one more review
-  and **resets the counter** to 1.
-- **Output**: `checkRunPayload` builds the `the-intern review` check run (failure
-  on any blocking finding, with line annotations); `buildReviewBody` the labeled comment.
-  Drafts are skipped; only blocking findings trigger auto-fix (`shouldAutoFix`).
-- **No self-trigger**: everything posted goes through `sanitizeNoWake`, which
-  breaks `@the-intern-bot` mentions and strips author markers.
+**Flow**
 
-Not yet wired: the dispatch from the session outcome, the reviewer agent in
-`agentic.yaml`, and posting the check run / auto-fix dispatch.
+1. **Trigger.** At the end of any bot session in `dispatcher.yml`,
+   `scripts/trigger-pr-review.js` looks for open, non-draft, bot-authored PRs whose
+   head was committed during the session (opened or pushed) and fires the
+   `reviewer` agent for each (`workflow_dispatch`, system credentials). Reviewer
+   sessions never trigger a review. `pr-review-gate.yml` also fires it when a bot PR
+   is marked ready for review or pushed to by someone other than the bot.
+2. **Prepare** (`scripts/prepare-review.js`, trusted, before the run). Skips (with a
+   neutral check, so nothing hangs) closed/non-bot/uncovered PRs, drafts, and
+   heads at the round limit; skips silently a head that was already reviewed.
+   Otherwise claims the round (`scripts/manage-review-rounds.js`) and picks
+   the reviewer: backend/model from `review.reviewers[<author backend>]` (author
+   backend = the session's backend, else the #382 marker in the PR body). **Change
+   the reviewer model by editing `model:` there.**
+3. **Review** (`reviewer` agent). Read-only token: repo contents read, PR
+   comment/review + checks write (`permissions:` in `agentic.yaml`, applied to the
+   minted token). It never pushes; it reads the diff for correctness bugs and writes
+   `/tmp/review-findings.json` with each finding labelled `blocking` or
+   `non-blocking`. Reviewer runs skip the session summary/backup, so they never
+   change the PR's persisted author backend.
+4. **Post** (`scripts/post-review.js`, trusted, after the run). **One** PR review,
+   event `COMMENT` (the bot authors the PRs, so GitHub would refuse a change
+   request): summary in the body, an inline thread on each finding that sits on a
+   diff line (others are listed in the body). Then the check run **`the-intern
+   review`** via the API with the App token: red when there are blocking findings,
+   green otherwise, findings as annotations. If the session produced nothing, the
+   head moved on, or posting failed, a neutral result is posted instead.
+5. **Auto-fix without extra infra.** When there are blocking findings and the round
+   is below `review.max_rounds`, the harness appends one `@the-intern-bot` mention
+   to the review body; the existing comment relay dispatches the `default` agent,
+   which pushes a fix, which triggers the next round. Requires the bot
+   (`the-intern-bot[bot]`) in the worker's `ALLOWED_USERS`. Only
+   `buildReview` adds a mention; all model-written text (body, inline threads,
+   annotations) goes through `sanitizeNoWake`, which breaks `@the-intern-bot`
+   mentions and strips author markers. At the limit the review is posted
+   **without** the mention, and the next attempt posts the one-time "review depth
+   limit reached" comment (owner pinged) and a neutral check.
+6. **Owner override.** `@the-intern-bot review` from the owner (optionally
+   `backend=x model=y`) runs one more round past the limit and **resets the
+   counter** (`reviewer_manual`).
+
+**Check run on every PR.** `pr-review-gate.yml` posts a neutral "skipped" result on
+human/non-bot PRs and `specage/*` PRs (own review process; list in
+`review.skip_head_branches`), so a required check never hangs. Coverage is limited
+to `review.repos`. Known gap: a bot PR whose head is moved without a bot session or
+a human push event (e.g. a force-push by tooling) has no result until you comment
+`@the-intern-bot review`.
+
+**Loop safety.** The worker ignores failed check suites that belong to the bot's own
+App, so a red `the-intern review` never fires `ci_fixer` around the round limit
+(deploy the worker with this change).
+
+**Required check on `main`** (one-time repo setting). It needs the repo
+*Administration* permission, which the bot's installation token cannot read or
+confirm from a session (`GET /branches/main/protection` returns 403), so treat it
+as an owner step unless you have granted the App Administration: write.
+Settings → Branches (or Rulesets) → require status check `the-intern review`
+(leave the source as "any" if the skipped result comes from `GITHUB_TOKEN`, i.e.
+for Dependabot/fork PRs), or:
+
+```bash
+gh api -X PATCH repos/TheDeepestSpace/the-intern/branches/main/protection/required_status_checks \
+  -f strict=false -F 'contexts[]=the-intern review'   # add to the existing contexts
+```
+
+Logic is in `scripts/lib/pr-review.js` (round state: `review-rounds.json` on the
+`review-rounds` branch of the-intern-data, keyed by `repo#pr`). A separate reviewer
+App (so changes could be formally requested) is out of scope for now.

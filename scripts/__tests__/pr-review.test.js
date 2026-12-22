@@ -1,7 +1,8 @@
 import { describe, it, expect } from 'vitest';
 import {
   parseAuthorMarker, pickReviewer, sanitizeNoWake, wouldWake, shouldReview,
-  beginRound, shouldAutoFix, checkRunPayload, buildReviewBody, limitComment,
+  beginRound, shouldAutoFix, checkRunPayload, buildReview, limitComment,
+  normalizeFindings, patchLines, skippedCheckPayload, pickReviewerConfig, reviewConfig, coverage,
 } from '../lib/pr-review.js';
 import { main } from '../manage-review-rounds.js';
 
@@ -70,7 +71,8 @@ describe('no self-trigger', () => {
     const f = [{ blocking: true, path: 'a.js', line: 3, message: 'ping @the-intern-bot to fix', title: '@the-intern-bot' }];
     const reviewer = { backend: 'codex', model: 'gpt-x' };
     const texts = [
-      buildReviewBody({ findings: f, reviewer, round: 1, max: 3 }),
+      buildReview({ findings: f, reviewer, round: 3, max: 3 }).body,
+      JSON.stringify(buildReview({ findings: f, reviewer, round: 1, max: 3 }).comments),
       JSON.stringify(checkRunPayload({ findings: f, headSha: 's', reviewer, round: 1, max: 3 })),
       sanitizeNoWake('@The-Intern-Bot <!-- the-intern: backend=x -->'),
     ];
@@ -93,5 +95,80 @@ describe('check run', () => {
     expect(bad.output.annotations).toHaveLength(1);
     expect(bad.output.annotations[0].annotation_level).toBe('failure');
     expect(checkRunPayload({ findings: [{ message: 'n' }], headSha: 's', reviewer, round: 1, max: 3 }).conclusion).toBe('success');
+  });
+});
+
+describe('reviewer config', () => {
+  it('maps the author backend to a reviewer backend and model', () => {
+    const reviewers = { claude: { backend: 'codex', model: 'gpt-x' }, default: { backend: 'claude' } };
+    expect(pickReviewerConfig('claude', reviewers)).toEqual({ backend: 'codex', model: 'gpt-x' });
+    expect(pickReviewerConfig('agy', reviewers)).toEqual({ backend: 'claude', model: 'default' });
+    expect(pickReviewerConfig('codex')).toEqual({ backend: 'claude', model: 'default' });
+  });
+  it('fills defaults and resolves repo aliases', () => {
+    const cfg = reviewConfig({ repos: { a: 'O/R' }, review: { repos: ['a'] } });
+    expect(cfg).toMatchObject({ max_rounds: 3, repos: ['o/r'], skip_head_branches: [], reviewers: {} });
+  });
+  it('covers only bot PRs on configured repos and branches', () => {
+    const cfg = reviewConfig({ review: { repos: ['o/r'], skip_head_branches: ['specage/*'] } });
+    const botPr = { user: { login: 'the-intern-bot[bot]' }, head: { ref: 'feat/x' } };
+    const c = (pr, repo = 'o/r') => coverage({ cfg, repo, pr, botLogin: 'the-intern-bot' });
+    expect(c(botPr).covered).toBe(true);
+    expect(c({ ...botPr, user: { login: 'human' } }).covered).toBe(false);
+    expect(c(botPr, 'o/other').covered).toBe(false);
+    expect(c({ ...botPr, head: { ref: 'specage/p/1' } }).covered).toBe(false);
+  });
+});
+
+describe('findings and review payload', () => {
+  const reviewer = { backend: 'codex', model: 'default' };
+  it('normalises untrusted model output', () => {
+    const n = normalizeFindings({ summary: ' ok ', findings: [
+      { severity: 'BLOCKING', path: '/a.js', line: '4', message: 'bad' },
+      { severity: 'high', path: 'b.js', line: -1, message: 'x' },
+      { message: '' }, null, 'str',
+    ] });
+    expect(n.summary).toBe('ok');
+    expect(n.findings).toEqual([
+      { blocking: true, path: 'a.js', line: 4, endLine: undefined, title: undefined, message: 'bad' },
+      { blocking: false, path: 'b.js', line: undefined, endLine: undefined, title: undefined, message: 'x' },
+    ]);
+    expect(normalizeFindings('junk')).toEqual({ summary: '', findings: [] });
+  });
+  it('reads right-side diff lines from a patch', () => {
+    const lines = patchLines('@@ -1,3 +10,4 @@ fn\n ctx\n-old\n+new\n+new2\n ctx2\n@@ -20 +30,2 @@\n+x\n ctx');
+    expect([...lines]).toEqual([10, 11, 12, 13, 30, 31]);
+  });
+  it('posts one COMMENT review with an inline thread per on-diff finding', () => {
+    const findings = [
+      { blocking: true, path: 'a.js', line: 11, message: 'bug' },
+      { blocking: false, path: 'a.js', line: 99, message: 'off diff' },
+      { blocking: false, message: 'general' },
+    ];
+    const r = buildReview({ summary: 'Sum', findings, reviewer, round: 1, max: 3, diffLines: { 'a.js': new Set([10, 11]) } });
+    expect(r.event).toBe('COMMENT');
+    expect(r.comments).toEqual([{ path: 'a.js', line: 11, side: 'RIGHT', body: '**blocking**\n\nbug' }]);
+    expect(r.body).toContain('1 blocking, 2 non-blocking');
+    expect(r.body).toContain('off diff');
+    expect(r.body).toContain('general');
+  });
+  it('adds the mention only for blocking findings under the round limit', () => {
+    const blocking = [{ blocking: true, path: 'a', line: 1, message: 'm @the-intern-bot do it' }];
+    const mention = (t) => t.split('@the-intern-bot').length - 1;
+    const r1 = buildReview({ findings: blocking, reviewer, round: 2, max: 3 });
+    expect(r1.wake).toBe(true);
+    expect(mention(r1.body)).toBe(1);
+    expect(r1.body.trimEnd().endsWith('push a fix.')).toBe(true);
+    expect(r1.comments.every((c) => !wouldWake(c.body))).toBe(true);
+    const atLimit = buildReview({ findings: blocking, reviewer, round: 3, max: 3 });
+    expect(atLimit.wake).toBe(false);
+    expect(wouldWake(atLimit.body)).toBe(false);
+    expect(atLimit.body).toContain('depth limit reached');
+    const clean = buildReview({ findings: [{ blocking: false, message: 'n' }], reviewer, round: 1, max: 3 });
+    expect(wouldWake(clean.body)).toBe(false);
+    expect(wouldWake(buildReview({ findings: [], reviewer, round: 1, max: 3 }).body)).toBe(false);
+  });
+  it('builds a neutral skipped check', () => {
+    expect(skippedCheckPayload({ headSha: 's', reason: 'draft' })).toMatchObject({ name: 'the-intern review', conclusion: 'neutral', status: 'completed', head_sha: 's' });
   });
 });
