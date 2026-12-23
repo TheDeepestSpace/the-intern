@@ -76,7 +76,12 @@ an honest "nothing found" — to the admin Telegram chat
 (`scripts/send-telegram.js`). Its token is minted with explicit read-only
 permissions, so the session cannot push, comment or open issues/PRs anywhere;
 Telegram is its only output channel, and the workflow fails (and pings) if no
-message was sent. Onboarding another project = adding its alias to `repos:`
+message was sent. It is limited to the-intern, specage and tbgwaf.
+
+`dead_code_hunter` (`dead-code-hunter.yml`, daily at 05:00 UTC) is the same
+shape: one stateless date-hash pick from the-intern/specage/tbgwaf, read-only
+token, and a Telegram-only report of verified unused code
+(`instructions/dead-code-hunter.md`). Onboarding another project = adding its alias to `repos:`
 and to the agent's `projects` list (the app must be installed on it).
 
 Workflow files for scheduled LLM agents are generated, not hand-written:
@@ -214,6 +219,8 @@ Top-level `relays:` maps a push (repo, `branch` pattern with `@project` capture,
 
 Workflow steps write their output to `$LOG_FILE` instead of the public Actions log. A final `if: always()` step (`scripts/manage-run-log.js`) redacts known token patterns and secret env values, adds a small header (run URL, trigger, backend/model, target, timestamps, job status) and commits it to the `action-logs` branch of `the-intern-data` as `action-logs/<YYYY-MM-DD>/<run_id>-<attempt>-<target-slug>-<issue>.log`. Nothing is echoed, uploaded as an artifact or put in a step summary; push errors only warn. Covers dispatcher, specage, telegram-session and nightly-crawl.
 
+The same step also uploads Claude Code session transcripts (`scripts/manage-claude-log.js`, issue #395) to the `claude-logs` branch of `the-intern-data`: every `*.jsonl` under `~/.claude/projects/<project>/` (main session plus `subagents/` sidechains), gzipped, as `<YYYY-MM-DD>/<target-slug>/<issue|no-issue>/<run_id>-<attempt>/<session>.jsonl.gz`. All lines, tool calls/inputs, models and per-turn `usage` are kept; oversized strings (tool results above 4 KB, tool inputs above 16 KB) are truncated, and secrets are redacted with the run-log redactor. Day directories older than 14 days are pruned (and the branch squashed) by the daily `cleanup-data-branches` workflow. Best-effort: failures only warn. Codex runs keep using `codex-logs`.
+
 Retention: the daily `cleanup-data-branches` workflow runs `node scripts/manage-run-log.js --prune`, which deletes day directories older than 7 days and squashes the branch to one commit (force-push with a lease), so deleted logs don't linger in history.
 
 ## Nightly crawl (`.github/workflows/nightly-crawl.yml`)
@@ -299,3 +306,16 @@ stripped; without it the label/body heuristics are used alone. If the merge
 API answers 403, the App is missing `pull_requests: write` or
 `contents: write`; if 405, branch protection declined — both show up in the
 report's error section rather than being bypassed.
+
+## `models.json` — public backend/model list
+
+The nightly `update-model-list.yml` also force-publishes `models.json` (single orphan commit, no history) to the `models` branch, fetchable from browsers:
+`https://raw.githubusercontent.com/TheDeepestSpace/the-intern/models/models.json`
+
+```json
+{ "updated": "2026-01-02T03:04:05.000Z", "backends": { "claude": ["claude-..."], "codex": ["gpt-..."] } }
+```
+
+- `updated`: ISO8601 string. `backends`: object of backend name → non-empty, duplicate-free array of `model=` values.
+- Backend names come from `agentic.yaml`; Claude models from `GET /v1/models`; codex models from the pinned CLI's `codex debug models` (visible entries), falling back to the **manual** list in `scripts/codex-models.manual.json`.
+- Output is validated before pushing; a failed or empty result never overwrites the branch.

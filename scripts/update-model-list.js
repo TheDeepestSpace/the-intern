@@ -13,7 +13,7 @@ const { execSync } = require('child_process');
 const { DATA_REPO, resolveDataRepoRemoteUrl, redactUrl, runWithRetryOnNotFound } = require('./data-repo-remote.js');
 
 const MODELS_API_URL = 'https://api.anthropic.com/v1/models';
-const ANTHROPIC_VERSION = '2023-06-01';
+const ANTHROPIC_VERSION = '2026-10-21';
 
 // Marker pair the-intern-data's README uses to delimit the generated block.
 // The heading lives *inside* the markers (unlike the issue's sketch, which
@@ -50,7 +50,7 @@ function getDefaultBranch(remoteUrl, options = {}) {
   return match[1];
 }
 
-async function fetchModels(apiKey, fetchImpl = fetch) {
+async function fetchModels(accessToken, fetchImpl = fetch) {
   const models = [];
   let afterId = null;
   do {
@@ -60,7 +60,7 @@ async function fetchModels(apiKey, fetchImpl = fetch) {
 
     const res = await fetchImpl(url.toString(), {
       headers: {
-        'x-api-key': apiKey,
+        Authorization: `Bearer ${accessToken}`,
         'anthropic-version': ANTHROPIC_VERSION,
       },
     });
@@ -170,8 +170,8 @@ async function main(env = process.env, deps = {}) {
     mergePullRequestFn = mergePullRequest,
   } = deps;
 
-  if (!env.ANTHROPIC_API_KEY) {
-    console.error('::error::ANTHROPIC_API_KEY is required to query the Models API.');
+  if (!env.ANTHROPIC_ACCESS_TOKEN) {
+    console.error('::error::ANTHROPIC_ACCESS_TOKEN is required to query the Models API.');
     process.exitCode = 1;
     return;
   }
@@ -194,7 +194,7 @@ async function main(env = process.env, deps = {}) {
   // never overwrite the README's existing (good) section with anything.
   let models;
   try {
-    models = await fetchModelsFn(env.ANTHROPIC_API_KEY);
+    models = await fetchModelsFn(env.ANTHROPIC_ACCESS_TOKEN);
     if (!models.length) throw new Error('Models API returned an empty list');
   } catch (err) {
     console.error(`::error::Failed to fetch models from the Models API: ${err.message}`);

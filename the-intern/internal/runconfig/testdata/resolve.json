@@ -1,0 +1,174 @@
+[
+  {
+    "name": "telegram-agent-default-fallbacks",
+    "agent": {
+      "agent": "telegram",
+      "params": { "backend": "string", "model": "string", "effort": "string" },
+      "backend": "$trigger.telegram.param.backend | claude",
+      "model": "$trigger.telegram.param.model | default",
+      "effort": "$trigger.telegram.param.effort | default",
+      "timeout": "360m",
+      "access": [{ "repo": "*", "scope": "read/write" }],
+      "prompt_file": { "repo": "TheDeepestSpace/the-intern", "path": "instructions/telegram.md" },
+      "memory": { "kind": "chat", "dir": "tg-state", "branch": "telegram" }
+    },
+    "parsed": { "chat_id": "99", "message_id": "5", "params": {}, "text": "hello" },
+    "expect": {
+      "backend": "claude",
+      "model": "default",
+      "effort": "default",
+      "timeout_seconds": 21600,
+      "access": [{ "repo": "*", "scope": "read/write" }],
+      "memory_key": "telegram:99",
+      "callback_chat_id": "99",
+      "callback_reply_to": "5",
+      "request": "hello"
+    }
+  },
+  {
+    "name": "explicit-params-win",
+    "agent": {
+      "agent": "telegram",
+      "params": { "backend": "string", "model": "string", "effort": "string" },
+      "backend": "$trigger.telegram.param.backend | claude",
+      "model": "$trigger.telegram.param.model | default",
+      "effort": "$trigger.telegram.param.effort | default",
+      "timeout": "45m",
+      "access": [{ "repo": "TheDeepestSpace/the-intern", "scope": "read/write" }],
+      "memory": { "kind": "chat", "dir": "tg-state", "branch": "telegram" }
+    },
+    "parsed": { "chat_id": "12345", "message_id": "8", "params": { "backend": "codex", "model": "gpt-5.6-sol", "effort": "high" }, "text": "please check the CI status" },
+    "expect": {
+      "backend": "codex",
+      "model": "gpt-5.6-sol",
+      "effort": "high",
+      "timeout_seconds": 2700,
+      "access": [{ "repo": "TheDeepestSpace/the-intern", "scope": "read/write" }],
+      "memory_key": "telegram:12345",
+      "callback_chat_id": "12345",
+      "callback_reply_to": "8",
+      "request": "please check the CI status"
+    }
+  },
+  {
+    "name": "uppercase-backend-normalized",
+    "agent": {
+      "agent": "telegram",
+      "params": { "backend": "string" },
+      "backend": "$trigger.telegram.param.backend | claude",
+      "timeout": "10m",
+      "memory": { "kind": "none" }
+    },
+    "parsed": { "chat_id": "3", "message_id": "13", "params": { "backend": "CODEX" }, "text": "go" },
+    "expect": {
+      "backend": "codex",
+      "model": "default",
+      "effort": "default",
+      "timeout_seconds": 600,
+      "access": [],
+      "memory_key": "",
+      "callback_chat_id": "3",
+      "callback_reply_to": "13",
+      "request": "go"
+    }
+  },
+  {
+    "name": "weird-model-passes-through",
+    "agent": {
+      "agent": "telegram",
+      "params": { "model": "string" },
+      "model": "$trigger.telegram.param.model | default",
+      "timeout": "1h",
+      "memory": { "kind": "none" }
+    },
+    "parsed": { "chat_id": "7", "message_id": "17", "params": { "model": "$(rm_-rf)" }, "text": "go" },
+    "expect": {
+      "backend": "claude",
+      "model": "$(rm_-rf)",
+      "effort": "default",
+      "timeout_seconds": 3600,
+      "access": [],
+      "memory_key": "",
+      "callback_chat_id": "7",
+      "callback_reply_to": "17",
+      "request": "go"
+    }
+  },
+  {
+    "name": "default-deny-no-access",
+    "agent": {
+      "agent": "telegram",
+      "params": {},
+      "timeout": "30m",
+      "memory": { "kind": "none" }
+    },
+    "parsed": { "chat_id": "1", "message_id": "2", "params": {}, "text": "x" },
+    "expect": {
+      "backend": "claude",
+      "model": "default",
+      "effort": "default",
+      "timeout_seconds": 1800,
+      "access": [],
+      "memory_key": "",
+      "callback_chat_id": "1",
+      "callback_reply_to": "2",
+      "request": "x"
+    }
+  },
+  {
+    "name": "invalid-backend-fails-closed",
+    "agent": {
+      "agent": "telegram",
+      "params": { "backend": "string" },
+      "backend": "$trigger.telegram.param.backend | claude",
+      "timeout": "10m",
+      "memory": { "kind": "none" }
+    },
+    "parsed": { "chat_id": "7", "message_id": "17", "params": { "backend": "banana" }, "text": "do stuff" },
+    "error": "invalid backend"
+  },
+  {
+    "name": "missing-timeout-fails-closed",
+    "agent": {
+      "agent": "telegram",
+      "params": {},
+      "memory": { "kind": "none" }
+    },
+    "parsed": { "chat_id": "1", "message_id": "2", "params": {}, "text": "x" },
+    "error": "needs a timeout"
+  },
+  {
+    "name": "chat-memory-needs-chat-id",
+    "agent": {
+      "agent": "telegram",
+      "params": {},
+      "timeout": "10m",
+      "memory": { "kind": "chat", "dir": "tg-state" }
+    },
+    "parsed": { "chat_id": "", "message_id": "", "params": {}, "text": "x" },
+    "error": "chat memory needs a chat id"
+  },
+  {
+    "name": "bad-scope-fails-closed",
+    "agent": {
+      "agent": "telegram",
+      "params": {},
+      "timeout": "10m",
+      "access": [{ "repo": "TheDeepestSpace/the-intern", "scope": "admin" }],
+      "memory": { "kind": "none" }
+    },
+    "parsed": { "chat_id": "1", "message_id": "2", "params": {}, "text": "x" },
+    "error": "invalid scope"
+  },
+  {
+    "name": "unknown-memory-kind-fails-closed",
+    "agent": {
+      "agent": "telegram",
+      "params": {},
+      "timeout": "10m",
+      "memory": { "kind": "redis" }
+    },
+    "parsed": { "chat_id": "1", "message_id": "2", "params": {}, "text": "x" },
+    "error": "unknown memory kind"
+  }
+]

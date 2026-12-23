@@ -88,3 +88,33 @@ RUN cd /tmp && \
     sudo rm ./${DOCKER_OHMYZSH_SCRIPT_NAME}
 
 USER dev
+
+# Session image: the dev image plus the-intern executable, default
+# instructions/config and helper scripts, serving the persistent session
+# protocol by default (the-intern/docs/session-protocol.md). Mount a volume at
+# /state for persistent memory and backend credentials.
+FROM docker.io/golang:1.23.4-bookworm AS the-intern-build
+WORKDIR /src
+COPY the-intern/ ./
+ARG THE_INTERN_VERSION=dev
+RUN CGO_ENABLED=0 go build -trimpath -ldflags "-X main.version=${THE_INTERN_VERSION}" -o /out/the-intern .
+
+FROM dev AS session
+USER root
+# Privilege separation: the container runs as root — the-intern acts as the
+# privileged supervisor (holds APP_PRIVATE_KEY, mints scoped installation
+# tokens, owns the /state layout) and drops to the `intern` worker for every
+# backend process. `intern` is genuinely unprivileged: not in the sudo group
+# (the dev image's sudoers grants %sudo NOPASSWD), and the session refuses to
+# start if the configured worker ever is.
+RUN useradd --create-home --shell /bin/bash intern
+COPY --from=the-intern-build /out/the-intern /usr/local/bin/the-intern
+COPY instructions/ /opt/the-intern/instructions/
+COPY docker/session-config.json /opt/the-intern/session-config.json
+COPY docker/session-entrypoint.sh /usr/local/bin/session-entrypoint.sh
+RUN chmod 0755 /usr/local/bin/session-entrypoint.sh && \
+    chmod -R a+rX /opt/the-intern && \
+    mkdir -p /state
+ENV THE_INTERN_STATE_DIR=/state
+VOLUME ["/state"]
+ENTRYPOINT ["/usr/bin/dumb-init", "--", "/usr/local/bin/session-entrypoint.sh"]

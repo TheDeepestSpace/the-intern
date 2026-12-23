@@ -10,7 +10,8 @@ on:
   workflow_dispatch: {}
 
 permissions:
-  contents: read
+  id-token: write   # Anthropic WIF (scripts/anthropic-wif-token.js)
+  contents: write   # publishes the orphan `models` branch (models.json)
 
 jobs:
   update:
@@ -21,15 +22,31 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Install pinned codex CLI (for its model catalog)
+        run: npm install -g @openai/codex@0.178.0   # keep in sync with Dockerfile CODEX_VERSION
+        continue-on-error: true   # falls back to scripts/codex-models.manual.json
+
+      # After the codex install so third-party install scripts never run with
+      # Anthropic credentials; token is a step output, passed only where used.
+      - name: Get Anthropic access token (WIF)
+        id: wif
+        run: node scripts/anthropic-wif-token.js
+
       - name: Update the-intern-data's model list
         run: node scripts/update-model-list.js
         env:
           # Source of truth for the model table (issue #191) — must NOT be
           # used to run a `claude -p` session that reasons about what models
           # exist, only to call GET /v1/models directly.
-          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          ANTHROPIC_ACCESS_TOKEN: ${{ steps.wif.outputs.access_token }}
           # Pushes the update to the-intern-data (issue #124's static PAT),
           # and — if the-intern-data's default branch turns out to be
           # protected against direct pushes — authenticates the fallback
           # PR-create/merge calls too.
           DATA_REPO_TOKEN: ${{ secrets.DATA_REPO_TOKEN }}
+
+      - name: Publish models.json to the `models` branch
+        run: node scripts/publish-models-json.js
+        env:
+          ANTHROPIC_ACCESS_TOKEN: ${{ steps.wif.outputs.access_token }}
+          GITHUB_TOKEN: ${{ github.token }}
