@@ -15,8 +15,8 @@ describe('postReportComment', () => {
     expect(url).toBe('https://api.github.com/repos/org/repo/issues/5/comments');
     expect(opts.headers.Authorization).toBe('Bearer t');
     const body = JSON.parse(opts.body).body;
-    expect(body.startsWith('<sub>the-intern</sub>')).toBe(true);
-    expect(body).toContain('\n@owner ');
+    expect(body.startsWith('@owner ')).toBe(true);
+    expect(body.trimEnd().endsWith('<!-- the-intern -->')).toBe(true);
     expect(body).toContain('### body text');
   });
 
@@ -31,7 +31,7 @@ describe('postReportComment', () => {
     expect(urls[1]).toBe('https://api.github.com/repos/TheDeepestSpace/the-intern/issues');
     expect(JSON.parse(fetchImpl.mock.calls[1][1].body).title).toBe(ISSUE_TITLE);
     expect(urls[2]).toBe('https://api.github.com/repos/TheDeepestSpace/the-intern/issues/9/comments');
-    expect(JSON.parse(fetchImpl.mock.calls[2][1].body).body).toMatch(/\n@TheDeepestSpace /);
+    expect(JSON.parse(fetchImpl.mock.calls[2][1].body).body).toMatch(/^@TheDeepestSpace /);
   });
 
   it('throws without a token or on API failure', async () => {
@@ -88,7 +88,7 @@ describe('reportToMarkdown', () => {
     const fetchImpl = vi.fn(async (url) => (url.includes('/comments') ? ok({}) : ok([{ number: 1, title: ISSUE_TITLE }])));
     await postReportComment({ subject: 'a @b', text }, { REPORT_TOKEN: 't', REPORT_MENTION: 'o' }, fetchImpl);
     const body = JSON.parse(fetchImpl.mock.calls[1][1].body).body;
-    expect(body.includes('\n\n@o **a @\u200bb**\n\n### ')).toBe(true);
+    expect(body.startsWith('@o **a @\u200bb**\n\n### ')).toBe(true);
     expect(body).not.toContain('```');
   });
 });

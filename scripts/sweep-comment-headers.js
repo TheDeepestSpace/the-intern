@@ -69,7 +69,7 @@ async function main(env = process.env) {
   try {
     await sweep({
       api, repo: env.TARGET_REPO, since: env.SWEEP_SINCE, bot: env.BOT_LOGIN || 'the-intern-bot[bot]',
-      meta: { backend: env.THE_INTERN_BACKEND, model: model === 'default' ? '' : model },
+      meta: { backend: env.THE_INTERN_BACKEND, model },
     });
   } catch (e) {
     console.log(`::warning::header sweep failed: ${e.message}`);

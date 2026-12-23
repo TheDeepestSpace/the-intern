@@ -12,28 +12,28 @@ const rw = (...a) => rewriteGhArgs(a, meta, io);
 
 describe('gh wrapper arg rewriting', () => {
   it('--body / -b / --body=', () => {
-    expect(rw('issue', 'comment', '1', '--body', 'hi')).toEqual(['issue', 'comment', '1', '--body', H + 'hi']);
-    expect(rw('pr', 'comment', '1', '-b', 'hi')).toEqual(['pr', 'comment', '1', '--body', H + 'hi']);
-    expect(rw('pr', 'review', '1', '--approve', '--body=hi')).toEqual(['pr', 'review', '1', '--approve', '--body', H + 'hi']);
+    expect(rw('issue', 'comment', '1', '--body', 'hi')).toEqual(['issue', 'comment', '1', '--body', 'hi' + H]);
+    expect(rw('pr', 'comment', '1', '-b', 'hi')).toEqual(['pr', 'comment', '1', '--body', 'hi' + H]);
+    expect(rw('pr', 'review', '1', '--approve', '--body=hi')).toEqual(['pr', 'review', '1', '--approve', '--body', 'hi' + H]);
   });
   it('--body-file and stdin become an inline body', () => {
-    expect(rw('pr', 'comment', '1', '--body-file', '/tmp/b.md')).toEqual(['pr', 'comment', '1', '--body', H + 'from file']);
-    expect(rw('issue', 'comment', '1', '-F', '-')).toEqual(['issue', 'comment', '1', '--body', H + 'from stdin']);
+    expect(rw('pr', 'comment', '1', '--body-file', '/tmp/b.md')).toEqual(['pr', 'comment', '1', '--body', 'from file' + H]);
+    expect(rw('issue', 'comment', '1', '-F', '-')).toEqual(['issue', 'comment', '1', '--body', 'from stdin' + H]);
   });
   it('gh api -f/-F body= on comment endpoints', () => {
     expect(rw('api', '-X', 'POST', 'repos/o/r/issues/1/comments', '-f', 'body=hi'))
-      .toEqual(['api', '-X', 'POST', 'repos/o/r/issues/1/comments', '-f', `body=${H}hi`]);
+      .toEqual(['api', '-X', 'POST', 'repos/o/r/issues/1/comments', '-f', `body=hi${H}`]);
     expect(rw('api', 'repos/o/r/pulls/1/comments/5/replies', '-F', 'body=@/tmp/b.md'))
-      .toEqual(['api', 'repos/o/r/pulls/1/comments/5/replies', '-f', `body=${H}from file`]);
+      .toEqual(['api', 'repos/o/r/pulls/1/comments/5/replies', '-f', `body=from file${H}`]);
     expect(rw('api', '--method', 'PATCH', 'repos/o/r/issues/comments/9', '--raw-field=body=x'))
-      .toEqual(['api', '--method', 'PATCH', 'repos/o/r/issues/comments/9', '-f', `body=${H}x`]);
+      .toEqual(['api', '--method', 'PATCH', 'repos/o/r/issues/comments/9', '-f', `body=x${H}`]);
     expect(rw('api', 'repos/o/r/pulls/1/reviews', '-f', 'event=COMMENT', '-f', 'body=r'))
-      .toEqual(['api', 'repos/o/r/pulls/1/reviews', '-f', 'event=COMMENT', '-f', `body=${H}r`]);
+      .toEqual(['api', 'repos/o/r/pulls/1/reviews', '-f', 'event=COMMENT', '-f', `body=r${H}`]);
   });
   it('gh api --input JSON', () => {
     const out = rw('api', 'repos/o/r/pulls/1/reviews', '--input', '/tmp/in.json');
     expect(out).toEqual(['api', 'repos/o/r/pulls/1/reviews', '--input', '/tmp/w1']);
-    expect(JSON.parse(written[0])).toEqual({ body: H + 'json body', event: 'COMMENT' });
+    expect(JSON.parse(written[0])).toEqual({ body: 'json body' + H, event: 'COMMENT' });
   });
   it('passes everything else through', () => {
     for (const a of [
@@ -74,13 +74,13 @@ describe('header sweep', () => {
     const { out, patches } = await run([mk(1)], [mk(2)]);
     expect(out.patched).toBe(2);
     expect(patches).toEqual([
-      ['PATCH', '/repos/o/r/issues/comments/1', { body: H + 'plain' }],
-      ['PATCH', '/repos/o/r/pulls/comments/2', { body: H + 'plain' }],
+      ['PATCH', '/repos/o/r/issues/comments/1', { body: 'plain' + H }],
+      ['PATCH', '/repos/o/r/pulls/comments/2', { body: 'plain' + H }],
     ]);
   });
   it('skips marked, old, non-App and trigger comments', async () => {
     const { patches } = await run([
-      mk(1, { body: H + 'x' }), mk(2, { created_at: '2025-12-31T00:00:00Z' }),
+      mk(1, { body: 'x' + H }), mk(2, { created_at: '2025-12-31T00:00:00Z' }),
       mk(3, { user: { login: 'human' } }), mk(4, { body: '@dependabot rebase' }),
     ]);
     expect(patches).toEqual([]);
