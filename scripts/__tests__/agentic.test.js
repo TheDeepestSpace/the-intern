@@ -292,9 +292,9 @@ describe('trigger matching and resolution', () => {
   });
 
   it('takes a schedule project override only from the listed projects', () => {
-    const byAlias = explain(spec, { kind: 'schedule', agent: 'security_researcher', project: 'calculator' });
-    expect(byAlias.access).toEqual([{ repo: 'TheDeepestSpace/calculator', scope: 'read' }]);
-    const byRepo = explain(spec, { kind: 'schedule', agent: 'security_researcher', project: 'TheDeepestSpace/calculator' });
+    const byAlias = explain(spec, { kind: 'schedule', agent: 'security_researcher', project: 'specage' });
+    expect(byAlias.access).toEqual([{ repo: 'TheDeepestSpace/specage', scope: 'read' }]);
+    const byRepo = explain(spec, { kind: 'schedule', agent: 'security_researcher', project: 'TheDeepestSpace/specage' });
     expect(byRepo.access).toEqual(byAlias.access);
     const bad = explain(spec, { kind: 'schedule', agent: 'security_researcher', project: 'TheDeepestSpace/the-intern-data' });
     expect(bad.matched).toBe(false);

@@ -17,6 +17,7 @@ const WORKFLOWS = {
   update_model_list: 'update-model-list.yml',
   usage_limit_poller: 'usage-limit-poller.yml',
   security_researcher: 'security-researcher.yml',
+  dead_code_hunter: 'dead-code-hunter.yml',
 };
 const { generateAll } = require('../generate-schedule-workflows');
 const spec = loadSpecFile();
