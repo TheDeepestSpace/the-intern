@@ -335,6 +335,13 @@ if (require.main === module) {
       if (process.argv.includes('--prune')) {
         await pruneRunLogs();
       } else {
+        // Claude transcripts first (issue #395) so any warning it prints
+        // lands in $LOG_FILE before saveRunLog snapshots it.
+        try {
+          await require('./manage-claude-log.js').saveClaudeLog({ info: infoFromEnv() });
+        } catch (err) {
+          console.warn(`::warning::Unexpected error saving Claude logs: ${redactSecrets(err instanceof Error ? err.message : String(err))}`);
+        }
         await saveRunLog({ logFile: process.env.LOG_FILE || undefined, info: infoFromEnv() });
       }
     } catch (err) {
@@ -347,6 +354,6 @@ if (require.main === module) {
 module.exports = {
   BRANCH_NAME, LOG_DIR, RETENTION_DAYS, MAX_LOG_BYTES,
   getLogPath, redactSecrets, buildHeader, isExpiredDir, saveRunLog, pruneRunLogs, infoFromEnv,
-  // Shared with save-agent-report.js (generic over the branch name).
-  runGit, resolveRemoteUrl, pushWithRetry, withWorktree, sanitizeSlug, formatDate,
+  // Shared with save-agent-report.js and manage-claude-log.js (generic over the branch name).
+  runGit, ensureSafeDirectory, resolveRemoteUrl, pushWithRetry, withWorktree, sanitizeSlug, formatDate,
 };

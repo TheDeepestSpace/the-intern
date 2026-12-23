@@ -48,6 +48,7 @@ describe.each([
   { file: 'specage.yml', job: 'handle', label: 'specage.yml handle job' },
   { file: 'telegram-session.yml', job: 'respond', label: 'telegram-session.yml respond job' },
   { file: 'security-researcher.yml', job: 'research', label: 'security-researcher.yml research job' },
+  { file: 'dead-code-hunter.yml', job: 'research', label: 'dead-code-hunter.yml research job' },
 ])('$label', ({ file, job }) => {
   const yamlText = readWorkflow(file);
   const jobBody = extractJobBody(yamlText, job);
@@ -127,6 +128,7 @@ describe.each([
   { file: 'telegram-session.yml', job: 'respond', stepName: 'Upload run log', gate: /\n {8}if: always\(\)\n/ },
   { file: 'nightly-crawl.yml', job: 'review', stepName: 'Upload run log', gate: /\n {8}if: always\(\)\n/ },
   { file: 'security-researcher.yml', job: 'research', stepName: 'Upload run log', gate: /\n {8}if: always\(\)\n/ },
+  { file: 'dead-code-hunter.yml', job: 'research', stepName: 'Upload run log', gate: /\n {8}if: always\(\)\n/ },
   {
     file: path.join('..', '..', 'scripts', 'templates', 'scheduled-llm-session.yml'),
     label: 'scripts/templates/scheduled-llm-session.yml',
