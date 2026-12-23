@@ -9,27 +9,27 @@ const rs = require('../lib/repo-schedules.js');
 const spec = loadSpecFile();
 const SCHEDULER = 'github-actions[bot]';
 const REPO = 'TheDeepestSpace/tbgwaf';
-const req = (over = {}) => ({ prompt: `${REPO}:.intern/prompts/gen.md@$default`, repo: REPO, repo_scope: 'read', timeout: '90m', ...over });
+const req = (over = {}) => ({ prompt: `${REPO}:.the-intern/prompts/gen.md@$default`, repo: REPO, repo_scope: 'read', timeout: '90m', ...over });
 const go = (over = {}, actor = SCHEDULER) => explain(spec, eventFromDispatch(actor, JSON.stringify(req(over))));
 
 describe('scheduler caller (agentic.yaml)', () => {
   it('runs a job: token only for the declaring repo, read by default, default-branch prompt, lowered timeout', () => {
     const r = go();
     expect(r).toMatchObject({ matched: true, repo: REPO, access: [{ repo: REPO, scope: 'read' }], timeout_seconds: 5400 });
-    expect(r.dispatch.prompt_source).toEqual({ repo: REPO, path: '.intern/prompts/gen.md', ref: '' });
+    expect(r.dispatch.prompt_source).toEqual({ repo: REPO, path: '.the-intern/prompts/gen.md', ref: '' });
     expect(r.secrets).toEqual([]);
   });
   it('grants read/write only when asked', () => {
     expect(go({ repo_scope: 'read/write' }).access).toEqual([{ repo: REPO, scope: 'read/write' }]);
   });
   it.each([
-    ['a prompt from another repo', { prompt: 'TheDeepestSpace/other:.intern/prompts/a.md@$default' }, /prompt source .* not allowed/],
-    ['a prompt outside .intern/prompts', { prompt: `${REPO}:README.md@$default` }, /prompt source .* not allowed/],
-    ['a named branch', { prompt: `${REPO}:.intern/prompts/a.md@feature` }, /prompt source .* not allowed/],
+    ['a prompt from another repo', { prompt: 'TheDeepestSpace/other:.the-intern/prompts/a.md@$default' }, /prompt source .* not allowed/],
+    ['a prompt outside .the-intern/prompts', { prompt: `${REPO}:README.md@$default` }, /prompt source .* not allowed/],
+    ['a named branch', { prompt: `${REPO}:.the-intern/prompts/a.md@feature` }, /prompt source .* not allowed/],
     ['extra repos', { access: [{ repo: 'TheDeepestSpace/the-intern', scope: 'read' }] }, /not allowed/],
     ['a callback', { callback: { repo: 'TheDeepestSpace/specage', workflow: 'callback.yml' } }, /callback .* not allowed/],
     ['an inline prompt', { prompt: 'do it' }, /inline prompts are not allowed/],
-    ['a foreign owner', { repo: 'evil/x', prompt: 'evil/x:.intern/prompts/a.md@$default' }, /not allowlisted/],
+    ['a foreign owner', { repo: 'evil/x', prompt: 'evil/x:.the-intern/prompts/a.md@$default' }, /not allowlisted/],
     ['a bad scope', { repo_scope: 'write' }, /repo_scope/],
     ['a bad timeout', { timeout: 'soon' }, /timeout/],
   ])('rejects %s', (_n, over, re) => {
@@ -69,7 +69,7 @@ describe('repo_schedules allowlist', () => {
 
 describe('collector', () => {
   const T = Date.parse('2026-01-02T03:20:00Z');
-  const FILE = `version: 1\njobs:\n  - name: gen\n    cron: '0 3 * * *'\n    prompt_file: .intern/prompts/gen.md\n    access: read/write\n    timeout: 2h\n`;
+  const FILE = `version: 1\njobs:\n  - name: gen\n    cron: '0 3 * * *'\n    prompt_file: .the-intern/prompts/gen.md\n    access: read/write\n    timeout: 2h\n`;
   const memStore = (init = {}) => {
     const s = { state: init, writes: 0 };
     s.readState = async () => s.state;
@@ -119,7 +119,7 @@ describe('collector', () => {
   it('builds a request the agentic.yaml scheduler entry accepts', () => {
     const plan = rs.planTick({ repos: [{ repo: REPO, defaultBranch: 'main', file: { text: FILE }, prs: [] }], now: T });
     const request = buildRequest(plan.dispatches[0]);
-    expect(request).toMatchObject({ repo_scope: 'read/write', timeout: '120m', prompt: `${REPO}:.intern/prompts/gen.md@$default` });
+    expect(request).toMatchObject({ repo_scope: 'read/write', timeout: '120m', prompt: `${REPO}:.the-intern/prompts/gen.md@$default` });
     expect(explain(spec, eventFromDispatch(SCHEDULER, JSON.stringify(request)))).toMatchObject({ matched: true, timeout_seconds: 7200 });
   });
 });

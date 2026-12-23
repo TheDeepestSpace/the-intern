@@ -11,14 +11,14 @@ pure), collector (`scripts/repo-schedules.js`), state branch I/O
 `github-actions[bot]` dispatch caller in `agentic.yaml`. Owner decisions on the
 original open questions are folded in below.
 
-## Schema: `.intern/schedules.yaml` (default branch only)
+## Schema: `.the-intern/schedules.yaml` (default branch only)
 
 ```yaml
 version: 1
 jobs:
   - name: daily-generator        # [a-z0-9_-], unique in the file
     cron: '0 3 * * *'            # 5-field UTC; must fire at most hourly
-    prompt_file: .intern/prompts/daily-generator.md   # path in this repo
+    prompt_file: .the-intern/prompts/daily-generator.md   # path in this repo
     # optional:
     backend: claude              # claude|codex|agy, default: the-intern default
     model: default
@@ -45,7 +45,7 @@ Per tick:
    owner/repo, no wildcards, default-deny; empty = nothing runs). Installing
    the app and adding a file is not enough. Archived repos are skipped.
 2. For each, with a read-only token scoped to that repo (contents + PRs), read
-   `.intern/schedules.yaml` **at the default branch head**. Absent = skip
+   `.the-intern/schedules.yaml` **at the default branch head**. Absent = skip
    silently. A repo that can't be read this tick keeps its state and is retried.
 3. `planTick()`: validate; compute due jobs; record the PR a previous run
    opened; apply skip-if-PR-open; apply the per-tick cap (default 5; the rest
@@ -91,14 +91,14 @@ branch starts `intern/<job>/` or carries label `intern-job:<job>`.
   Opting into write is a line in a file reviewed with the repo's own PRs.
 - The prompt is fetched from the default branch (`@$default`, pinned to a sha
   recorded in the run summary) via `fetch-prompt-file.js`, only from the target
-  repo's `.intern/prompts/*`.
+  repo's `.the-intern/prompts/*`.
 - Default branch only: a PR can't plant or alter a job until it is merged.
 - **Allowlist only**: `repo_schedules.repos` in `agentic.yaml` (owner-reviewed).
 - **Dispatch hop.** The collector fires `dispatcher.yml` with the workflow's
   `GITHUB_TOKEN`, so the actor is `github-actions[bot]`: that login is the
   `scheduler` caller in `dispatch.callers`. Limits: repos `TheDeepestSpace/*`;
   no extra access/callbacks/inline prompts; prompts only `{repo: $target,
-  paths: ['.intern/prompts/*'], refs: ['$default']}`. New validator support:
+  paths: ['.the-intern/prompts/*'], refs: ['$default']}`. New validator support:
   `$target` as a prompt repo (must equal the dispatch's `repo`), the `$default`
   ref (matches only a literal `$default` entry, never a glob), caller
   `target_scope` (ceiling for the target repo's scope) and request fields
@@ -128,18 +128,18 @@ session itself, though, should reuse `dispatcher.yml`'s `dispatch_agent` path
 
 ## Example (tbgwaf, doc only)
 
-`.intern/schedules.yaml`:
+`.the-intern/schedules.yaml`:
 ```yaml
 version: 1
 jobs:
   - name: urban-generator
     cron: '0 3 * * *'
-    prompt_file: .intern/prompts/urban-generator.md
+    prompt_file: .the-intern/prompts/urban-generator.md
     timeout: 120m
     access: read/write
 ```
-`.intern/prompts/urban-generator.md` (in tbgwaf) tells the agent to read
-`.intern/done.md` (types already built), skip the night if a PR labelled
+`.the-intern/prompts/urban-generator.md` (in tbgwaf) tells the agent to read
+`.the-intern/done.md` (types already built), skip the night if a PR labelled
 `intern-job:urban-generator` is open, otherwise pick a new type (skyscraper,
 school, parking lot, park...), research it, build a parameterised generator,
 wire it into the urban map generator, append the type to `done.md` in the same

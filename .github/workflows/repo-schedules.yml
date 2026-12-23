@@ -1,6 +1,6 @@
 name: repo schedules
 # Hourly collector for cross-repo scheduled jobs (docs/repo-schedules.md): reads
-# .intern/schedules.yaml from the repos listed in agentic.yaml
+# .the-intern/schedules.yaml from the repos listed in agentic.yaml
 # `repo_schedules.repos`, records state on the-intern-data's `repo-schedules`
 # orphan branch, and fires dispatcher.yml (dispatch_agent) once per due job.
 # Its own tick on purpose: the nightly crawl is daily and has its own budget.

@@ -5,7 +5,7 @@ const { parseCron, lastFireAt, parseSchedulesFile, planTick, minIntervalMinutes,
 
 const T = (s) => Date.parse(s);
 const file = (jobs) => `version: 1\njobs:\n${jobs}`;
-const JOB = `  - name: daily\n    cron: '0 3 * * *'\n    prompt_file: .intern/daily.md\n`;
+const JOB = `  - name: daily\n    cron: '0 3 * * *'\n    prompt_file: .the-intern/daily.md\n`;
 const pr = (o) => ({ number: 1, state: 'open', head: 'x', labels: [], createdAt: '2026-01-02T03:10:00Z', ...o });
 const repo = (text, extra = {}) => ({ repo: 'o/r', defaultBranch: 'main', file: { text }, prs: [], ...extra });
 
@@ -35,7 +35,7 @@ describe('parseSchedulesFile', () => {
     ['secrets key', JOB + '    secrets: [X]\n', /unknown key "secrets"/],
     ['repos key', JOB + '    repos: [a/b]\n', /unknown key "repos"/],
     ['too frequent', file(JOB.replace("'0 3 * * *'", "'*/5 * * * *'")), /at most hourly/],
-    ['path traversal', file(JOB.replace('.intern/daily.md', '../x.md')), /prompt_file/],
+    ['path traversal', file(JOB.replace('.the-intern/daily.md', '../x.md')), /prompt_file/],
     ['bad access', JOB + '    access: write\n', /access/],
     ['bad backend', JOB + '    backend: gpt\n', /backend/],
     ['timeout too big', JOB + '    timeout: 24h\n', /timeout/],
@@ -92,7 +92,7 @@ describe('planTick', () => {
   it('reports an invalid file and runs nothing from it', () => {
     const r = planTick({ repos: [repo('version: 1\njobs: nope')], now });
     expect(r.dispatches).toHaveLength(0);
-    expect(r.reports[0]).toMatch(/o\/r: invalid .intern\/schedules.yaml/);
+    expect(r.reports[0]).toMatch(/o\/r: invalid .the-intern\/schedules.yaml/);
   });
   it('ignores repos without a file', () => {
     expect(planTick({ repos: [{ repo: 'o/x', defaultBranch: 'main', file: { absent: true } }], now })).toMatchObject({ dispatches: [], reports: [] });

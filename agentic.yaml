@@ -51,15 +51,15 @@ dispatch:
     # is the `scheduler` caller. It can only reach repos in `repo_schedules.repos`
     # (the collector never fires anything else), may grant no extra repos or
     # callbacks, and may only run prompts from the target repo's own
-    # .intern/prompts/ on its default branch (`$default`; named refs are not listed).
+    # .the-intern/prompts/ on its default branch (`$default`; named refs are not listed).
     github-actions[bot]:
       repos: ['TheDeepestSpace/*']
       target_scope: read/write                  # ceiling; each job asks for read (default) or read/write
       access: []
       prompts:
-        - { repo: $target, paths: ['.intern/prompts/*'], refs: ['$default'] }
+        - { repo: $target, paths: ['.the-intern/prompts/*'], refs: ['$default'] }
       inline_prompt: false
-# Repos whose `.intern/schedules.yaml` the hourly collector may read and run
+# Repos whose `.the-intern/schedules.yaml` the hourly collector may read and run
 # (default-deny: installing the app and adding a file is not enough). Entries
 # are aliases from `repos` or owner/repo; no wildcards. Onboarding = a PR here.
 repo_schedules:

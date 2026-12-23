@@ -665,7 +665,7 @@ function validateDispatch(spec, errors) {
 }
 
 // --- repo_schedules: allowlist for cross-repo scheduled jobs ----------------
-// Repos whose `.intern/schedules.yaml` the hourly collector may read and run
+// Repos whose `.the-intern/schedules.yaml` the hourly collector may read and run
 // (docs/repo-schedules.md). Default-deny: installing the app and adding a file
 // is not enough. Entries are aliases or owner/repo; no wildcards.
 function validateRepoSchedules(spec, errors) {

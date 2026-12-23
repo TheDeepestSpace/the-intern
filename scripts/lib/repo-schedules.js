@@ -1,10 +1,10 @@
 'use strict';
 // Pure logic for cross-repo scheduled jobs (the-intern/docs/repo-schedules.md):
-// validate a repo's `.intern/schedules.yaml`, decide which jobs are due, and
+// validate a repo's `.the-intern/schedules.yaml`, decide which jobs are due, and
 // plan one collector tick. No I/O: the collector feeds it file text and state.
 const YAML = require('yaml');
 
-const SCHEDULES_PATH = '.intern/schedules.yaml';
+const SCHEDULES_PATH = '.the-intern/schedules.yaml';
 const BACKENDS = ['claude', 'codex', 'agy'];
 const NAME_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 const PROMPT_PATH_RE = /^(?!\/)(?!.*\.\.)[\w.\/-]+$/;

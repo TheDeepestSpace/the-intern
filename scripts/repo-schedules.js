@@ -1,6 +1,6 @@
 // Hourly collector for cross-repo scheduled jobs (docs/repo-schedules.md).
 // Per tick: for each repo in agentic.yaml `repo_schedules.repos` (default-deny),
-// read .intern/schedules.yaml at its default branch, plan which jobs are due
+// read .the-intern/schedules.yaml at its default branch, plan which jobs are due
 // (lib/repo-schedules.js, pure), persist job state to the orphan
 // `repo-schedules` branch of the-intern-data BEFORE dispatching (at-most-once),
 // then fire dispatcher.yml once per due job (dispatch_agent hop) and report
@@ -62,7 +62,7 @@ async function readRepo(repo, token, deps = {}) {
 }
 
 // The dispatch_agent request for one planned job. The prompt always comes from
-// the declaring repo's own .intern/prompts/ on its default branch ($default);
+// the declaring repo's own .the-intern/prompts/ on its default branch ($default);
 // agentic.yaml's caller entry refuses anything else.
 function buildRequest(d) {
   const req = {
