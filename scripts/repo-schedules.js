@@ -21,7 +21,6 @@ const { getInstallationToken, getPrivateKey } = require('./mint-installation-tok
 
 const API = 'https://api.github.com';
 const FETCH_TIMEOUT_MS = 30_000;
-const PR_WINDOW = 50; // most recent PRs fetched per repo for run-PR detection
 
 const headers = (token) => ({ Authorization: `Bearer ${token}`, Accept: 'application/vnd.github+json', 'User-Agent': 'the-intern-bot-repo-schedules' });
 
@@ -34,7 +33,7 @@ async function gh(token, url, { method = 'GET', body } = {}, fetchImpl = fetch) 
 }
 
 // Reads one allowlisted repo: default branch, schedules file at that branch's
-// head, and its recent PRs. Never throws: a failure becomes { file: { error } }
+// head. Never throws: a failure becomes { file: { error } }
 // so one broken repo cannot stop the tick.
 async function readRepo(repo, token, deps = {}) {
   const f = deps.fetchImpl || fetch;
@@ -42,22 +41,16 @@ async function readRepo(repo, token, deps = {}) {
     const info = await gh(token, `/repos/${repo}`, {}, f);
     if (!info.ok) throw new Error(`repo -> ${info.status}`);
     const meta = await info.json();
-    if (meta.archived || meta.disabled) return { repo, defaultBranch: meta.default_branch, file: { absent: true }, prs: [] };
+    if (meta.archived || meta.disabled) return { repo, defaultBranch: meta.default_branch, file: { absent: true } };
     const defaultBranch = meta.default_branch;
     const res = await gh(token, `/repos/${repo}/contents/${rs.SCHEDULES_PATH}?ref=${encodeURIComponent(defaultBranch)}`,
       {}, (u, o) => f(u, { ...o, headers: { ...o.headers, Accept: 'application/vnd.github.raw+json' } }));
-    if (res.status === 404 || res.status === 409) return { repo, defaultBranch, file: { absent: true }, prs: [] };
+    if (res.status === 404 || res.status === 409) return { repo, defaultBranch, file: { absent: true } };
     if (!res.ok) throw new Error(`${rs.SCHEDULES_PATH} -> ${res.status}`);
     const text = await res.text();
-    const pr = await gh(token, `/repos/${repo}/pulls?state=all&sort=created&direction=desc&per_page=${PR_WINDOW}`, {}, f);
-    if (!pr.ok) throw new Error(`pulls -> ${pr.status}`);
-    const prs = (await pr.json()).map((p) => ({
-      number: p.number, state: p.state === 'open' ? 'open' : 'closed', head: p.head?.ref || '',
-      labels: (p.labels || []).map((l) => l.name), createdAt: p.created_at,
-    }));
-    return { repo, defaultBranch, file: { text }, prs };
+    return { repo, defaultBranch, file: { text } };
   } catch (err) {
-    return { repo, defaultBranch: '', file: { error: err.message }, prs: [] };
+    return { repo, defaultBranch: '', file: { error: err.message } };
   }
 }
 
@@ -72,7 +65,6 @@ function buildRequest(d) {
     timeout: `${d.timeoutMinutes}m`,
     context: {
       source: 'repo-schedule', job: d.job, fire: new Date(d.fire).toISOString(),
-      branch_prefix: rs.branchPrefix(d.job), pr_label: rs.labelName(d.job),
     },
   };
   if (d.backend) req.backend = d.backend;
@@ -112,12 +104,12 @@ async function main(env = process.env, deps = {}) {
   for (const repo of allowed) {
     let token;
     try {
-      // Read-only, this repo only: contents + PRs.
+      // Read-only, this repo only: contents only.
       token = await (deps.mintToken || getInstallationToken)({
-        appId: env.APP_ID, privateKey, targetRepo: repo, permissions: { contents: 'read', pull_requests: 'read', metadata: 'read' },
+        appId: env.APP_ID, privateKey, targetRepo: repo, permissions: { contents: 'read', metadata: 'read' },
       });
     } catch (err) {
-      repos.push({ repo, defaultBranch: '', file: { error: `token: ${err.message}` }, prs: [] });
+      repos.push({ repo, defaultBranch: '', file: { error: `token: ${err.message}` } });
       continue;
     }
     repos.push(await readRepo(repo, token, deps));

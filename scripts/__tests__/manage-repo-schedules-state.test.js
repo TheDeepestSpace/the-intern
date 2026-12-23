@@ -70,14 +70,14 @@ describe('manage-repo-schedules-state', () => {
   });
 
   it('creates an orphan branch holding only the state file and round-trips', async () => {
-    const entry = { lastFire: NOW, firedAt: NOW, outcome: 'dispatched', pr: 12 };
+    const entry = { lastFire: NOW, firedAt: NOW, outcome: 'dispatched' };
     await updateState(() => ({ state: { 'o/r#job': entry } }));
     expect(BRANCH_NAME).toBe('repo-schedules');
     expect(sh(`git ls-tree -r --name-only ${BRANCH_NAME}`, dataRemoteDir)).toBe(FILE_NAME);
     expect(sh(`git rev-list --max-parents=0 ${BRANCH_NAME}`, dataRemoteDir)).toBe(sh(`git rev-parse ${BRANCH_NAME}~0`, dataRemoteDir));
     expect(await readState()).toEqual({ 'o/r#job': entry });
-    await updateState((s) => ({ state: { ...s, 'o/r#job': { ...s['o/r#job'], pr: null } }, seen: 1 }));
-    expect((await readState())['o/r#job'].pr).toBeNull();
+    await updateState((s) => ({ state: { ...s, 'o/r#job': { ...s['o/r#job'], outcome: 'missed' } }, seen: 1 }));
+    expect((await readState())['o/r#job'].outcome).toBe('missed');
   });
 
   it('refuses a corrupt state file instead of overwriting it', async () => {

@@ -98,7 +98,7 @@ describe('collector', () => {
     const r = await main({ ...env, APP_PRIVATE_KEY: 'x' }, deps(store, { fireDispatch, loadSpecFile: () => ({ repos: {}, repo_schedules: { repos: [REPO] } }) }));
     expect(r.dispatched).toEqual([`${REPO}#gen`]);
     expect(order).toEqual(['dispatch@writes=1']);
-    expect(store.state[`${REPO}#gen`]).toMatchObject({ outcome: 'dispatched', pr: null });
+    expect(store.state[`${REPO}#gen`]).toMatchObject({ outcome: 'dispatched' });
     // Second tick: slot already handled.
     fireDispatch.mockClear();
     await main(env, deps(store, { fireDispatch }));
@@ -117,7 +117,7 @@ describe('collector', () => {
     expect(store.state[`${REPO}#gen`].outcome).toBe('dispatch-failed');
   });
   it('builds a request the agentic.yaml scheduler entry accepts', () => {
-    const plan = rs.planTick({ repos: [{ repo: REPO, defaultBranch: 'main', file: { text: FILE }, prs: [] }], now: T });
+    const plan = rs.planTick({ repos: [{ repo: REPO, defaultBranch: 'main', file: { text: FILE } }], now: T });
     const request = buildRequest(plan.dispatches[0]);
     expect(request).toMatchObject({ repo_scope: 'read/write', timeout: '120m', prompt: `${REPO}:.the-intern/prompts/gen.md@$default` });
     expect(explain(spec, eventFromDispatch(SCHEDULER, JSON.stringify(request)))).toMatchObject({ matched: true, timeout_seconds: 7200 });

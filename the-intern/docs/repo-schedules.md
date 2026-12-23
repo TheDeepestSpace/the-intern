@@ -24,7 +24,6 @@ jobs:
     model: default
     timeout: 90m                 # default 60m, max 360m
     access: read                 # read (default) | read/write, see Security model
-    skip_if_pr_open: true        # default true
 ```
 
 Unknown keys are errors, so `secrets` and other repos can't be declared. At
@@ -44,11 +43,10 @@ Per tick:
 1. Take the allowlist `agentic.yaml` `repo_schedules.repos` (aliases or
    owner/repo, no wildcards, default-deny; empty = nothing runs). Installing
    the app and adding a file is not enough. Archived repos are skipped.
-2. For each, with a read-only token scoped to that repo (contents + PRs), read
+2. For each, with a read-only token scoped to that repo (contents only), read
    `.the-intern/schedules.yaml` **at the default branch head**. Absent = skip
    silently. A repo that can't be read this tick keeps its state and is retried.
-3. `planTick()`: validate; compute due jobs; record the PR a previous run
-   opened; apply skip-if-PR-open; apply the per-tick cap (default 5; the rest
+3. `planTick()`: validate; compute due jobs; apply the per-tick cap (default 5; the rest
    stay due and go next tick).
 4. Persist state, then dispatch each due job. Report problems via Telegram.
 
@@ -57,14 +55,10 @@ Per tick:
 Orphan branch `repo-schedules` of the-intern-data, one `repo-schedules.json`
 (same git-branch-as-datastore pattern as `pending-retries`; pushes retry on
 non-fast-forward):
-`{"o/r#job": {"lastFire": <cron fire ms>, "firedAt", "outcome", "pr"}, "_invalid": {"o/r": "<error set>"}}`
+`{"o/r#job": {"lastFire": <cron fire ms>, "firedAt", "outcome"}, "_invalid": {"o/r": "<error set>"}}`
 - `lastFire`: the schedule slot last handled. Due = latest cron fire time `> lastFire`,
   so a slot is never picked up twice. Several missed fires coalesce into one run.
-- `firedAt` / `outcome`: when, and `dispatched | skipped-open-pr | missed | dispatch-failed`.
-- `pr`: number of the PR the run opened. The agent is told the convention in
-  the dispatch context (branch prefix `intern/<job>/`, label `intern-job:<job>`);
-  on later ticks the collector looks at the repo's 50 most recent PRs for one
-  created after `firedAt` that matches, and records its number.
+- `firedAt` / `outcome`: when, and `dispatched | missed | dispatch-failed`.
 - A fire more than 6h late is recorded `missed` and reported, not run
   (no surprise catch-up after an outage).
 - State is written **before** dispatch (at-most-once: a crash between the two
@@ -73,12 +67,12 @@ non-fast-forward):
 - Job keys for repos/jobs no longer present (or off the allowlist) are pruned.
 - `_invalid` makes the invalid-file report fire once per distinct error set.
 
-### Skip-if-PR-open
+### PR-agnostic
 
-When `skip_if_pr_open` (default true) and the job's last recorded `pr` is still
-open, the slot is recorded `skipped-open-pr` and nothing is dispatched. Fallback
-(no recorded PR yet, or it fell out of the 50-PR window): any open PR whose head
-branch starts `intern/<job>/` or carries label `intern-job:<job>`.
+Scheduling, state and the dispatch context never look at pull requests: many
+jobs (reports, reviews) open none. The collector fires every due slot. A job
+that wants to avoid duplicate work (e.g. skip while its previous PR is open)
+says so in its own prompt.
 
 ## Security model
 
@@ -139,11 +133,11 @@ jobs:
     access: read/write
 ```
 `.the-intern/prompts/urban-generator.md` (in tbgwaf) tells the agent to read
-`.the-intern/done.md` (types already built), skip the night if a PR labelled
-`intern-job:urban-generator` is open, otherwise pick a new type (skyscraper,
+`.the-intern/done.md` (types already built), skip the night if its previous
+PR is still open (the prompt's own check), otherwise pick a new type (skyscraper,
 school, parking lot, park...), research it, build a parameterised generator,
 wire it into the urban map generator, append the type to `done.md` in the same
-PR, and open the PR with that label and branch prefix `intern/urban-generator/`.
+PR, and open the PR.
 The done-list lives in the repo (not the-intern state) so it is reviewed with
 the PR and stays the repo's concern.
 
@@ -153,8 +147,9 @@ the PR and stays the repo's concern.
 2. Allowlist only (`repo_schedules.repos`).
 3. Write scope per job (`access: read | read/write`, default `read`), token
    limited to the declaring repo either way.
-4. State on the `repo-schedules` orphan branch incl. PR number; skip-if-PR-open
-   uses the recorded PR, label/branch prefix as fallback.
+4. State on the `repo-schedules` orphan branch: per job `lastFire`, `firedAt`,
+   `outcome`. No PR association anywhere; duplicate-work avoidance is the
+   job prompt's business.
 5. Defaults kept: 5 jobs/tick, 10 jobs/file, at most hourly, 6h lateness
    cutoff, timeout <= 360m. Reporting is Telegram only.
 

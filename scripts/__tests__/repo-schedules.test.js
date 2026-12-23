@@ -6,8 +6,7 @@ const { parseCron, lastFireAt, parseSchedulesFile, planTick, minIntervalMinutes,
 const T = (s) => Date.parse(s);
 const file = (jobs) => `version: 1\njobs:\n${jobs}`;
 const JOB = `  - name: daily\n    cron: '0 3 * * *'\n    prompt_file: .the-intern/daily.md\n`;
-const pr = (o) => ({ number: 1, state: 'open', head: 'x', labels: [], createdAt: '2026-01-02T03:10:00Z', ...o });
-const repo = (text, extra = {}) => ({ repo: 'o/r', defaultBranch: 'main', file: { text }, prs: [], ...extra });
+const repo = (text, extra = {}) => ({ repo: 'o/r', defaultBranch: 'main', file: { text }, ...extra });
 
 describe('cron', () => {
   it('finds latest fire', () => {
@@ -29,7 +28,7 @@ describe('parseSchedulesFile', () => {
   it('accepts a valid file with defaults', () => {
     const r = parseSchedulesFile(file(JOB));
     expect(r.errors).toEqual([]);
-    expect(r.jobs[0]).toMatchObject({ name: 'daily', timeoutMinutes: 60, backend: null, access: 'read', skipIfPrOpen: true });
+    expect(r.jobs[0]).toMatchObject({ name: 'daily', timeoutMinutes: 60, backend: null, access: 'read' });
   });
   it.each([
     ['secrets key', JOB + '    secrets: [X]\n', /unknown key "secrets"/],
@@ -72,14 +71,15 @@ describe('planTick', () => {
     expect(r.state['o/r#daily'].outcome).toBe('missed');
     expect(r.reports[0]).toMatch(/missed/);
   });
-  it('skips when the previous job PR is open', () => {
-    const r = planTick({ repos: [repo(file(JOB), { prs: [pr({ number: 7, head: 'intern/daily/x' })] })], now });
-    expect(r.dispatches).toHaveLength(0);
-    expect(r.state['o/r#daily'].outcome).toBe('skipped-open-pr');
+  it('rejects the removed skip_if_pr_open key', () => {
+    expect(parseSchedulesFile(file(JOB + '    skip_if_pr_open: true\n')).errors.join()).toMatch(/unknown key "skip_if_pr_open"/);
   });
-  it('honours skip_if_pr_open: false', () => {
-    const r = planTick({ repos: [repo(file(JOB + '    skip_if_pr_open: false\n'), { prs: [pr({ number: 7, head: 'intern/daily/x' })] })], now });
-    expect(r.dispatches).toHaveLength(1);
+  it('is PR-agnostic: fires every due slot and records no PR', () => {
+    const a = planTick({ repos: [repo(file(JOB))], now });
+    expect(a.dispatches).toHaveLength(1);
+    expect(a.state['o/r#daily']).toEqual({ lastFire: expect.any(Number), firedAt: now, outcome: 'dispatched' });
+    const b = planTick({ repos: [repo(file(JOB))], state: a.state, now: now + 86400000 });
+    expect(b.dispatches).toHaveLength(1);
   });
   it('caps jobs per tick and leaves the rest due', () => {
     const repos = ['a', 'b', 'c'].map((n) => repo(file(JOB), { repo: `o/${n}` }));
@@ -101,28 +101,6 @@ describe('planTick', () => {
     const r = planTick({ repos: [repo(file(JOB + '    access: read/write\n'))], now });
     expect(r.dispatches[0].access).toBe('read/write');
     expect(planTick({ repos: [repo(file(JOB))], now }).dispatches[0].access).toBe('read');
-  });
-  it('records the PR a run opened, then skips while that PR is open', () => {
-    const a = planTick({ repos: [repo(file(JOB))], now });
-    const t2 = now + 3600000;
-    // The agent opened PR 9 (label convention) after the fire.
-    const found = pr({ number: 9, head: 'feature/other', labels: ['intern-job:daily'], createdAt: '2026-01-02T03:30:00Z' });
-    const b = planTick({ repos: [repo(file(JOB), { prs: [found] })], state: a.state, now: t2 });
-    expect(b.state['o/r#daily']).toMatchObject({ outcome: 'dispatched', pr: 9 });
-    // Next day: recorded PR is still open under an unrelated branch/label-less view -> skip via number.
-    const open = pr({ number: 9, head: 'whatever', labels: [] });
-    const c = planTick({ repos: [repo(file(JOB), { prs: [open] })], state: b.state, now: now + 86400000 });
-    expect(c.dispatches).toHaveLength(0);
-    expect(c.state['o/r#daily']).toMatchObject({ outcome: 'skipped-open-pr', pr: 9 });
-    // Merged: fires again.
-    const d = planTick({ repos: [repo(file(JOB), { prs: [{ ...open, state: 'closed' }] })], state: b.state, now: now + 86400000 });
-    expect(d.dispatches).toHaveLength(1);
-  });
-  it('ignores PRs created before the fire when recording', () => {
-    const a = planTick({ repos: [repo(file(JOB))], now });
-    const old = pr({ number: 3, head: 'intern/daily/old', createdAt: '2025-12-30T00:00:00Z', state: 'closed' });
-    const b = planTick({ repos: [repo(file(JOB), { prs: [old] })], state: a.state, now: now + 3600000 });
-    expect(b.state['o/r#daily'].pr).toBeNull();
   });
   it('reports an invalid file once per distinct error set', () => {
     const bad = repo('version: 1\njobs: nope');

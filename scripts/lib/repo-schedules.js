@@ -98,7 +98,7 @@ function parseSchedulesFile(text) {
     const w = `jobs[${i}]`;
     if (!j || typeof j !== 'object' || Array.isArray(j)) { errors.push(`${w}: must be a mapping`); return; }
     for (const k of Object.keys(j)) {
-      if (!['name', 'cron', 'prompt_file', 'backend', 'model', 'timeout', 'skip_if_pr_open', 'access'].includes(k)) errors.push(`${w}: unknown key "${k}" (secrets and other repos cannot be declared)`);
+      if (!['name', 'cron', 'prompt_file', 'backend', 'model', 'timeout', 'access'].includes(k)) errors.push(`${w}: unknown key "${k}" (secrets and other repos cannot be declared)`);
     }
     if (typeof j.name !== 'string' || !NAME_RE.test(j.name)) errors.push(`${w}.name: lowercase letters, digits, - or _`);
     else if (seen.has(j.name)) errors.push(`${w}.name: duplicate "${j.name}"`);
@@ -115,11 +115,10 @@ function parseSchedulesFile(text) {
       if (!timeout || timeout < 1 || timeout > MAX_TIMEOUT_MIN) { errors.push(`${w}.timeout: 1m..${MAX_TIMEOUT_MIN}m`); timeout = DEFAULT_TIMEOUT_MIN; }
     }
     if (j.access !== undefined && !ACCESS_LEVELS.includes(j.access)) errors.push(`${w}.access: one of ${ACCESS_LEVELS.join('|')}`);
-    if (j.skip_if_pr_open !== undefined && typeof j.skip_if_pr_open !== 'boolean') errors.push(`${w}.skip_if_pr_open: boolean`);
     jobs.push({
       name: j.name, cron: j.cron, promptFile: j.prompt_file,
       backend: j.backend || null, model: j.model || null,
-      timeoutMinutes: timeout, access: j.access || DEFAULT_ACCESS, skipIfPrOpen: j.skip_if_pr_open !== false,
+      timeoutMinutes: timeout, access: j.access || DEFAULT_ACCESS,
     });
   });
   return errors.length ? { jobs: [], errors } : { jobs, errors: [] };
@@ -128,10 +127,10 @@ function parseSchedulesFile(text) {
 const jobKey = (repo, name) => `${repo}#${name}`;
 const INVALID_KEY = '_invalid'; // { [repo]: error-set string }; job keys all contain '#', so no collision
 
-// state: { [jobKey]: { lastFire, firedAt, outcome, pr } } where lastFire is the
-// cron fire time (ms) already handled, firedAt when it was handled, outcome
-// what happened (dispatched | skipped-open-pr | missed | dispatch-failed) and
-// pr the number of the PR the run opened (null until found). A job is due when
+// state: { [jobKey]: { lastFire, firedAt, outcome } } where lastFire is the
+// cron fire time (ms) already handled, firedAt when it was handled and outcome
+// what happened (dispatched | missed | dispatch-failed). Scheduling is
+// PR-agnostic: nothing here looks at pull requests. A job is due when
 // its latest fire time is newer than lastFire. Several missed fires coalesce
 // into one run; a fire older than MAX_LATENESS_MS is recorded as missed.
 function dueDecision(job, entry, now) {
@@ -142,30 +141,7 @@ function dueDecision(job, entry, now) {
   return { action: 'run', fire };
 }
 
-// PR conventions the job's prompt is told to follow (fallback detection).
-const branchPrefix = (name) => `intern/${name}/`;
-const labelName = (name) => `intern-job:${name}`;
-const matchesJob = (pr, name) => String(pr.head || '').startsWith(branchPrefix(name)) || (pr.labels || []).includes(labelName(name));
-
-// The PR a run opened: newest PR created at/after the fire that matches the convention.
-function findRunPr(prs, name, sinceMs) {
-  const hits = (prs || []).filter((p) => matchesJob(p, name) && Date.parse(p.createdAt) >= sinceMs);
-  hits.sort((a, b) => b.number - a.number);
-  return hits.length ? hits[0].number : null;
-}
-
-// Open PR for this job: the recorded number first, else the branch/label fallback.
-function hasOpenPr(entry, prs, name) {
-  const list = prs || [];
-  if (entry && entry.pr) {
-    const rec = list.find((p) => p.number === entry.pr);
-    if (rec) return rec.state === 'open';
-    // Not in the recent window the collector fetched: it is old; the fallback decides.
-  }
-  return list.some((p) => p.state === 'open' && matchesJob(p, name));
-}
-
-// repos: [{ repo, defaultBranch, file: {text}|{absent:true}|{error}, prs: [{number, state, head, labels, createdAt}] }]
+// repos: [{ repo, defaultBranch, file: {text}|{absent:true}|{error} }]
 // (only allowlisted repos: agentic.yaml repo_schedules.repos). Returns
 // { dispatches, state, reports } — state is a new object; reports are
 // owner-facing strings (invalid files, cap hits, missed runs).
@@ -197,26 +173,15 @@ function planTick({ repos, state = {}, now = Date.now(), maxJobsPerTick = 5 }) {
     prune(r.repo, new Set(jobs.map((j) => jobKey(r.repo, j.name))));
     for (const job of jobs) {
       const key = jobKey(r.repo, job.name);
-      // Record the PR the last run opened, once it shows up.
-      const prev = next[key];
-      if (prev && prev.outcome === 'dispatched' && !prev.pr && prev.firedAt) {
-        const pr = findRunPr(r.prs, job.name, prev.firedAt);
-        if (pr) next[key] = { ...prev, pr };
-      }
       const d = dueDecision(job, state[key], now);
       if (d.action === 'none') continue;
-      const old = next[key];
       if (d.action === 'missed') {
-        next[key] = { lastFire: d.fire, firedAt: null, outcome: 'missed', pr: old?.pr ?? null };
+        next[key] = { lastFire: d.fire, firedAt: null, outcome: 'missed' };
         reports.push(`${key}: missed fire at ${new Date(d.fire).toISOString()} (older than ${MAX_LATENESS_MS / 3600000}h)`);
         continue;
       }
-      if (job.skipIfPrOpen && hasOpenPr(old, r.prs, job.name)) {
-        next[key] = { lastFire: d.fire, firedAt: null, outcome: 'skipped-open-pr', pr: old?.pr ?? null };
-        continue;
-      }
       if (dispatches.length >= maxJobsPerTick) { reports.push(`${key}: deferred, cap of ${maxJobsPerTick} jobs per tick reached`); continue; }
-      next[key] = { lastFire: d.fire, firedAt: now, outcome: 'dispatched', pr: null };
+      next[key] = { lastFire: d.fire, firedAt: now, outcome: 'dispatched' };
       dispatches.push({
         key, repo: r.repo, ref: r.defaultBranch, job: job.name, fire: d.fire,
         promptFile: job.promptFile, backend: job.backend, model: job.model,
@@ -236,5 +201,5 @@ function markDispatchFailed(state, key) {
 
 module.exports = {
   SCHEDULES_PATH, INVALID_KEY, parseCron, lastFireAt, minIntervalMinutes, parseSchedulesFile, dueDecision, planTick, jobKey,
-  markDispatchFailed, findRunPr, hasOpenPr, branchPrefix, labelName,
+  markDispatchFailed,
 };
