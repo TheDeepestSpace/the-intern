@@ -19,7 +19,7 @@ const SYSTEM_FIELDS = {
 // Non-LLM scheduled jobs a `schedule` agent may run (`job:`). The code behind
 // each name lives in scripts/; yaml only decides when, how long, under which
 // concurrency group and with which tunables.
-const JOBS = ['nightly-crawl', 'cleanup-data-branches', 'update-model-list', 'poll-pending-retries'];
+const JOBS = ['nightly-crawl', 'cleanup-data-branches', 'update-model-list', 'poll-pending-retries', 'repo-schedules'];
 const SCOPES = ['read', 'read/write'];
 // Access name meaning every repo the GitHub App is installed in.
 const ALL_REPOS = '*';
@@ -31,7 +31,7 @@ const AGENT_KEYS = ['trigger', 'access', 'prompt', 'prompt_file', 'prompt_append
   'effort', 'timeout', 'limits', 'actions', 'permissions', 'secrets', 'network', 'tools',
   'request', 'job', 'concurrency', 'settings'];
 const DEFAULT_KEYS = ['backend', 'model', 'effort', 'timeout', 'limits'];
-const TOP_KEYS = ['version', 'bot', 'defaults', 'repos', 'allowed_owners', 'prompt_repos', 'snippets', 'dispatch', 'relays', 'review', 'agents'];
+const TOP_KEYS = ['version', 'bot', 'defaults', 'repos', 'allowed_owners', 'prompt_repos', 'snippets', 'dispatch', 'repo_schedules', 'relays', 'review', 'agents'];
 const REPO_RE = /^[\w.-]+\/[\w.-]+$/;
 const VAR_RE = /\$([a-z_][a-z0-9_]*(?:\.[a-z_][a-z0-9_]*)*)/gi;
 const ONLY_VAR_RE = /^\$([a-z_][a-z0-9_]*(?:\.[a-z_][a-z0-9_]*)*)$/i;
@@ -602,15 +602,19 @@ function validateAction(where, a, spec, ctx, accessAliases, errors) {
 // repos it may grant the agent, the callbacks it may request and the prompt
 // sources (repo + path/ref globs) it may use. Anything not listed is rejected.
 const DISPATCH_KEYS = ['max_attempts', 'callers'];
-const CALLER_KEYS = ['repos', 'access', 'callbacks', 'prompts', 'inline_prompt'];
+const CALLER_KEYS = ['repos', 'access', 'callbacks', 'prompts', 'inline_prompt', 'target_scope'];
 const DISPATCH_REQUEST_KEYS = ['prompt', 'backend', 'model', 'effort', 'repo', 'issue', 'pr', 'access', 'callback',
-  'context', 'attempt', 'max_attempts'];
+  'context', 'attempt', 'max_attempts', 'repo_scope', 'timeout'];
 const REPO_PATTERN_RE = /^[\w.-]+\/(?:[\w.-]+|\*)$/;
 const WORKFLOW_RE = /^[\w.-]+\.ya?ml$/;
 const PROMPT_SOURCE_RE = /^([\w.-]+\/[\w.-]+):([^@\s]+)@(\S+)$/;
 const MAX_DISPATCH_ACCESS = 10;
 // In a caller's `access`, stands for the dispatch's own (already `repos`-checked) target repo.
 const TARGET_PLACEHOLDER = '$target';
+// In a prompt source `ref`: the prompt repo's default branch (resolved at fetch
+// time and pinned to a sha like any ref). Matches only a `$default` entry in the
+// caller's `refs`, never a glob, so `refs: ['*']` does not grant it.
+const DEFAULT_REF = '$default';
 const MAX_DISPATCH_PROMPT = 60000;
 const MAX_DISPATCH_CONTEXT = 8000;
 const DEFAULT_MAX_ATTEMPTS_CAP = 5;
@@ -654,12 +658,40 @@ function validateDispatch(spec, errors) {
       const w = `${where}.prompts[${i}]`;
       if (!isObj(pr)) { errors.push(`${w}: must be a map`); continue; }
       unknownKeys(pr, ['repo', 'paths', 'refs'], w, errors);
-      if (typeof pr.repo !== 'string' || !(pr.repo in spec.repos || REPO_RE.test(pr.repo))) errors.push(`${w}.repo: undefined repo alias '${pr.repo}'`);
+      if (pr.repo !== TARGET_PLACEHOLDER && (typeof pr.repo !== 'string' || !(pr.repo in spec.repos || REPO_RE.test(pr.repo)))) errors.push(`${w}.repo: undefined repo alias '${pr.repo}'`);
       globs(pr.paths, `${w}.paths`);
       globs(pr.refs, `${w}.refs`); // a ref is always required: prompts are pinned
     }
     if (c.inline_prompt !== undefined && typeof c.inline_prompt !== 'boolean') errors.push(`${where}.inline_prompt: must be a boolean`);
+    // Ceiling for the scope of the dispatch's own target repo (default read/write).
+    if (c.target_scope !== undefined && !SCOPES.includes(c.target_scope)) errors.push(`${where}.target_scope: must be one of ${SCOPES.join('|')}`);
   }
+}
+
+// --- repo_schedules: allowlist for cross-repo scheduled jobs ----------------
+// Repos whose `.the-intern/schedules.yaml` the hourly collector may read and run
+// (docs/repo-schedules.md). Default-deny: installing the app and adding a file
+// is not enough. Entries are aliases or owner/repo; no wildcards.
+function validateRepoSchedules(spec, errors) {
+  const rs = spec.repo_schedules;
+  if (!isObj(rs)) return errors.push('repo_schedules: must be a map');
+  unknownKeys(rs, ['repos'], 'repo_schedules', errors);
+  if (rs.repos === undefined) return;
+  if (!Array.isArray(rs.repos)) return errors.push('repo_schedules.repos: must be a list');
+  rs.repos.forEach((r, i) => {
+    if (typeof r !== 'string' || !(r in spec.repos || REPO_RE.test(r))) errors.push(`repo_schedules.repos[${i}]: undefined repo alias or owner/repo '${r}'`);
+    else if (!allowedOwners(spec).has(lc(String(spec.repos[r] || r).split('/')[0]))) errors.push(`repo_schedules.repos[${i}]: owner of '${r}' is not allowlisted`);
+  });
+}
+
+// Resolved owner/repo list the collector may read (aliases expanded, deduped).
+function repoScheduleRepos(spec) {
+  const out = [];
+  for (const r of ((spec.repo_schedules || {}).repos || [])) {
+    const full = spec.repos[r] || r;
+    if (!out.some(o => lc(o) === lc(full))) out.push(full);
+  }
+  return out;
 }
 
 // alias | owner/repo | owner/* against a concrete owner/repo.
@@ -776,13 +808,31 @@ function normalizeDispatch(spec, event) {
   if (m) {
     const [, srepo, spath, sref] = m;
     if (spath.startsWith('/') || spath.split('/').includes('..') || sref.includes('..')) return fail('prompt source path/ref is not a safe relative reference');
-    const ok = (c.prompts || []).some(g => repoPatternMatches(spec, g.repo, srepo)
-      && g.paths.some(p => globToRegExp(p).test(spath)) && g.refs.some(r => globToRegExp(r).test(sref)));
+    const isDefault = sref === DEFAULT_REF;
+    const ok = (c.prompts || []).some(g => (g.repo === TARGET_PLACEHOLDER ? !!repo && lc(repo) === lc(srepo) : repoPatternMatches(spec, g.repo, srepo))
+      && g.paths.some(p => globToRegExp(p).test(spath))
+      && (isDefault ? g.refs.includes(DEFAULT_REF) : g.refs.some(r => r !== DEFAULT_REF && globToRegExp(r).test(sref))));
     if (!ok) return fail(`prompt source ${srepo}:${spath}@${sref} is not allowed for caller '${caller}'`);
-    promptSource = { repo: srepo, path: spath, ref: sref };
+    // ref '' = the repo's default branch (fetch-prompt-file resolves and pins the sha).
+    promptSource = { repo: srepo, path: spath, ref: isDefault ? '' : sref };
   } else {
     if (c.inline_prompt !== true) return fail(`inline prompts are not allowed for caller '${caller}'`);
     inlinePrompt = rawPrompt;
+  }
+
+  // Scope of the target repo's token: `read` always allowed; `read/write` (the
+  // default) only up to the caller's `target_scope` ceiling.
+  let repoScope = 'read/write';
+  if (req.repo_scope !== undefined) {
+    if (!SCOPES.includes(req.repo_scope)) return fail(`repo_scope must be one of ${SCOPES.join('|')}`);
+    repoScope = req.repo_scope;
+  }
+  if (repoScope === 'read/write' && (c.target_scope || 'read/write') !== 'read/write') return fail(`caller '${caller}' may only grant ${c.target_scope} on its target repo`);
+  // Run timeout, only ever lowering the agent's own (resolveAgent takes the min).
+  let timeoutSeconds = null;
+  if (req.timeout !== undefined) {
+    timeoutSeconds = typeof req.timeout === 'string' ? parseDuration(req.timeout) : null;
+    if (timeoutSeconds === null || timeoutSeconds < 60) return fail(`invalid timeout '${req.timeout}'`);
   }
 
   const backend = req.backend ? String(req.backend).toLowerCase() : '';
@@ -791,7 +841,7 @@ function normalizeDispatch(spec, event) {
       repo, author: caller, issue_number: pr ?? issue ?? '', text: inlinePrompt ?? '',
       params: backend ? { backend } : {},
       dispatch: {
-        caller, repo, issue, pr, attempt, max_attempts: maxAttempts, model: req.model || '', effort: req.effort || '',
+        caller, repo, repo_scope: repoScope, timeout_seconds: timeoutSeconds, issue, pr, attempt, max_attempts: maxAttempts, model: req.model || '', effort: req.effort || '',
         backend, access: extra, callback, context: { ...context, attempt, max_attempts: maxAttempts },
         prompt_source: promptSource,
       },
@@ -836,6 +886,7 @@ function loadSpecObject(raw) {
     prompt_repos: raw.prompt_repos || [],
     snippets: raw.snippets || {},
     dispatch: raw.dispatch || {},
+    repo_schedules: raw.repo_schedules || {},
     relays: raw.relays || {},
     review: raw.review || {},
     agents: raw.agents || {},
@@ -867,6 +918,7 @@ function loadSpecObject(raw) {
     return { spec: null, errors };
   }
   validateDispatch(spec, errors);
+  validateRepoSchedules(spec, errors);
   for (const [name, agent] of Object.entries(spec.agents)) validateAgent(name, agent, spec, errors);
   if (!errors.length) checkAmbiguity(spec, errors);
   return { spec: errors.length ? null : spec, errors };
@@ -1259,7 +1311,7 @@ function resolveAgent(spec, name, match) {
     // The prompt source is fetched with its own read-only token, so it is not
     // listed here. A repo listed twice keeps the wider scope.
     const wanted = [
-      ...(dispatch.repo ? [{ repo: dispatch.repo, scope: 'read/write' }] : []),
+      ...(dispatch.repo ? [{ repo: dispatch.repo, scope: dispatch.repo_scope || 'read/write' }] : []),
       ...dispatch.access,
     ];
     for (const w of wanted) {
@@ -1293,7 +1345,7 @@ function resolveAgent(spec, name, match) {
     backend: dispatch?.backend || resolveSetting(pick('backend', 'claude'), ctx),
     model: dispatch?.model || resolveSetting(pick('model', 'default'), ctx),
     effort: dispatch?.effort || resolveSetting(pick('effort', 'default'), ctx),
-    timeout_seconds: parseDuration(pick('timeout', '360m')),
+    timeout_seconds: Math.min(parseDuration(pick('timeout', '360m')), dispatch?.timeout_seconds || Infinity),
     limits: { max_runs_per_hour: (agent.limits || d.limits || {}).max_runs_per_hour ?? null },
     access,
     permissions: agent.permissions || {},
@@ -1578,5 +1630,5 @@ function eventFromTelegram(message) {
 
 module.exports = {
   loadSpecObject, matchRelays, explainRelays, matchAgent, route, resolveAgent, resolveAction, explain, accessAllows, branchPattern,
-  parseDuration, eventFromWebhook, eventFromTelegram, eventFromSystem, eventFromDispatch, normalizeDispatch, systemActors, headBranchRoutes, headBranchMatches, botLogin, ALL_REPOS, JOBS,
+  parseDuration, eventFromWebhook, eventFromTelegram, eventFromSystem, eventFromDispatch, normalizeDispatch, systemActors, headBranchRoutes, headBranchMatches, botLogin, ALL_REPOS, JOBS, repoScheduleRepos,
 };
