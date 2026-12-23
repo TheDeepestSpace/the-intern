@@ -76,7 +76,12 @@ an honest "nothing found" — to the admin Telegram chat
 (`scripts/send-telegram.js`). Its token is minted with explicit read-only
 permissions, so the session cannot push, comment or open issues/PRs anywhere;
 Telegram is its only output channel, and the workflow fails (and pings) if no
-message was sent. Onboarding another project = adding its alias to `repos:`
+message was sent. It is limited to the-intern, specage and tbgwaf.
+
+`dead_code_hunter` (`dead-code-hunter.yml`, daily at 05:00 UTC) is the same
+shape: one stateless date-hash pick from the-intern/specage/tbgwaf, read-only
+token, and a Telegram-only report of verified unused code
+(`instructions/dead-code-hunter.md`). Onboarding another project = adding its alias to `repos:`
 and to the agent's `projects` list (the app must be installed on it).
 
 Workflow files for scheduled LLM agents are generated, not hand-written:
