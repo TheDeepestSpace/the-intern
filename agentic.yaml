@@ -52,6 +52,25 @@ dispatch:
       prompts:                                  # `repo:path@ref` sources; refs are always pinned (sha recorded)
         - { repo: specage, paths: ['prompts/*.md'], refs: ['main', 'v*'] }
       inline_prompt: false
+    # Cross-repo scheduled jobs (docs/repo-schedules.md). The hourly collector
+    # (.github/workflows/repo-schedules.yml) fires dispatcher.yml with the
+    # workflow's GITHUB_TOKEN, so the actor is github-actions[bot]; this entry
+    # is the `scheduler` caller. It can only reach repos in `repo_schedules.repos`
+    # (the collector never fires anything else), may grant no extra repos or
+    # callbacks, and may only run prompts from the target repo's own
+    # .the-intern/prompts/ on its default branch (`$default`; named refs are not listed).
+    github-actions[bot]:
+      repos: ['TheDeepestSpace/*']
+      target_scope: read/write                  # ceiling; each job asks for read (default) or read/write
+      access: []
+      prompts:
+        - { repo: $target, paths: ['.the-intern/prompts/*'], refs: ['$default'] }
+      inline_prompt: false
+# Repos whose `.the-intern/schedules.yaml` the hourly collector may read and run
+# (default-deny: installing the app and adding a file is not enough). Entries
+# are aliases from `repos` or owner/repo; no wildcards. Onboarding = a PR here.
+repo_schedules:
+  repos: []
 # Relays: a push to a data repo touching `paths` fires workflow_dispatch on a
 # workflow elsewhere (inputs: repo, sha, project = the branch's @project
 # capture); all per-entry logic lives in that workflow. `author` is the
@@ -395,6 +414,21 @@ agents:
       max_reviews: 20            # review agents per night; the rest wait (env MAX_REVIEWS overrides)
       mergeable_poll_attempts: 4
       mergeable_poll_delay_ms: 1500
+
+  # Hourly collector for cross-repo scheduled jobs (repo-schedules.yml, see
+  # the-intern/docs/repo-schedules.md). Reads `repo_schedules.repos` (above),
+  # keeps state on the-intern-data's `repo-schedules` branch and fires
+  # dispatcher.yml (the `github-actions[bot]` caller) per due job.
+  repo_schedules_collector:
+    trigger:
+      schedule: { cron: '7 * * * *' }
+    job: repo-schedules
+    timeout: 15m
+    concurrency: repo-schedules   # ticks write shared state; never overlap
+    secrets: [APP_ID, APP_PRIVATE_KEY, DATA_REPO_TOKEN, TG_BOT_TOKEN, TG_ADMIN_CHAT_ID]
+    permissions: { contents: read, actions: write }
+    settings:
+      max_jobs_per_tick: 5       # the rest stay due for the next tick (env MAX_JOBS_PER_TICK overrides)
 
   cleanup_data_branches:
     trigger:

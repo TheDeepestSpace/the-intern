@@ -758,6 +758,8 @@ jobs:
               "git rev-parse HEAD > /tmp/stop_hook_baseline_sha.txt 2>/dev/null || true",
               "git for-each-ref --format=\"%(objectname) %(refname)\" > /tmp/stop_hook_baseline_refs.txt 2>/dev/null || true",
               "date -u +%Y-%m-%dT%H:%M:%SZ > /tmp/stop_hook_session_start.txt 2>/dev/null || true",
+              // gh shim (scripts/gh-wrapper.js) stamps the backend/model header on agent comments.
+              "export PATH=/tmp/the-intern-gh/bin:$PATH",
               "PROMPT=\"$(cat /tmp/prompt.txt)\"",
               ...(modelSetupLine ? [modelSetupLine] : []),
               "set +e",
@@ -800,6 +802,13 @@ jobs:
           # past the kill/wait further down and leak the refresher process.
           trap '[ -n "$REFRESHER_PID" ] && { kill "$REFRESHER_PID" 2>/dev/null || true; wait "$REFRESHER_PID" 2>/dev/null || true; }' EXIT
 
+          # gh shim: every comment/review body the agent posts via gh gets the
+          # backend/model header; the "Stamp headers" step below sweeps up the rest.
+          export THE_INTERN_REAL_GH="$(command -v gh || true)"
+          export THE_INTERN_BACKEND="$BACKEND" THE_INTERN_MODEL="$MODEL"
+          date -u +%Y-%m-%dT%H:%M:%SZ > /tmp/the-intern-sweep-since.txt
+          node "$GITHUB_WORKSPACE/scripts/install-gh-wrapper.js" >/dev/null
+
           env -u TG_BOT_TOKEN -u TG_ADMIN_CHAT_ID -u DATA_REPO_TOKEN -u APP_ID -u APP_PRIVATE_KEY -u GH_TOKEN -u GITHUB_TOKEN su dev -c /tmp/run_as_dev.sh
 
           if [ -n "$REFRESHER_PID" ]; then
@@ -817,6 +826,36 @@ jobs:
           # and separately clears any queued retry (with a "resumed" ping) when this
           # run succeeded.
           RESULT_FILE=/tmp/result.json node "$GITHUB_WORKSPACE/scripts/handle-agent-outcome.js"
+
+      # Backstop for the gh shim: stamps the backend/model header onto any
+      # App-authored comment from this run that bypassed it (curl, MCP tools).
+      # Fresh token (the agent's may have expired); best-effort, never fails the job.
+      - name: Mint token for header sweep
+        id: sweep_token
+        if: always() && needs.detect-image.outputs.target_repo != '' && needs.detect-image.outputs.access != '[]'
+        continue-on-error: true
+        run: |
+          exec >> "$LOG_FILE" 2>&1
+          node scripts/mint-installation-token.js
+        env:
+          APP_ID: ${{ secrets.APP_ID }}
+          APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
+          INSTALLATION_ID: ${{ needs.detect-image.outputs.installation_id }}
+          TARGET_REPO: ${{ needs.detect-image.outputs.target_repo }}
+          ACCESS: ${{ needs.detect-image.outputs.access }}
+
+      - name: Stamp backend/model header on stragglers
+        if: always() && steps.sweep_token.outputs.token != ''
+        continue-on-error: true
+        run: |
+          exec >> "$LOG_FILE" 2>&1
+          [ -f /tmp/the-intern-sweep-since.txt ] || exit 0
+          SWEEP_SINCE="$(cat /tmp/the-intern-sweep-since.txt)" node scripts/sweep-comment-headers.js
+        env:
+          GH_TOKEN: ${{ steps.sweep_token.outputs.token }}
+          TARGET_REPO: ${{ needs.detect-image.outputs.target_repo }}
+          THE_INTERN_BACKEND: ${{ needs.detect-image.outputs.backend }}
+          THE_INTERN_MODEL: ${{ needs.detect-image.outputs.model }}
 
       # Actions the agent queued with emit-action.js (only agents that declare
       # `actions` in agentic.yaml have any). Each is validated against the
