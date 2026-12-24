@@ -54,7 +54,9 @@ jobs:
       model: ${{ steps.parse.outputs.model }}
       effort: ${{ steps.parse.outputs.effort }}
       timeout_minutes: ${{ steps.parse.outputs.timeout_minutes }}
-      access: ${{ steps.parse.outputs.access }}
+      access: ${{ steps.policy.outputs.access }}
+      taken_over: ${{ steps.policy.outputs.taken_over }}
+      policy_callbacks: ${{ steps.policy.outputs.policy_callbacks }}
       prompt_repo: ${{ steps.parse.outputs.prompt_repo }}
       prompt_ref: ${{ steps.parse.outputs.prompt_ref }}
       prompt_path: ${{ steps.parse.outputs.prompt_path }}
@@ -84,6 +86,25 @@ jobs:
           CLEAN_PROMPT_FILE: clean_prompt.txt
           AGENT_FILE: agent.json
 
+      # Policy providers (agentic.yaml `policy_providers`,
+      # the-intern/docs/policy-providers.md): resolves whether the target
+      # repo/PR is in an external provider's jurisdiction and, if so, adds its
+      # pinned policy prompts, context, callbacks and bounded access to
+      # agent.json. The `access` output (agent access + policy grants) is what
+      # every later token is minted from. No provider match = unchanged; a
+      # failed check of a `required` provider fails here (fail closed).
+      - name: Resolve policy providers
+        id: policy
+        run: node scripts/resolve-policies.js
+        env:
+          APP_ID: ${{ secrets.APP_ID }}
+          APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          TG_ADMIN_CHAT_ID: ${{ secrets.TG_ADMIN_CHAT_ID }}
+          AGENT_FILE: agent.json
+          POLICY_FILE: policy.json
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+
       # Carries the request text and the resolved agent across to the `handle`
       # job as files rather than step `env:` keys there (issue #226) — a
       # step-level `env:` mapping referencing this content gets auto-echoed by
@@ -97,6 +118,7 @@ jobs:
           path: |
             clean_prompt.txt
             agent.json
+            policy.json
           retention-days: 1
 
       - name: Fetch persisted backend
@@ -119,14 +141,14 @@ jobs:
 
       - name: Mint temporary token for image check
         id: temp_token
-        if: steps.parse.outputs.access != '[]'
+        if: steps.policy.outputs.access != '[]'
         run: node scripts/mint-installation-token.js
         env:
           APP_ID: ${{ secrets.APP_ID }}
           APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
           INSTALLATION_ID: ${{ steps.parse.outputs.installation_id }}
           TARGET_REPO: ${{ steps.parse.outputs.target_repo }}
-          ACCESS: ${{ steps.parse.outputs.access }}
+          ACCESS: ${{ steps.policy.outputs.access }}
 
       - name: Check for repo-specific devcontainer image on GHCR
         id: check
@@ -174,6 +196,8 @@ jobs:
 
   ensure-agent-overlay:
     needs: detect-image
+    # A policy provider that `takes_over` this event handles it itself.
+    if: needs.detect-image.outputs.taken_over != 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -292,6 +316,7 @@ jobs:
 
   handle:
     needs: [detect-image, ensure-agent-overlay]
+    if: needs.detect-image.outputs.taken_over != 'true'
     runs-on: ubuntu-latest
     # contents: write is no longer needed here — session summaries and
     # pending-retries both persist to the-intern-data via a static
@@ -566,6 +591,7 @@ jobs:
           AGENT_FILE=../agent.json \
           CLEAN_PROMPT_FILE=../clean_prompt.txt \
           PROMPT_FILE_TEXT=../prompt_file.txt \
+          POLICY_FILE=../policy.json POLICY_CACHE_OUT=/tmp/policy-cache.json \
           STYLE_FILE=../instructions/shared-style.md \
           PRIOR_SUMMARY_FILE=../prior_summary.txt \
           SCRIPTS_DIR="$GITHUB_WORKSPACE/scripts" \
@@ -962,14 +988,15 @@ jobs:
           # #124), same pattern as manage-summaries.js/manage-workspace-backup.js.
           DATA_REPO_TOKEN: ${{ secrets.DATA_REPO_TOKEN }}
 
-  # Fires the callback requested through dispatch_agent, whatever happened
+  # Fires the callback requested through dispatch_agent, and the callbacks of
+  # the policy provider whose jurisdiction the run was in, whatever happened
   # (success, failure, cancelled) so the caller's UI never stays "in progress".
   # The destination was allowlisted by resolve-agent.js; the payload is only a
   # hint, receivers re-read GitHub state. Dispatched by the app, so it never
   # re-triggers the-intern (loop avoidance).
   callback:
     needs: [detect-image, ensure-agent-overlay, handle]
-    if: always() && needs.detect-image.outputs.callback_repo != ''
+    if: always() && (needs.detect-image.outputs.callback_repo != '' || needs.detect-image.outputs.policy_callbacks == 'true')
     runs-on: ubuntu-latest
     permissions:
       contents: read

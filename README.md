@@ -184,6 +184,24 @@ receivers must re-read GitHub state. Details live in the PR and the run.
 `specage=true` and the comment-time specage data grant were removed in favour
 of this (callers pass `access` instead). Comment dispatch is unchanged.
 
+### Policy providers: external jurisdiction + policies
+
+Top-level `policy_providers:` registers external systems that own some
+repos/PRs (keyed by name: `identity`, `targets`, `jurisdiction`, `policies`,
+`callbacks`, optional `required` / `takes_over`). For every comment,
+ci_failure, merge_conflict, review or dispatch run,
+`scripts/resolve-policies.js` checks the target against each provider's pinned
+jurisdiction index (a provider-owned file) before the prompt is assembled. On a
+match it appends the provider's pinned policy prompts and opaque context,
+grants extra access only within `policies.access`, and fires the provider's
+callbacks (`run_completed`, `pr_pushed`, `ci_failed`, `merge_conflict`) after
+the run. With no match, behaviour is unchanged. A failed check of a `required`
+provider skips the run (Telegram ping); otherwise the run goes on without its
+policies and Telegram is told. Agents check branches/PRs they create mid-run
+with `node scripts/policy-check.js <repo> [<pr>|<branch>]`. Full schema, index
+format, callback payload and the specage migration plan:
+[the-intern/docs/policy-providers.md](the-intern/docs/policy-providers.md).
+
 ### Relays: data-repo pushes -> a workflow elsewhere
 
 Top-level `relays:` maps a push (repo, `branch` pattern with `@project` capture, `paths` globs, trusted `author`) to a `workflow_dispatch` on a workflow in another repo, with inputs `repo`, `sha`, `project`. The worker only relays (deduped per relay+repo+sha); all per-entry logic lives in that workflow. Loop avoidance: `author` plus `ignore_message_prefix` for pushes that only mark entries fired. The app needs `actions: write` on the workflow's repo.

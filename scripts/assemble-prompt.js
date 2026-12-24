@@ -13,7 +13,8 @@ const path = require('path');
 // Env: AGENT_FILE, CLEAN_PROMPT_FILE, PROMPT_FILE_TEXT (fetched prompt_file,
 // when the agent has one), STYLE_FILE, PRIOR_SUMMARY_FILE, WORKSPACE_RESTORED,
 // AGENT_ACTIONS_FILE, SCRIPTS_DIR, OUT_FILE (/tmp/prompt.txt), MODEL_OUT_FILE
-// (/tmp/model.txt), MODEL.
+// (/tmp/model.txt), MODEL, POLICY_FILE (resolve-policies.js cache, optional),
+// POLICY_CACHE_OUT (/tmp/policy-cache.json, read by policy-check.js).
 const readOr = (file, fallback = '') => {
   if (!file) return fallback;
   try {
@@ -70,6 +71,37 @@ function specageBlock(agent) {
   return out;
 }
 
+const readJson = (file) => {
+  const text = readOr(file, '');
+  return text.trim() ? JSON.parse(text) : null;
+};
+
+// Policy providers (agentic.yaml `policy_providers`, resolved by
+// resolve-policies.js): when the target is in a provider's jurisdiction, its
+// pinned policy prompts and opaque context. Placed after shared-style.md so
+// the provider's rules take precedence over the generic style rules; they can
+// never widen access (the token is already minted from the bounded list).
+function policyBlock(agent, cache) {
+  const pol = agent.policy;
+  if (!pol) return '';
+  const ix = (cache?.providers || []).find((p) => p.provider === pol.provider);
+  const texts = (ix?.prompts || []).map((p) => p.text.trim()).filter(Boolean);
+  const where = `${pol.repo}${pol.pr ? `#${pol.pr}` : ''}${pol.branch ? ` (branch ${pol.branch})` : ''}`;
+  const lines = [
+    `Policy provider override (takes precedence over the style rules above, but never widens your access): ${where} is under the jurisdiction of policy provider '${pol.provider}' (${pol.identity}). Follow its policies below for all work on it.`,
+    `Provider context (opaque JSON from the provider's jurisdiction check): ${JSON.stringify(pol.context || {})}`,
+  ];
+  if (texts.length) lines.push('', ...texts.flatMap((t) => [t, '']));
+  return `${lines.join('\n').trimEnd()}\n\n`;
+}
+
+// Mid-run check for branches/PRs the agent creates itself.
+function policyCheckBlock(cache, env) {
+  if (!cache || !(cache.providers || []).length) return '';
+  const scriptsDir = env.SCRIPTS_DIR || path.join(__dirname);
+  return `Policy check: before you push to or open a PR from a branch other than this run's target (another repo, or a new branch), run \`node ${path.join(scriptsDir, 'policy-check.js')} <owner/repo> [<pr number>|<branch>]\`. Exit 0 = in a policy provider's jurisdiction: follow the policies it prints for that work. Exit 1 = not in any jurisdiction. Exit 2 = unknown (check failed): do not push there; say so in your comment.\n\n`;
+}
+
 function actionsBlock(agent, env) {
   const actions = agent.actions || [];
   if (!actions.length) return '';
@@ -117,6 +149,9 @@ function assemble(env = process.env) {
   prompt += actionsBlock(agent, env);
   if (style.trim()) prompt += `${style}\n\n`;
   prompt += specageBlock(agent);
+  const policyCache = readJson(env.POLICY_FILE);
+  prompt += policyBlock(agent, policyCache);
+  prompt += policyCheckBlock(policyCache, env);
   if (prior.trim()) prompt += `Previous work summary on this issue/PR:\n${prior}\n\n`;
   let body = request;
   if (agent.dispatch?.prompt_source) {
@@ -127,6 +162,13 @@ function assemble(env = process.env) {
   prompt += `New request:\n${body}`;
 
   fs.writeFileSync(env.OUT_FILE || '/tmp/prompt.txt', prompt);
+  if (policyCache && env.POLICY_CACHE_OUT) fs.writeFileSync(env.POLICY_CACHE_OUT, JSON.stringify(policyCache));
+  // Provenance for the (private) run log: which pinned provider files this run used.
+  if (agent.policy) {
+    const pol = agent.policy;
+    const f = (x) => `${x.repo}:${x.path}@${x.ref} (${x.sha})`;
+    console.log(`Policy provider '${pol.provider}': jurisdiction ${f(pol.jurisdiction)}; prompts ${(pol.prompts || []).map(f).join(', ') || 'none'}; access granted ${JSON.stringify(pol.access_granted || [])}, refused ${JSON.stringify(pol.access_refused || [])}; context ${JSON.stringify(pol.context || {})}`);
+  }
   // Raw MODEL value, written here (trusted root context, before run_as_dev.sh
   // is generated) so the generated script can read it into a shell variable
   // rather than the value ever being interpolated directly into a command
@@ -144,4 +186,4 @@ if (require.main === module) {
   }
 }
 
-module.exports = { assemble, specageBlock, accessLine, dispatchBlock, actionsBlock };
+module.exports = { assemble, specageBlock, accessLine, dispatchBlock, actionsBlock, policyBlock, policyCheckBlock };
