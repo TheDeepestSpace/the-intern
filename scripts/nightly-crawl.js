@@ -306,7 +306,11 @@ async function nudgeStalePrs(pool, { dryRun, now }, deps) {
       const detail = await getPrDetail(token, repo, pr.number, deps);
       const sha = detail.head?.sha;
       const inputs = sha ? await fetchCiInputs(token, repo, sha, deps) : {};
-      const ci = { green: sha ? store.isCiGreen(inputs) : false, failing: sha ? store.classifyCiFailures(inputs).failing : [] };
+      const ci = {
+        green: sha ? store.isCiGreen(inputs).green : false,
+        none: sha ? store.hasNoCi(inputs) : true,
+        failing: sha ? store.classifyCiFailures(inputs).failing : [],
+      };
       const [owner, name] = repo.split('/');
       const gql = await ghJson(token, '/graphql', {
         method: 'POST',
@@ -455,10 +459,11 @@ async function plan(env = process.env, deps = {}) {
             needsReview: store.needsReview(state.dependabot[key], diffHash),
           };
           planOut.dependabot.push(candidate);
-          const maint = await maintainDependabotPr({ token, repo, detail, key, state, dryRun, now }, d);
+          const maint = await maintainDependabotPr({ token, repo, detail, key, state, dryRun, now, triggerCache }, d);
           actionMutations.push(...maint.mutations);
           if (maint.rebase) planOut.rebases.push(maint.rebase);
           if (maint.ciFix) planOut.ciFailures.push(maint.ciFix);
+          if (maint.ciRetrigger) planOut.ciRetriggers.push(maint.ciRetrigger);
           console.log(`${key}: dependabot ${candidate.classification} update (${parsed.package}) — ${candidate.needsReview ? 'needs review' : 'verdict cached'}.`);
         }
       } catch (err) {
@@ -635,8 +640,8 @@ async function fetchCi(token, repo, sha, deps) {
  * failure on the head. Returns the actions taken plus state mutations; the
  * caller persists them. Rerunnable/infra failures are left alone.
  */
-async function maintainDependabotPr({ token, repo, detail, key, state, dryRun, now }, deps) {
-  const out = { rebase: null, ciFix: null, mutations: [] };
+async function maintainDependabotPr({ token, repo, detail, key, state, dryRun, now, triggerCache = new Map() }, deps) {
+  const out = { rebase: null, ciFix: null, ciRetrigger: null, mutations: [] };
   const action = state.depActions?.[key] || {};
   if (store.needsRebase(detail)) {
     const decision = store.shouldRequestRebase({ action, now });
@@ -656,6 +661,14 @@ async function maintainDependabotPr({ token, repo, detail, key, state, dryRun, n
 
   const sha = detail.head?.sha;
   const inputs = await fetchCiInputs(token, repo, sha, deps);
+  if (store.hasNoCi(inputs)) {
+    const missing = await handleMissingCi({ token, repo, detail, key, state, dryRun, triggerCache }, deps);
+    if (missing) {
+      out.ciRetrigger = missing;
+      if (missing.action === 'retrigger' && !dryRun) out.mutations.push((s) => store.markCiRetriggered(s, key, sha, now));
+      return out;
+    }
+  }
   const { failing, rerunnable } = store.classifyCiFailures(inputs);
   if (failing.length === 0) {
     if (rerunnable.length > 0) console.log(`${key}: only rerunnable/infra failures (${rerunnable.join(', ')}); not dispatching.`);
