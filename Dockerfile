@@ -93,7 +93,7 @@ USER dev
 # instructions/config and helper scripts, serving the persistent session
 # protocol by default (the-intern/docs/session-protocol.md). Mount a volume at
 # /state for persistent memory and backend credentials.
-FROM docker.io/golang:1.23.4-bookworm AS the-intern-build
+FROM docker.io/golang:1.27.5-bookworm AS the-intern-build
 WORKDIR /src
 COPY the-intern/ ./
 ARG THE_INTERN_VERSION=dev
