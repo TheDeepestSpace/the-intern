@@ -1,6 +1,6 @@
 # GENERATED FILE — DO NOT EDIT.
 # Source: agentic.yaml agent `dead_code_hunter` + scripts/templates/scheduled-llm-session.yml
-# Regenerate with: node scripts/generate-schedule-workflows.js
+# Regenerate with: npm run generate
 
 name: dead code hunter
 
@@ -11,7 +11,7 @@ name: dead code hunter
 # issues/PRs.
 on:
   schedule:
-    - cron: '0 5 * * *'
+    - cron: '0 5 * * 1'
   workflow_dispatch:
     inputs:
       project:
@@ -79,9 +79,9 @@ jobs:
     # No eligible project (every candidate repo is empty): nothing to do.
     if: needs.resolve.outputs.no_project != 'true'
     runs-on: ubuntu-latest
-    # The agent's `timeout` from agentic.yaml (literal — GitHub Actions can't
-    # take it from an expression at job level for a scheduled run; the
-    # schedule-sync test keeps it honest).
+    # The agent's `timeout` from agentic.yaml (rendered as a literal —
+    # GitHub Actions can't take it from an expression at job level for a
+    # scheduled run).
     timeout-minutes: 90
     concurrency:
       group: dead-code-hunter

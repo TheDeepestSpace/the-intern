@@ -524,3 +524,42 @@ ${extra}`;
     expect(e.join('\n')).toMatch(/save_report: only valid on a scheduled LLM agent/);
   });
 });
+
+describe('auto-reviewer config and routing', () => {
+  const spec = loadSpec(rootText).spec;
+  const ev = (o = {}) => ({ kind: 'comment', repo: 'TheDeepestSpace/the-intern', author: 'TheDeepestSpace', on: 'pr', issue_number: 3, body: '@the-intern-bot review', implicit: false, head_ref: 'feat/x', review_state: '', ...o });
+
+  it('an explicit `@bot review` from the owner routes to reviewer_manual, not the catch-all', () => {
+    expect(route(spec, ev()).name).toBe('reviewer_manual');
+    expect(route(spec, ev({ body: '@the-intern-bot review backend=claude' })).match.values.params).toEqual({ backend: 'claude' });
+  });
+  it('other mentions, and `review` from anyone else, still go to default', () => {
+    expect(route(spec, ev({ body: '@the-intern-bot please review this' })).name).toBe('default');
+    expect(route(spec, ev({ author: 'mallory' })).name).toBe('default');
+  });
+  it('reviewers get read access and the review token permissions only', () => {
+    for (const name of ['reviewer', 'reviewer_manual']) {
+      const a = spec.agents[name];
+      expect(a.access.repos.every((r) => r.scope === 'read')).toBe(true);
+      expect(a.permissions).toEqual({ contents: 'read', pull_requests: 'write', issues: 'write', checks: 'write' });
+    }
+  });
+  it('configures the other-backend mapping, round limit and covered repos', () => {
+    expect(spec.review.max_rounds).toBe(3);
+    expect(spec.review.reviewers.claude.backend).toBe('codex');
+    expect(spec.review.reviewers.codex.backend).toBe('claude');
+  });
+  it('validates the review block', () => {
+    const bad = (review) => loadSpec(`${BASE}  a:\n    trigger: { manual: { parameters: {} } }\n    prompt: x\n`.replace('agents:\n', `review: ${JSON.stringify(review)}\nagents:\n`)).errors;
+    expect(bad({ max_rounds: 0 })).toContain('review.max_rounds: integer 1-10');
+    expect(bad({ repos: ['nope'] })).toContain("review.repos: undefined repo alias 'nope'");
+    expect(bad({ reviewers: { claude: { backend: 'gpt' } } }).join()).toContain('review.reviewers.claude.backend');
+    expect(bad({ reviewers: { bogus: { backend: 'codex' } } }).join()).toContain('author backend');
+    expect(bad({ nope: 1 }).join()).toContain('nope');
+    expect(bad({ max_rounds: 2, repos: ['proj'], reviewers: { claude: { backend: 'codex', model: 'gpt-5' } } })).toEqual([]);
+  });
+  it('rejects contents:write permissions on a read-only access list', () => {
+    const e = errs(`  a:\n    trigger: { manual: { parameters: {} } }\n    access: { repos: [{ name: proj, scope: read }] }\n    permissions: { contents: write }\n    prompt: x\n`);
+    expect(e.join()).toContain('contradicts a read-only access list');
+  });
+});

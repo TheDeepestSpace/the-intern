@@ -1,5 +1,8 @@
 {
   "scripts": {
+    "generate": "node scripts/validate-agentic.js && node scripts/generate-schedule-workflows.js",
+    "generate:check": "node scripts/validate-agentic.js && node scripts/generate-schedule-workflows.js --check",
+    "agentic": "npm run generate && node scripts/bundle-agentic.js",
     "pretest": "node scripts/bundle-agentic.js",
     "test": "vitest run"
   },

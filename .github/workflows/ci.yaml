@@ -91,8 +91,11 @@ jobs:
       - name: Install dependencies
         run: npm install
 
-      - name: Validate agentic.yaml
-        run: node scripts/validate-agentic.js
+      # Validates agentic.yaml, then fails on any stale / hand-edited
+      # generated schedule workflow or any schedule workflow that isn't
+      # generated (fix: npm run generate).
+      - name: Validate agentic.yaml and generated schedule workflows
+        run: npm run generate:check
 
       - name: Run tests
         run: npm test

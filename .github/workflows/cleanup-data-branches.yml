@@ -1,3 +1,7 @@
+# GENERATED FILE — DO NOT EDIT.
+# Source: agentic.yaml agent `cleanup_data_branches` + scripts/templates/jobs/cleanup-data-branches.yml
+# Regenerate with: npm run generate
+
 name: cleanup the-intern-data branches
 
 on:
@@ -38,14 +42,5 @@ jobs:
         if: ${{ !cancelled() }}
         continue-on-error: true
         run: node scripts/manage-run-log.js --prune
-        env:
-          DATA_REPO_TOKEN: ${{ secrets.DATA_REPO_TOKEN }}
-
-      # Daily retention for claude-logs (issue #395): drops day directories
-      # older than 14 days and squashes the branch.
-      - name: Prune old Claude transcripts on the-intern-data
-        if: ${{ !cancelled() }}
-        continue-on-error: true
-        run: node scripts/manage-claude-log.js --prune
         env:
           DATA_REPO_TOKEN: ${{ secrets.DATA_REPO_TOKEN }}

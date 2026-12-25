@@ -75,9 +75,9 @@ jobs:
     # No eligible project (every candidate repo is empty): nothing to do.
     if: needs.resolve.outputs.no_project != 'true'
     runs-on: ubuntu-latest
-    # The agent's `timeout` from agentic.yaml (literal — GitHub Actions can't
-    # take it from an expression at job level for a scheduled run; the
-    # schedule-sync test keeps it honest).
+    # The agent's `timeout` from agentic.yaml (rendered as a literal —
+    # GitHub Actions can't take it from an expression at job level for a
+    # scheduled run).
     timeout-minutes: __TIMEOUT_MINUTES__
     concurrency:
       group: __CONCURRENCY__

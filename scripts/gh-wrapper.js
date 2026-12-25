@@ -14,7 +14,7 @@ const { rewriteGhArgs } = require('./lib/gh-header.js');
 
 function metaFromEnv(env) {
   const model = String(env.THE_INTERN_MODEL || '').trim();
-  return { backend: env.THE_INTERN_BACKEND, model: model === 'default' ? '' : model };
+  return { backend: env.THE_INTERN_BACKEND, model };
 }
 
 function main() {
