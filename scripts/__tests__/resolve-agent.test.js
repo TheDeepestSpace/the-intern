@@ -379,3 +379,21 @@ describe('secrets= comment param (issue #345)', () => {
     expect(outputs.secrets_denied).not.toBe('');
   });
 });
+
+describe('reviewer agents', () => {
+  it('a manual reviewer dispatch resolves read-only access, explicit permissions and the review flag', () => {
+    const { outputs, agent } = run('workflow_dispatch', {}, {
+      INPUT_AGENT: 'reviewer', INPUT_PARAMETERS: JSON.stringify({ repo: INTERN, pr_number: 12, author_backend: 'claude' }),
+    });
+    expect(outputs.is_review).toBe('true');
+    expect(JSON.parse(outputs.access)).toEqual([{ repo: INTERN, scope: 'read' }]);
+    expect(JSON.parse(outputs.permissions)).toEqual({ metadata: 'read', contents: 'read', pull_requests: 'write', issues: 'write', checks: 'write' });
+    expect(outputs.issue_number).toBe('12');
+    expect(agent.params.author_backend).toBe('claude');
+  });
+  it('ordinary agents carry no explicit permissions and are not reviews', () => {
+    const { outputs } = run('workflow_dispatch', {}, { INPUT_TARGET_REPO: INTERN, INPUT_PR_NUMBER: '3', INPUT_COMMENT_BODY: '@the-intern-bot hi' });
+    expect(outputs.is_review).toBe('false');
+    expect(outputs.permissions).toBe('');
+  });
+});

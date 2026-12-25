@@ -1,0 +1,42 @@
+name: cleanup the-intern-data branches
+
+on:
+  schedule:
+    # Offset from ci.yaml's '0 6 * * *' so the two nightly jobs don't collide
+    # on the same runner pool.
+    - cron: '__CRON__'
+  __WORKFLOW_DISPATCH__
+
+permissions:
+  contents: __PERMISSION_CONTENTS__
+
+jobs:
+  cleanup:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout the-intern
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Delete the-intern-data branches for merged PRs
+        run: node scripts/cleanup-data-branches.js
+        env:
+          # Lets the script list/delete summaries/ and workspace/ branches on
+          # the-intern-data (issue #124's static PAT).
+          DATA_REPO_TOKEN: ${{ secrets.DATA_REPO_TOKEN }}
+          # Mints a per-target-repo installation token (same as
+          # dispatcher.yml/mint-installation-token.js) to check each branch's
+          # PR merge state — this repo's own GITHUB_TOKEN has no access to
+          # other repos' pulls.
+          APP_ID: ${{ secrets.APP_ID }}
+          APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
+
+      # Daily retention for action-logs/ (issue #335): drops day directories
+      # older than 7 days and squashes the branch so they leave history too.
+      - name: Prune old action logs on the-intern-data
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        run: node scripts/manage-run-log.js --prune
+        env:
+          DATA_REPO_TOKEN: ${{ secrets.DATA_REPO_TOKEN }}

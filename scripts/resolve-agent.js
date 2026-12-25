@@ -240,6 +240,11 @@ function main(env = process.env) {
     comment_id: agentJson.comment_id,
     callback_repo: resolved.dispatch?.callback?.repo || '',
     access: JSON.stringify(resolved.access),
+    // Explicit token permissions (agentic.yaml `permissions`), '' = derive from
+    // `access` as before. metadata:read is always needed to mint a token.
+    permissions: Object.keys(resolved.permissions || {}).length ? JSON.stringify({ metadata: 'read', ...resolved.permissions }) : '',
+    // Reviewer agents (reviewer, reviewer_manual): prepare-review.js / post-review.js apply.
+    is_review: /^reviewer(_|$)/.test(resolved.agent) ? 'true' : 'false',
     prompt_repo: promptSource ? promptSource.repo : '',
     prompt_ref: promptSource ? promptSource.ref || '' : '',
     prompt_path: promptSource ? promptSource.path : '',
