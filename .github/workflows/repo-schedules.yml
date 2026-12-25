@@ -1,3 +1,7 @@
+# GENERATED FILE — DO NOT EDIT.
+# Source: agentic.yaml agent `repo_schedules` + scripts/templates/jobs/repo-schedules.yml
+# Regenerate with: npm run generate
+
 name: repo schedules
 # Hourly collector for cross-repo scheduled jobs (docs/repo-schedules.md): reads
 # .the-intern/schedules.yaml from the repos listed in agentic.yaml
@@ -10,11 +14,12 @@ on:
   workflow_dispatch:
     inputs:
       repos:
-        description: 'Comma-separated owner/repo list narrowing the allowlist (never widening it)'
+        description: "Comma-separated owner/repo list narrowing the allowlist (never widening it)"
         required: false
       dry_run:
-        description: 'Plan only: no state write, dispatch or Telegram'
+        description: "Plan only: no state write, dispatch or Telegram"
         type: boolean
+        required: false
         default: false
 
 permissions:

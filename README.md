@@ -45,11 +45,9 @@ A `schedule` agent declares `trigger.schedule.cron`, `job` (one of the names in
 `JOBS`, `scripts/lib/agentic.js`), `timeout`, `concurrency` (group, never
 cancel-in-progress), `secrets`, `permissions` and `settings` (scalar tunables
 the job's script reads through `scripts/lib/job-settings.js`; an env var of the
-old name, e.g. `MAX_REVIEWS`, still overrides). GitHub Actions needs the cron,
-`timeout-minutes`, concurrency group and `secrets.*` as literals in the
-workflow file, so `scripts/__tests__/schedule-sync.test.js` fails CI when a
-scheduled workflow drifts from its agent (cron, concurrency, timeouts, and any
-secret used but not declared or declared but unused).
+old name, e.g. `MAX_REVIEWS`, still overrides). Every schedule agent's workflow file
+(`.github/workflows/<agent-name>.yml`) is **generated** from its entry — never
+edited by hand (see below).
 
 ### Scheduled LLM agents
 
@@ -84,10 +82,30 @@ token, and a Telegram-only report of verified unused code
 (`instructions/dead-code-hunter.md`). Onboarding another project = adding its alias to `repos:`
 and to the agent's `projects` list (the app must be installed on it).
 
-Workflow files for scheduled LLM agents are generated, not hand-written:
-`node scripts/generate-schedule-workflows.js` renders them from `agentic.yaml`
-plus `scripts/templates/scheduled-llm-session.yml` (each carries a "GENERATED —
-DO NOT EDIT" header), and `schedule-sync.test.js` fails CI if one is stale.
+### Generated schedule workflows
+
+GitHub Actions needs the cron, `timeout-minutes`, concurrency group,
+`permissions` and `workflow_dispatch` inputs as literals, so
+`agentic.yaml` is the single source of truth and **every** schedule agent's
+workflow (LLM or `job:`) is rendered from it, with a "GENERATED FILE — DO NOT
+EDIT" header:
+
+- `npm run generate` validates `agentic.yaml` and (re)writes the files
+  (`npm run agentic` also re-bundles it for the worker).
+- `npm run generate:check` (run by CI) fails on a stale or hand-edited file, a
+  generated file with no agent, and any schedule workflow that isn't generated
+  (only `ci.yaml`'s own build schedule is exempt).
+- Templates: `scripts/templates/scheduled-llm-session.yml` for LLM agents,
+  `scripts/templates/jobs/<job>.yml` for `job:` agents (one per `JOBS` entry;
+  the steps stay hand-written there). Placeholders: `__CRON__`,
+  `__TIMEOUT_MINUTES__`, `__CONCURRENCY__`, `__PERMISSION_<NAME>__`,
+  `__WORKFLOW_DISPATCH__`; an unknown or unset placeholder fails generation.
+  `secrets.*` stay in the template steps, but must match the agent's `secrets`
+  list exactly, and a job's workflow permissions must match its `permissions`.
+- `trigger.schedule.inputs` (job agents) declares the `workflow_dispatch`
+  inputs (`description`, `type: string|boolean`, `default`, `required`).
+- To add a scheduled entry: add it to `agentic.yaml` (plus a template for a
+  new `job:`), run `npm run generate`, commit the output.
 
 
 Params (`key=value`) are only recognised when declared: a leading run after

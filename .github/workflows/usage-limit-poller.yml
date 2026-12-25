@@ -1,3 +1,7 @@
+# GENERATED FILE — DO NOT EDIT.
+# Source: agentic.yaml agent `usage_limit_poller` + scripts/templates/jobs/poll-pending-retries.yml
+# Regenerate with: npm run generate
+
 name: usage-limit poller
 on:
   schedule:
