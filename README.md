@@ -207,6 +207,10 @@ The same step also uploads Claude Code session transcripts (`scripts/manage-clau
 
 Retention: the daily `cleanup-data-branches` workflow runs `node scripts/manage-run-log.js --prune`, which deletes day directories older than 7 days and squashes the branch to one commit (force-push with a lease), so deleted logs don't linger in history.
 
+### Live run status
+
+Dispatcher runs are listed while in flight in the `<!-- runs:start -->`/`<!-- runs:end -->` section of `the-intern-data`'s `main` README (state in `run-status.json`): target (`owner/repo#N`), event type, agent, backend/model, start time, elapsed and Actions run link. `scripts/manage-run-status.js start` runs right after agent resolution and `end` runs under `always()`, so finished runs (any outcome) disappear; each update also drops runs whose Actions run is already completed (cancelled/killed ones) or older than 8h. Updates are workflow steps only (zero agent tokens), retry on push races, are best-effort, and nothing goes to the public log. Only `dispatcher.yml` is wired so far; other workflows can call the same script. Run titles are unchanged (private repo names must not leak).
+
 ## Nightly crawl (`.github/workflows/nightly-crawl.yml`)
 
 Runs at 04:30 UTC (and on `workflow_dispatch`, with optional `repos` and

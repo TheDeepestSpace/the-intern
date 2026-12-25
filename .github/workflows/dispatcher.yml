@@ -397,6 +397,24 @@ jobs:
           mkdir target
           git -C target init -q
 
+      # Live run status page on the-intern-data (issue #406): adds this run to
+      # the README "Live runs" table. Best-effort; output stays in the private log.
+      - name: Record run start
+        if: needs.detect-image.outputs.target_repo != ''
+        continue-on-error: true
+        run: |
+          exec >> "$LOG_FILE" 2>&1
+          node "$GITHUB_WORKSPACE/scripts/manage-run-status.js" start || true
+        env:
+          RUN_STATUS_TARGET: ${{ needs.detect-image.outputs.target_repo }}
+          RUN_STATUS_ISSUE: ${{ needs.detect-image.outputs.issue_number }}
+          RUN_STATUS_EVENT: ${{ needs.detect-image.outputs.event_type }}
+          RUN_STATUS_AGENT: ${{ needs.detect-image.outputs.agent }}
+          RUN_STATUS_BACKEND: ${{ needs.detect-image.outputs.backend }}
+          RUN_STATUS_MODEL: ${{ needs.detect-image.outputs.model }}
+          GITHUB_TOKEN: ${{ github.token }}
+          DATA_REPO_TOKEN: ${{ secrets.DATA_REPO_TOKEN }}
+
       - name: Fetch prior session summary context
         id: summary_context
         run: |
@@ -920,6 +938,24 @@ jobs:
           USAGE_BACKEND: ${{ needs.detect-image.outputs.backend }}
           USAGE_MODEL: ${{ needs.detect-image.outputs.model }}
           USAGE_STATUS: ${{ job.status }}
+          DATA_REPO_TOKEN: ${{ secrets.DATA_REPO_TOKEN }}
+
+      # Removes this run from the live table on any outcome (issue #406); also
+      # reconciles cancelled/killed runs via the Actions API.
+      - name: Record run end
+        if: always() && needs.detect-image.outputs.target_repo != ''
+        continue-on-error: true
+        run: |
+          exec >> "$LOG_FILE" 2>&1
+          node "$GITHUB_WORKSPACE/scripts/manage-run-status.js" end || true
+        env:
+          RUN_STATUS_TARGET: ${{ needs.detect-image.outputs.target_repo }}
+          RUN_STATUS_ISSUE: ${{ needs.detect-image.outputs.issue_number }}
+          RUN_STATUS_EVENT: ${{ needs.detect-image.outputs.event_type }}
+          RUN_STATUS_AGENT: ${{ needs.detect-image.outputs.agent }}
+          RUN_STATUS_BACKEND: ${{ needs.detect-image.outputs.backend }}
+          RUN_STATUS_MODEL: ${{ needs.detect-image.outputs.model }}
+          GITHUB_TOKEN: ${{ github.token }}
           DATA_REPO_TOKEN: ${{ secrets.DATA_REPO_TOKEN }}
 
       # Pushes whatever accumulated in $LOG_FILE (issue #224) to the-intern-data
