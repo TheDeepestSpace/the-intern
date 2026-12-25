@@ -100,6 +100,9 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Install root dependencies (yaml parser for review-prompt)
+        run: npm ci --omit=dev --include=prod --no-audit --no-fund
+
       # Read-only: the review agent must be able to read the PR and nothing
       # else — merging/labeling/commenting is the act job's business, with
       # its own token.
