@@ -49,6 +49,21 @@ describe('rendered values come from agentic.yaml', () => {
   });
 });
 
+describe('optimizer (write-scoped scheduled session)', () => {
+  const text = generated.find((g) => g.file === 'optimizer.yml').text;
+  it('mints contents + pull_requests write; read-only agents stay read-only', () => {
+    expect(text).toContain('"contents":"write"');
+    expect(text).toContain('"pull_requests":"write"');
+    const ro = generated.find((g) => g.file === 'security-researcher.yml').text;
+    expect(ro).not.toContain('"contents":"write"');
+    expect(ro).toContain('The token is read-only');
+  });
+  it('is tbgwaf-only, every 2 days', () => {
+    expect(spec.agents.optimizer.trigger.schedule.projects).toEqual(['tbgwaf']);
+    expect(spec.agents.optimizer.trigger.schedule.cron).toBe('15 3 */2 * *');
+  });
+});
+
 describe('dispatchBlock', () => {
   it('empty', () => expect(gen.dispatchBlock(undefined)).toBe('workflow_dispatch: {}'));
   it('inputs', () => {

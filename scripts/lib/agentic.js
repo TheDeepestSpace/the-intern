@@ -454,8 +454,11 @@ function validateAgent(name, agent, spec, errors) {
       else if (!isVar(r.name) && !(r.name in spec.repos)) {
         errors.push(`${w}.name: a schedule agent may only reach aliases declared in 'repos:' (got '${r.name}')`);
       }
-      if (isVar(r.name) && r.scope !== 'read') {
-        errors.push(`${w}.scope: the scheduled pick '${r.name}' must be read-only`);
+      // Write is opt-in and only for a single-project agent, so the write
+      // token can never land on an arbitrary listed repo.
+      const single = isObj(tdef) && Array.isArray(tdef.projects) && tdef.projects.length === 1;
+      if (isVar(r.name) && r.scope !== 'read' && !(r.scope === 'read/write' && single)) {
+        errors.push(`${w}.scope: the scheduled pick '${r.name}' must be read-only (read/write only when trigger.schedule.projects lists exactly one project)`);
       }
     });
   }

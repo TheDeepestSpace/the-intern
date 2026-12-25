@@ -56,7 +56,9 @@ A `schedule` agent without `job:` is a full LLM session (the usual
 and an optional `request` apply). Because nobody watches a cron run, its reach
 is locked down harder than event-triggered agents: `access` may never use
 `'*'`, only declared `repos:` aliases or `$trigger.schedule.project`, and that
-pick is always `scope: read` (the validator rejects anything wider).
+pick is `scope: read` (the validator rejects anything wider) unless the
+agent's `projects` lists exactly one repo, which may opt into `read/write`
+(`optimizer`); the generator then mints a contents + pull-requests write token.
 
 `trigger.schedule.projects` lists the `repos:` aliases the run picks its target
 from — statelessly: a hash of the date indexes the list, so re-runs on the same
@@ -81,6 +83,11 @@ shape: one stateless date-hash pick from the-intern/specage/tbgwaf, read-only
 token, and a Telegram-only report of verified unused code
 (`instructions/dead-code-hunter.md`). Onboarding another project = adding its alias to `repos:`
 and to the agent's `projects` list (the app must be installed on it).
+
+`optimizer` (`optimizer.yml`, every 2 days at 03:15 UTC) is the exception to
+read-only: a performance engineer for tbgwaf only that lands ONE measured
+`perf:` PR per run (or none), skips while its previous PR is open, and logs
+past work in tbgwaf's `.the-intern/optimized.md` (`instructions/optimizer.md`).
 
 ### Generated schedule workflows
 

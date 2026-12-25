@@ -174,6 +174,8 @@ describe('validation', () => {
     // The pick itself is always read-only, and a schedule agent never gets '*'
     // or a repo outside `repos:`.
     expect(errs(ok.replace('scope: read', 'scope: read/write')).join()).toMatch(/must be read-only/);
+    // ...except a single-project agent, which may opt into read/write.
+    expect(errs(ok.replace('scope: read', 'scope: read/write').replace('[proj, data]', '[proj]'))).toEqual([]);
     expect(errs(ok.replace('$trigger.schedule.project', "'*'")).join()).toMatch(/'\*' is not allowed on a schedule agent/);
     expect(errs(ok.replace('$trigger.schedule.project', 'Acme/other')).join()).toMatch(/may only reach aliases declared in 'repos:'/);
     // $trigger.schedule.project exists only when the trigger declares projects.

@@ -46,6 +46,33 @@ function dispatchBlock(inputs) {
   return lines.join('\n');
 }
 
+const READ_NOTE = {
+  HEADER_NOTE: `# output channel is Telegram. Read-only by construction: the token is minted
+# with explicit read permissions, so the session cannot push, comment or open
+# issues/PRs.`,
+  TOKEN_NOTE: `      # Scoped to exactly the one picked repo (ACCESS), with explicit
+      # read-only permissions: unlike the derived \`scope: read\` set (which
+      # keeps issues/PRs writable so issue agents can report back), this
+      # session's only output channel is Telegram, so the token gets no write
+      # permission of any kind.`,
+  TOKEN_KIND: 'read-only',
+  TOKEN_PERMISSIONS: '{"contents":"read","metadata":"read","issues":"read","pull_requests":"read","actions":"read"}',
+  ACCESS_NOTE: 'The token is read-only (it cannot push, comment, or open issues/PRs).',
+};
+// `scope: read/write` on the pick (validator: only a single-project agent):
+// contents + pull requests write on that one repo, nothing else.
+const WRITE_NOTE = {
+  HEADER_NOTE: `# output channel is Telegram plus pull requests on the one picked repo: the
+# token is minted with explicit contents + pull-requests write permissions,
+# scoped to that repo only (no issues/actions write, no other repo).`,
+  TOKEN_NOTE: `      # Scoped to exactly the one picked repo (ACCESS), with explicit
+      # permissions: contents + pull requests write (the agent opens ONE PR per
+      # run), everything else read-only.`,
+  TOKEN_KIND: 'write',
+  TOKEN_PERMISSIONS: '{"contents":"write","metadata":"read","issues":"read","pull_requests":"write","actions":"read"}',
+  ACCESS_NOTE: 'The token can push branches and open pull requests on this repository only (contents + pull requests write); it cannot touch issues, workflows settings or any other repo.',
+};
+
 function varsFor(name, agent, defaults) {
   const slug = name.replace(/_/g, '-');
   const vars = {
@@ -56,6 +83,8 @@ function varsFor(name, agent, defaults) {
     TIMEOUT_MINUTES: String(parseDuration(agent.timeout ?? defaults.timeout ?? '360m') / 60),
     WORKFLOW_DISPATCH: dispatchBlock(agent.trigger.schedule.inputs),
   };
+  const writes = ((agent.access || {}).repos || []).some((r) => r.scope === 'read/write');
+  Object.assign(vars, writes ? WRITE_NOTE : READ_NOTE);
   if (agent.concurrency) vars.CONCURRENCY = agent.concurrency;
   for (const [k, v] of Object.entries(agent.permissions || {})) vars[`PERMISSION_${k.toUpperCase().replace(/-/g, '_')}`] = v;
   return vars;

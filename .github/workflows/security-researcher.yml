@@ -174,7 +174,7 @@ jobs:
           CHAT_ID: ${{ secrets.TG_ADMIN_CHAT_ID }}
           GH_TOKEN: ${{ steps.token.outputs.token }}
           # Let the background token refresher re-mint with the same ACCESS and
-          # the same explicit read-only PERMISSIONS the initial mint used, once
+          # the same explicit PERMISSIONS the initial mint used, once
           # the token expires past GitHub's fixed 1hr cap (issue #145).
           APP_ID: ${{ secrets.APP_ID }}
           APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
