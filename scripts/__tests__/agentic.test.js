@@ -606,6 +606,33 @@ describe('owner-gated secrets (issue #345)', () => {
       comment: { user: { login: 'a' }, body: 'x' },
     });
     expect(noIds).toMatchObject({ action: '', author_id: null, author_type: '', sender_id: null });
+    });
+  });
+
+describe('save_report', () => {
+  const sched = extra => `
+  r:
+    trigger: { schedule: { cron: '0 1 * * *' } }
+    access: { repos: [{ name: proj, scope: read }] }
+    prompt: hi
+    request: go
+    concurrency: r
+${extra}`;
+  it('accepts a branch name on a scheduled LLM agent', () => {
+    expect(errs(sched('    save_report: my-reports'))).toEqual([]);
+  });
+  it('rejects a bad branch name', () => {
+    expect(errs(sched('    save_report: Bad Branch')).join('\n')).toMatch(/save_report: must be a branch name/);
+  });
+  it('rejects it on a non-schedule agent', () => {
+    const e = errs(`
+  c:
+    trigger: { comment: { verb: '*', on: [issue] } }
+    access: { repos: [{ name: proj, scope: read }] }
+    prompt: hi
+    save_report: x
+`);
+    expect(e.join('\n')).toMatch(/save_report: only valid on a scheduled LLM agent/);
   });
 });
 

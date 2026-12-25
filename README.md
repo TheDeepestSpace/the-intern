@@ -53,7 +53,9 @@ edited by hand (see below).
 
 A `schedule` agent without `job:` is a full LLM session (the usual
 `prompt`/`prompt_file`, `prompt_append`, `backend`/`model`/`effort`, `timeout`
-and an optional `request` apply). Because nobody watches a cron run, its reach
+and an optional `request` apply; `save_report: <branch>` also saves each run's
+report to that orphan branch of the-intern-data, one file per run, see
+`scripts/save-agent-report.js`). Because nobody watches a cron run, its reach
 is locked down harder than event-triggered agents: `access` may never use
 `'*'`, only declared `repos:` aliases or `$trigger.schedule.project`, and that
 pick is always `scope: read` (the validator rejects anything wider).
@@ -240,6 +242,10 @@ Workflow steps write their output to `$LOG_FILE` instead of the public Actions l
 The same step also uploads Claude Code session transcripts (`scripts/manage-claude-log.js`, issue #395) to the `claude-logs` branch of `the-intern-data`: every `*.jsonl` under `~/.claude/projects/<project>/` (main session plus `subagents/` sidechains), gzipped, as `<YYYY-MM-DD>/<target-slug>/<issue|no-issue>/<run_id>-<attempt>/<session>.jsonl.gz`. All lines, tool calls/inputs, models and per-turn `usage` are kept; oversized strings (tool results above 4 KB, tool inputs above 16 KB) are truncated, and secrets are redacted with the run-log redactor. Day directories older than 14 days are pruned (and the branch squashed) by the daily `cleanup-data-branches` workflow. Best-effort: failures only warn. Codex runs keep using `codex-logs`.
 
 Retention: the daily `cleanup-data-branches` workflow runs `node scripts/manage-run-log.js --prune`, which deletes day directories older than 7 days and squashes the branch to one commit (force-push with a lease), so deleted logs don't linger in history.
+
+### Live run status
+
+Dispatcher runs are listed while in flight in the `<!-- runs:start -->`/`<!-- runs:end -->` section of `the-intern-data`'s `main` README (state in `run-status.json`): target (`owner/repo#N`), event type, agent, backend/model, start time, elapsed and Actions run link. `scripts/manage-run-status.js start` runs right after agent resolution and `end` runs under `always()`, so finished runs (any outcome) disappear; each update also drops runs whose Actions run is already completed (cancelled/killed ones) or older than 8h. Updates are workflow steps only (zero agent tokens), retry on push races, are best-effort, and nothing goes to the public log. Only `dispatcher.yml` is wired so far; other workflows can call the same script. Run titles are unchanged (private repo names must not leak).
 
 ## Nightly crawl (`.github/workflows/nightly-crawl.yml`)
 
