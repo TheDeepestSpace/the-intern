@@ -33,7 +33,7 @@ const INPUT_TYPES = ['string', 'boolean'];
 const PERMISSIONS = ['contents', 'issues', 'pull_requests', 'workflows', 'actions', 'checks', 'statuses'];
 const AGENT_KEYS = ['trigger', 'access', 'prompt', 'prompt_file', 'prompt_append', 'backend', 'model',
   'effort', 'timeout', 'limits', 'actions', 'permissions', 'secrets', 'network', 'tools',
-  'request', 'job', 'concurrency', 'settings'];
+  'request', 'job', 'concurrency', 'settings', 'save_report'];
 const DEFAULT_KEYS = ['backend', 'model', 'effort', 'timeout', 'limits'];
 const TOP_KEYS = ['version', 'bot', 'defaults', 'repos', 'allowed_owners', 'prompt_repos', 'snippets', 'dispatch', 'repo_schedules', 'relays', 'review', 'agents'];
 const REPO_RE = /^[\w.-]+\/[\w.-]+$/;
@@ -462,6 +462,10 @@ function validateAgent(name, agent, spec, errors) {
   if (agent.concurrency !== undefined) {
     if (kind !== 'schedule') errors.push(`${where}.concurrency: only valid with a schedule trigger`);
     else if (typeof agent.concurrency !== 'string' || !/^[\w.-]+$/.test(agent.concurrency)) errors.push(`${where}.concurrency: must be a group name`);
+  }
+  if (agent.save_report !== undefined) {
+    if (kind !== 'schedule' || isJob) errors.push(`${where}.save_report: only valid on a scheduled LLM agent`);
+    else if (typeof agent.save_report !== 'string' || !/^[a-z][a-z0-9-]*$/.test(agent.save_report)) errors.push(`${where}.save_report: must be a branch name (lowercase letters, digits, hyphens)`);
   }
   if (agent.settings !== undefined) {
     if (!isJob) errors.push(`${where}.settings: only valid on a job agent`);

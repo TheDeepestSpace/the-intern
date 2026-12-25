@@ -53,7 +53,9 @@ edited by hand (see below).
 
 A `schedule` agent without `job:` is a full LLM session (the usual
 `prompt`/`prompt_file`, `prompt_append`, `backend`/`model`/`effort`, `timeout`
-and an optional `request` apply). Because nobody watches a cron run, its reach
+and an optional `request` apply; `save_report: <branch>` also saves each run's
+report to that orphan branch of the-intern-data, one file per run, see
+`scripts/save-agent-report.js`). Because nobody watches a cron run, its reach
 is locked down harder than event-triggered agents: `access` may never use
 `'*'`, only declared `repos:` aliases or `$trigger.schedule.project`, and that
 pick is always `scope: read` (the validator rejects anything wider).

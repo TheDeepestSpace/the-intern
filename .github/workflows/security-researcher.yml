@@ -206,6 +206,10 @@ jobs:
           id -u dev >/dev/null 2>&1 || (useradd -m -s /bin/bash dev && echo '%sudo ALL=(ALL) NOPASSWD:ALL' >> /etc/sudoers)
           chown -R dev:dev "$TARGET_DIR" /home/dev /tmp/prompt.txt
 
+          # Run metadata for the saved report (issue #390), taken before the
+          # session can touch the checkout.
+          date -u +%FT%TZ > /tmp/session-started
+          git -c safe.directory="$TARGET_DIR" rev-parse HEAD > /tmp/session-commit 2>/dev/null || true
           # Reset the sentinel send-telegram.js writes on a successful send
           # (issue #201) so the check below reflects this run only.
           rm -f /tmp/telegram-sent
@@ -256,6 +260,37 @@ jobs:
               exit 1
             fi
           fi
+
+      # Saves the report (the text sent to Telegram, else the session's
+      # result, else a stub saying nothing usable was produced) to the
+      # private `security-reports` orphan branch of the-intern-data (issue
+      # #390). Best-effort: always exits 0; only its redacted diagnostics
+      # reach the public log, the report itself never does.
+      - name: Save report
+        if: always()
+        continue-on-error: true
+        run: |
+          set +e
+          : "${LOG_FILE:=/tmp/run.log}"
+          export REPORT_STARTED="$(cat /tmp/session-started 2>/dev/null)"
+          export REPORT_COMMIT="$(cat /tmp/session-commit 2>/dev/null)"
+          STDERR_FILE="$(mktemp)"
+          node "$GITHUB_WORKSPACE/scripts/save-agent-report.js" >> "$LOG_FILE" 2> "$STDERR_FILE"
+          CODE=$?
+          if [ "$CODE" -ne 0 ]; then
+            echo "::warning::save-agent-report.js exited with code $CODE; the report may not have been saved."
+          fi
+          sed -E -e 's#://[^/@[:space:]]+@#://***@#g' \
+                 -e 's#\b(gh[pousr]_|github_pat_)[A-Za-z0-9_]+#***#g' "$STDERR_FILE"
+          exit 0
+        env:
+          REPORT_AGENT: security_researcher
+          REPORT_BRANCH: security-reports
+          REPORT_TARGET: ${{ needs.resolve.outputs.target_repo }}
+          REPORT_BACKEND: ${{ needs.resolve.outputs.backend }}
+          REPORT_MODEL: ${{ needs.resolve.outputs.model }}
+          REPORT_STATUS: ${{ job.status }}
+          DATA_REPO_TOKEN: ${{ secrets.DATA_REPO_TOKEN }}
 
       # Pushes whatever accumulated in $LOG_FILE (issue #224) to the-intern-data
       # (private) so a post-mortem is possible after the public log was silenced
