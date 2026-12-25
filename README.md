@@ -45,17 +45,17 @@ A `schedule` agent declares `trigger.schedule.cron`, `job` (one of the names in
 `JOBS`, `scripts/lib/agentic.js`), `timeout`, `concurrency` (group, never
 cancel-in-progress), `secrets`, `permissions` and `settings` (scalar tunables
 the job's script reads through `scripts/lib/job-settings.js`; an env var of the
-old name, e.g. `MAX_REVIEWS`, still overrides). GitHub Actions needs the cron,
-`timeout-minutes`, concurrency group and `secrets.*` as literals in the
-workflow file, so `scripts/__tests__/schedule-sync.test.js` fails CI when a
-scheduled workflow drifts from its agent (cron, concurrency, timeouts, and any
-secret used but not declared or declared but unused).
+old name, e.g. `MAX_REVIEWS`, still overrides). Every schedule agent's workflow file
+(`.github/workflows/<agent-name>.yml`) is **generated** from its entry — never
+edited by hand (see below).
 
 ### Scheduled LLM agents
 
 A `schedule` agent without `job:` is a full LLM session (the usual
 `prompt`/`prompt_file`, `prompt_append`, `backend`/`model`/`effort`, `timeout`
-and an optional `request` apply). Because nobody watches a cron run, its reach
+and an optional `request` apply; `save_report: <branch>` also saves each run's
+report to that orphan branch of the-intern-data, one file per run, see
+`scripts/save-agent-report.js`). Because nobody watches a cron run, its reach
 is locked down harder than event-triggered agents: `access` may never use
 `'*'`, only declared `repos:` aliases or `$trigger.schedule.project`, and that
 pick is always `scope: read` (the validator rejects anything wider).
@@ -76,13 +76,38 @@ an honest "nothing found" — to the admin Telegram chat
 (`scripts/send-telegram.js`). Its token is minted with explicit read-only
 permissions, so the session cannot push, comment or open issues/PRs anywhere;
 Telegram is its only output channel, and the workflow fails (and pings) if no
-message was sent. Onboarding another project = adding its alias to `repos:`
+message was sent. It is limited to the-intern, specage and tbgwaf.
+
+`dead_code_hunter` (`dead-code-hunter.yml`, daily at 05:00 UTC) is the same
+shape: one stateless date-hash pick from the-intern/specage/tbgwaf, read-only
+token, and a Telegram-only report of verified unused code
+(`instructions/dead-code-hunter.md`). Onboarding another project = adding its alias to `repos:`
 and to the agent's `projects` list (the app must be installed on it).
 
-Workflow files for scheduled LLM agents are generated, not hand-written:
-`node scripts/generate-schedule-workflows.js` renders them from `agentic.yaml`
-plus `scripts/templates/scheduled-llm-session.yml` (each carries a "GENERATED —
-DO NOT EDIT" header), and `schedule-sync.test.js` fails CI if one is stale.
+### Generated schedule workflows
+
+GitHub Actions needs the cron, `timeout-minutes`, concurrency group,
+`permissions` and `workflow_dispatch` inputs as literals, so
+`agentic.yaml` is the single source of truth and **every** schedule agent's
+workflow (LLM or `job:`) is rendered from it, with a "GENERATED FILE — DO NOT
+EDIT" header:
+
+- `npm run generate` validates `agentic.yaml` and (re)writes the files
+  (`npm run agentic` also re-bundles it for the worker).
+- `npm run generate:check` (run by CI) fails on a stale or hand-edited file, a
+  generated file with no agent, and any schedule workflow that isn't generated
+  (only `ci.yaml`'s own build schedule is exempt).
+- Templates: `scripts/templates/scheduled-llm-session.yml` for LLM agents,
+  `scripts/templates/jobs/<job>.yml` for `job:` agents (one per `JOBS` entry;
+  the steps stay hand-written there). Placeholders: `__CRON__`,
+  `__TIMEOUT_MINUTES__`, `__CONCURRENCY__`, `__PERMISSION_<NAME>__`,
+  `__WORKFLOW_DISPATCH__`; an unknown or unset placeholder fails generation.
+  `secrets.*` stay in the template steps, but must match the agent's `secrets`
+  list exactly, and a job's workflow permissions must match its `permissions`.
+- `trigger.schedule.inputs` (job agents) declares the `workflow_dispatch`
+  inputs (`description`, `type: string|boolean`, `default`, `required`).
+- To add a scheduled entry: add it to `agentic.yaml` (plus a template for a
+  new `job:`), run `npm run generate`, commit the output.
 
 
 Params (`key=value`) are only recognised when declared: a leading run after
@@ -198,7 +223,13 @@ Top-level `relays:` maps a push (repo, `branch` pattern with `@project` capture,
 
 Workflow steps write their output to `$LOG_FILE` instead of the public Actions log. A final `if: always()` step (`scripts/manage-run-log.js`) redacts known token patterns and secret env values, adds a small header (run URL, trigger, backend/model, target, timestamps, job status) and commits it to the `action-logs` branch of `the-intern-data` as `action-logs/<YYYY-MM-DD>/<run_id>-<attempt>-<target-slug>-<issue>.log`. Nothing is echoed, uploaded as an artifact or put in a step summary; push errors only warn. Covers dispatcher, specage, telegram-session and nightly-crawl.
 
+The same step also uploads Claude Code session transcripts (`scripts/manage-claude-log.js`, issue #395) to the `claude-logs` branch of `the-intern-data`: every `*.jsonl` under `~/.claude/projects/<project>/` (main session plus `subagents/` sidechains), gzipped, as `<YYYY-MM-DD>/<target-slug>/<issue|no-issue>/<run_id>-<attempt>/<session>.jsonl.gz`. All lines, tool calls/inputs, models and per-turn `usage` are kept; oversized strings (tool results above 4 KB, tool inputs above 16 KB) are truncated, and secrets are redacted with the run-log redactor. Day directories older than 14 days are pruned (and the branch squashed) by the daily `cleanup-data-branches` workflow. Best-effort: failures only warn. Codex runs keep using `codex-logs`.
+
 Retention: the daily `cleanup-data-branches` workflow runs `node scripts/manage-run-log.js --prune`, which deletes day directories older than 7 days and squashes the branch to one commit (force-push with a lease), so deleted logs don't linger in history.
+
+### Live run status
+
+Dispatcher runs are listed while in flight in the `<!-- runs:start -->`/`<!-- runs:end -->` section of `the-intern-data`'s `main` README (state in `run-status.json`): target (`owner/repo#N`), event type, agent, backend/model, start time, elapsed and Actions run link. `scripts/manage-run-status.js start` runs right after agent resolution and `end` runs under `always()`, so finished runs (any outcome) disappear; each update also drops runs whose Actions run is already completed (cancelled/killed ones) or older than 8h. Updates are workflow steps only (zero agent tokens), retry on push races, are best-effort, and nothing goes to the public log. Only `dispatcher.yml` is wired so far; other workflows can call the same script. Run titles are unchanged (private repo names must not leak).
 
 ## Nightly crawl (`.github/workflows/nightly-crawl.yml`)
 
@@ -283,3 +314,94 @@ stripped; without it the label/body heuristics are used alone. If the merge
 API answers 403, the App is missing `pull_requests: write` or
 `contents: write`; if 405, branch protection declined — both show up in the
 report's error section rather than being bypassed.
+
+## `models.json` — public backend/model list
+
+The nightly `update-model-list.yml` also force-publishes `models.json` (single orphan commit, no history) to the `models` branch, fetchable from browsers:
+`https://raw.githubusercontent.com/TheDeepestSpace/the-intern/models/models.json`
+
+```json
+{ "updated": "2026-01-02T03:04:05.000Z", "backends": { "claude": ["claude-..."], "codex": ["gpt-..."] } }
+```
+
+- `updated`: ISO8601 string. `backends`: object of backend name → non-empty, duplicate-free array of `model=` values.
+- Backend names come from `agentic.yaml`; Claude models from `GET /v1/models`; codex models from the pinned CLI's `codex debug models` (visible entries), falling back to the **manual** list in `scripts/codex-models.manual.json`.
+- Output is validated before pushing; a failed or empty result never overwrites the branch.
+
+## Auto-reviewer for the-intern PRs
+
+Every PR the bot opens or pushes to is reviewed by the *other* backend (Codex
+reviews Claude PRs and vice versa), results land as one real PR review plus a
+`the-intern review` check run, and blocking findings wake the author to fix them
+(up to 3 rounds). Config: the `review:` block and the `reviewer` /
+`reviewer_manual` agents in `agentic.yaml`.
+
+**Flow**
+
+1. **Trigger.** At the end of any bot session in `dispatcher.yml`,
+   `scripts/trigger-pr-review.js` looks for open, non-draft, bot-authored PRs whose
+   head was committed during the session (opened or pushed) and fires the
+   `reviewer` agent for each (`workflow_dispatch`, system credentials). Reviewer
+   sessions never trigger a review. `pr-review-gate.yml` also fires it when a bot PR
+   is marked ready for review or pushed to by someone other than the bot.
+2. **Prepare** (`scripts/prepare-review.js`, trusted, before the run). Skips (with a
+   neutral check, so nothing hangs) closed/non-bot/uncovered PRs, drafts, and
+   heads at the round limit; skips silently a head that was already reviewed.
+   Otherwise claims the round (`scripts/manage-review-rounds.js`) and picks
+   the reviewer: backend/model from `review.reviewers[<author backend>]` (author
+   backend = the session's backend, else the #382 marker in the PR body). **Change
+   the reviewer model by editing `model:` there.**
+3. **Review** (`reviewer` agent). Read-only token: repo contents read, PR
+   comment/review + checks write (`permissions:` in `agentic.yaml`, applied to the
+   minted token). It never pushes; it reads the diff for correctness bugs and writes
+   `/tmp/review-findings.json` with each finding labelled `blocking` or
+   `non-blocking`. Reviewer runs skip the session summary/backup, so they never
+   change the PR's persisted author backend.
+4. **Post** (`scripts/post-review.js`, trusted, after the run). **One** PR review,
+   event `COMMENT` (the bot authors the PRs, so GitHub would refuse a change
+   request): summary in the body, an inline thread on each finding that sits on a
+   diff line (others are listed in the body). Then the check run **`the-intern
+   review`** via the API with the App token: red when there are blocking findings,
+   green otherwise, findings as annotations. If the session produced nothing, the
+   head moved on, or posting failed, a neutral result is posted instead.
+5. **Auto-fix without extra infra.** When there are blocking findings and the round
+   is below `review.max_rounds`, the harness appends one `@the-intern-bot` mention
+   to the review body; the existing comment relay dispatches the `default` agent,
+   which pushes a fix, which triggers the next round. Requires the bot
+   (`the-intern-bot[bot]`) in the worker's `ALLOWED_USERS`. Only
+   `buildReview` adds a mention; all model-written text (body, inline threads,
+   annotations) goes through `sanitizeNoWake`, which breaks `@the-intern-bot`
+   mentions and strips author markers. At the limit the review is posted
+   **without** the mention, and the next attempt posts the one-time "review depth
+   limit reached" comment (owner pinged) and a neutral check.
+6. **Owner override.** `@the-intern-bot review` from the owner (optionally
+   `backend=x model=y`) runs one more round past the limit and **resets the
+   counter** (`reviewer_manual`).
+
+**Check run on every PR.** `pr-review-gate.yml` posts a neutral "skipped" result on
+human/non-bot PRs and `specage/*` PRs (own review process; list in
+`review.skip_head_branches`), so a required check never hangs. Coverage is limited
+to `review.repos`. Known gap: a bot PR whose head is moved without a bot session or
+a human push event (e.g. a force-push by tooling) has no result until you comment
+`@the-intern-bot review`.
+
+**Loop safety.** The worker ignores failed check suites that belong to the bot's own
+App, so a red `the-intern review` never fires `ci_fixer` around the round limit
+(deploy the worker with this change).
+
+**Required check on `main`** (one-time repo setting). It needs the repo
+*Administration* permission, which the bot's installation token cannot read or
+confirm from a session (`GET /branches/main/protection` returns 403), so treat it
+as an owner step unless you have granted the App Administration: write.
+Settings → Branches (or Rulesets) → require status check `the-intern review`
+(leave the source as "any" if the skipped result comes from `GITHUB_TOKEN`, i.e.
+for Dependabot/fork PRs), or:
+
+```bash
+gh api -X PATCH repos/TheDeepestSpace/the-intern/branches/main/protection/required_status_checks \
+  -f strict=false -F 'contexts[]=the-intern review'   # add to the existing contexts
+```
+
+Logic is in `scripts/lib/pr-review.js` (round state: `review-rounds.json` on the
+`review-rounds` branch of the-intern-data, keyed by `repo#pr`). A separate reviewer
+App (so changes could be formally requested) is out of scope for now.

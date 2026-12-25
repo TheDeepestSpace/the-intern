@@ -380,7 +380,7 @@ jobs:
 
           # Authenticate the dev user's gh/git credential store once with the
           # token minted above (issue #145), then re-mint and rewrite it every
-          # ~45min for the duration of the agent run below — see
+          # ~30min for the duration of the agent run below — see
           # dispatcher.yml's matching steps for the full rationale. GH_TOKEN/
           # GITHUB_TOKEN are stripped from the agent's own env further down
           # (`env -u`) so its gh/git calls fall through to this refreshed
@@ -412,7 +412,7 @@ jobs:
           # APP_ID/APP_PRIVATE_KEY never reach the dev user — the same
           # untrusted context the agent CLI runs in. Killed by PID as soon as
           # the agent process exits, before any always() cleanup steps.
-          node "$GITHUB_WORKSPACE/scripts/refresh-gh-token.js" &
+          REFRESH_LOG_FILE=/var/log/gh-token-refresh.log node "$GITHUB_WORKSPACE/scripts/refresh-gh-token.js" &
           REFRESHER_PID=$!
           # su dev -c below runs under this step's default set -e, so a
           # non-zero exit (e.g. the agent CLI failing) would skip straight

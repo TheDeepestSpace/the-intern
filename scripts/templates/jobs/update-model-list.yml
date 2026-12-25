@@ -1,0 +1,52 @@
+name: update Claude model list
+
+on:
+  schedule:
+    # Nightly. The model list changes at most a few times a month, so once a
+    # day is plenty — offset from ci.yaml's '0 6 * * *' and
+    # cleanup-data-branches.yml's '0 7 * * *' so the three nightly jobs don't
+    # collide on the same runner pool.
+    - cron: '__CRON__'
+  __WORKFLOW_DISPATCH__
+
+permissions:
+  id-token: __PERMISSION_ID_TOKEN__   # Anthropic WIF (scripts/anthropic-wif-token.js)
+  contents: __PERMISSION_CONTENTS__   # publishes the orphan `models` branch (models.json)
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout the-intern
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install pinned codex CLI (for its model catalog)
+        run: npm install -g @openai/codex@0.178.0   # keep in sync with Dockerfile CODEX_VERSION
+        continue-on-error: true   # falls back to scripts/codex-models.manual.json
+
+      # After the codex install so third-party install scripts never run with
+      # Anthropic credentials; token is a step output, passed only where used.
+      - name: Get Anthropic access token (WIF)
+        id: wif
+        run: node scripts/anthropic-wif-token.js
+
+      - name: Update the-intern-data's model list
+        run: node scripts/update-model-list.js
+        env:
+          # Source of truth for the model table (issue #191) — must NOT be
+          # used to run a `claude -p` session that reasons about what models
+          # exist, only to call GET /v1/models directly.
+          ANTHROPIC_ACCESS_TOKEN: ${{ steps.wif.outputs.access_token }}
+          # Pushes the update to the-intern-data (issue #124's static PAT),
+          # and — if the-intern-data's default branch turns out to be
+          # protected against direct pushes — authenticates the fallback
+          # PR-create/merge calls too.
+          DATA_REPO_TOKEN: ${{ secrets.DATA_REPO_TOKEN }}
+
+      - name: Publish models.json to the `models` branch
+        run: node scripts/publish-models-json.js
+        env:
+          ANTHROPIC_ACCESS_TOKEN: ${{ steps.wif.outputs.access_token }}
+          GITHUB_TOKEN: ${{ github.token }}

@@ -6,6 +6,7 @@ on:
     paths:
       - 'worker/**'
       - 'scripts/**'
+      - 'the-intern/**'
       - 'agentic.yaml'
       - 'package.json'
       - 'package-lock.json'
@@ -13,6 +14,7 @@ on:
     paths:
       - 'worker/**'
       - 'scripts/**'
+      - 'the-intern/**'
       - 'agentic.yaml'
       - 'package.json'
       - 'package-lock.json'
@@ -89,11 +91,44 @@ jobs:
       - name: Install dependencies
         run: npm install
 
-      - name: Validate agentic.yaml
-        run: node scripts/validate-agentic.js
+      # Validates agentic.yaml, then fails on any stale / hand-edited
+      # generated schedule workflow or any schedule workflow that isn't
+      # generated (fix: npm run generate).
+      - name: Validate agentic.yaml and generated schedule workflows
+        run: npm run generate:check
 
       - name: Run tests
         run: npm test
+
+  # The self-contained coordinator binary (issue #377). Stdlib-only Go module
+  # (no go.sum), so the setup-go dependency cache is disabled.
+  the-intern-test:
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: the-intern
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: '1.23'
+          cache: false
+
+      - name: gofmt
+        run: test -z "$(gofmt -l .)"
+
+      - name: Build
+        run: go build ./...
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Test
+        run: go test ./...
 
   scripts-audit:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'

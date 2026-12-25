@@ -1,6 +1,6 @@
 # GENERATED FILE — DO NOT EDIT.
 # Source: agentic.yaml agent `security_researcher` + scripts/templates/scheduled-llm-session.yml
-# Regenerate with: node scripts/generate-schedule-workflows.js
+# Regenerate with: npm run generate
 
 name: security researcher
 
@@ -38,6 +38,8 @@ jobs:
       prompt_ref: ${{ steps.parse.outputs.prompt_ref }}
       prompt_path: ${{ steps.parse.outputs.prompt_path }}
       date: ${{ steps.date.outputs.date }}
+      skip: ${{ steps.empty.outputs.skip }}
+      no_project: ${{ steps.parse.outputs.no_project }}
     steps:
       - name: Checkout agent-infra
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -53,20 +55,33 @@ jobs:
         id: date
         run: echo "date=$(date -u +%F)" >> "$GITHUB_OUTPUT"
 
+      # Repos with no commits can't be checked out; keep them out of the pick
+      # (best effort — a failure here skips nothing).
+      - name: Find empty candidate repos
+        id: empty
+        run: node scripts/find-empty-repos.js
+        env:
+          SCHEDULE_AGENT: security_researcher
+          APP_ID: ${{ secrets.APP_ID }}
+          APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
+
       - name: Resolve agent from agentic.yaml
         id: parse
         run: node scripts/resolve-agent.js
         env:
           SCHEDULE_AGENT: security_researcher
+          SCHEDULE_SKIP: ${{ steps.empty.outputs.skip }}
           SCHEDULE_PROJECT: ${{ github.event.inputs.project }}
           SCHEDULE_DATE: ${{ steps.date.outputs.date }}
 
   research:
     needs: resolve
+    # No eligible project (every candidate repo is empty): nothing to do.
+    if: needs.resolve.outputs.no_project != 'true'
     runs-on: ubuntu-latest
-    # The agent's `timeout` from agentic.yaml (literal — GitHub Actions can't
-    # take it from an expression at job level for a scheduled run; the
-    # schedule-sync test keeps it honest).
+    # The agent's `timeout` from agentic.yaml (rendered as a literal —
+    # GitHub Actions can't take it from an expression at job level for a
+    # scheduled run).
     timeout-minutes: 90
     concurrency:
       group: security-researcher
@@ -98,6 +113,7 @@ jobs:
           SCHEDULE_AGENT: security_researcher
           SCHEDULE_PROJECT: ${{ github.event.inputs.project }}
           SCHEDULE_DATE: ${{ needs.resolve.outputs.date }}
+          SCHEDULE_SKIP: ${{ needs.resolve.outputs.skip }}
           CLEAN_PROMPT_FILE: clean_prompt.txt
           AGENT_FILE: agent.json
 
@@ -190,6 +206,10 @@ jobs:
           id -u dev >/dev/null 2>&1 || (useradd -m -s /bin/bash dev && echo '%sudo ALL=(ALL) NOPASSWD:ALL' >> /etc/sudoers)
           chown -R dev:dev "$TARGET_DIR" /home/dev /tmp/prompt.txt
 
+          # Run metadata for the saved report (issue #390), taken before the
+          # session can touch the checkout.
+          date -u +%FT%TZ > /tmp/session-started
+          git -c safe.directory="$TARGET_DIR" rev-parse HEAD > /tmp/session-commit 2>/dev/null || true
           # Reset the sentinel send-telegram.js writes on a successful send
           # (issue #201) so the check below reflects this run only.
           rm -f /tmp/telegram-sent
@@ -240,6 +260,37 @@ jobs:
               exit 1
             fi
           fi
+
+      # Saves the report (the text sent to Telegram, else the session's
+      # result, else a stub saying nothing usable was produced) to the
+      # private `security-reports` orphan branch of the-intern-data (issue
+      # #390). Best-effort: always exits 0; only its redacted diagnostics
+      # reach the public log, the report itself never does.
+      - name: Save report
+        if: always()
+        continue-on-error: true
+        run: |
+          set +e
+          : "${LOG_FILE:=/tmp/run.log}"
+          export REPORT_STARTED="$(cat /tmp/session-started 2>/dev/null)"
+          export REPORT_COMMIT="$(cat /tmp/session-commit 2>/dev/null)"
+          STDERR_FILE="$(mktemp)"
+          node "$GITHUB_WORKSPACE/scripts/save-agent-report.js" >> "$LOG_FILE" 2> "$STDERR_FILE"
+          CODE=$?
+          if [ "$CODE" -ne 0 ]; then
+            echo "::warning::save-agent-report.js exited with code $CODE; the report may not have been saved."
+          fi
+          sed -E -e 's#://[^/@[:space:]]+@#://***@#g' \
+                 -e 's#\b(gh[pousr]_|github_pat_)[A-Za-z0-9_]+#***#g' "$STDERR_FILE"
+          exit 0
+        env:
+          REPORT_AGENT: security_researcher
+          REPORT_BRANCH: security-reports
+          REPORT_TARGET: ${{ needs.resolve.outputs.target_repo }}
+          REPORT_BACKEND: ${{ needs.resolve.outputs.backend }}
+          REPORT_MODEL: ${{ needs.resolve.outputs.model }}
+          REPORT_STATUS: ${{ job.status }}
+          DATA_REPO_TOKEN: ${{ secrets.DATA_REPO_TOKEN }}
 
       # Pushes whatever accumulated in $LOG_FILE (issue #224) to the-intern-data
       # (private) so a post-mortem is possible after the public log was silenced

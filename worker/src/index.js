@@ -462,6 +462,14 @@ async function processCheckSuite(payload, env) {
   ) {
     return new Response('ignored: check_suite not a relevant failure', { status: 200 });
   }
+  // The reviewer's own `the-intern review` check run (posted by this App) goes
+  // red on blocking findings. That is a review result, not CI: its fix is
+  // requested by the mention in the review body (with the round limit), so a
+  // ci_failure dispatch here would bypass the limit and double-fire.
+  const appSlug = String(checkSuite?.app?.slug || '').toLowerCase();
+  if (appSlug && appSlug === String(getSpecOrNull(env).bot || '').toLowerCase()) {
+    return new Response('ignored: check_suite from the bot\'s own app (review result, not CI)', { status: 200 });
+  }
   if (onDefaultBranch) return handleDefaultBranchFailure(payload, env);
 
   const installationId = payload.installation?.id;

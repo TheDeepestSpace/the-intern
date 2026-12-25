@@ -288,10 +288,19 @@ describe('schedule trigger (security_researcher)', () => {
     expect(run('schedule', { schedule: '30 5 * * *' }, env).outputs.target_repo).toBe(outputs.target_repo);
   });
 
+  it('skips listed repos in the pick and exits cleanly when none remain', () => {
+    const all = JSON.parse(run('schedule', { schedule: '30 5 * * *' }, env).outputs.access)[0].repo;
+    const picked = run('schedule', { schedule: '30 5 * * *' }, { ...env, SCHEDULE_SKIP: all }).outputs.target_repo;
+    expect(picked).not.toBe(all);
+    const every = ['the-intern', 'specage', 'tbgwaf'].map((r) => `TheDeepestSpace/${r}`);
+    const { outputs } = run('schedule', { schedule: '30 5 * * *' }, { ...env, SCHEDULE_SKIP: every.join(',') });
+    expect(outputs).toEqual({ no_project: 'true' });
+  });
+
   it('honors a project override on workflow_dispatch, refusing unlisted ones', () => {
-    const { outputs } = run('workflow_dispatch', { inputs: { project: 'calculator' } }, { SCHEDULE_AGENT: 'security_researcher' });
-    expect(outputs.target_repo).toBe('TheDeepestSpace/calculator');
-    expect(JSON.parse(outputs.access)).toEqual([{ repo: 'TheDeepestSpace/calculator', scope: 'read' }]);
+    const { outputs } = run('workflow_dispatch', { inputs: { project: 'specage' } }, { SCHEDULE_AGENT: 'security_researcher' });
+    expect(outputs.target_repo).toBe('TheDeepestSpace/specage');
+    expect(JSON.parse(outputs.access)).toEqual([{ repo: 'TheDeepestSpace/specage', scope: 'read' }]);
     expect(() => run('schedule', { schedule: '30 5 * * *' }, { ...env, SCHEDULE_PROJECT: 'TheDeepestSpace/the-intern-data' }))
       .toThrow(/not in trigger.schedule.projects/);
   });
@@ -304,5 +313,23 @@ describe('schedule trigger (security_researcher)', () => {
 describe('resolve()', () => {
   it('rejects unsupported events', () => {
     expect(() => resolve({ GITHUB_EVENT_NAME: 'push' })).toThrow(/unsupported event/);
+  });
+});
+
+describe('reviewer agents', () => {
+  it('a manual reviewer dispatch resolves read-only access, explicit permissions and the review flag', () => {
+    const { outputs, agent } = run('workflow_dispatch', {}, {
+      INPUT_AGENT: 'reviewer', INPUT_PARAMETERS: JSON.stringify({ repo: INTERN, pr_number: 12, author_backend: 'claude' }),
+    });
+    expect(outputs.is_review).toBe('true');
+    expect(JSON.parse(outputs.access)).toEqual([{ repo: INTERN, scope: 'read' }]);
+    expect(JSON.parse(outputs.permissions)).toEqual({ metadata: 'read', contents: 'read', pull_requests: 'write', issues: 'write', checks: 'write' });
+    expect(outputs.issue_number).toBe('12');
+    expect(agent.params.author_backend).toBe('claude');
+  });
+  it('ordinary agents carry no explicit permissions and are not reviews', () => {
+    const { outputs } = run('workflow_dispatch', {}, { INPUT_TARGET_REPO: INTERN, INPUT_PR_NUMBER: '3', INPUT_COMMENT_BODY: '@the-intern-bot hi' });
+    expect(outputs.is_review).toBe('false');
+    expect(outputs.permissions).toBe('');
   });
 });

@@ -1,3 +1,7 @@
+# GENERATED FILE — DO NOT EDIT.
+# Source: agentic.yaml agent `cleanup_data_branches` + scripts/templates/jobs/cleanup-data-branches.yml
+# Regenerate with: npm run generate
+
 name: cleanup the-intern-data branches
 
 on:

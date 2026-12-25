@@ -5,6 +5,7 @@
 // nightly-crawl.js (driver) and manage-nightly-crawl-state.js (persistence) —
 // so every rule below can be unit tested directly.
 const crypto = require('crypto');
+const YAML = require('yaml');
 
 const DEPENDABOT_LOGIN = 'dependabot[bot]';
 const BOT_LOGIN = 'the-intern-bot[bot]';
@@ -40,7 +41,7 @@ function prKey(repo, number) {
 }
 
 function emptyState() {
-  return { version: STATE_VERSION, conflicts: {}, botCi: {}, dependabot: {}, depActions: {} };
+  return { version: STATE_VERSION, conflicts: {}, botCi: {}, dependabot: {}, depActions: {}, ciRetrigger: {} };
 }
 
 // Never falls back to an empty state on malformed input: the caller would
@@ -62,6 +63,7 @@ function parseState(raw) {
     botCi: parsed.botCi && typeof parsed.botCi === 'object' ? parsed.botCi : {},
     dependabot: parsed.dependabot && typeof parsed.dependabot === 'object' ? parsed.dependabot : {},
     depActions: parsed.depActions && typeof parsed.depActions === 'object' ? parsed.depActions : {},
+    ciRetrigger: parsed.ciRetrigger && typeof parsed.ciRetrigger === 'object' ? parsed.ciRetrigger : {},
   };
 }
 
@@ -126,6 +128,83 @@ function shouldDispatchBotCiFix({ key, state, headSha, headDate, now = Date.now(
 function markBotCiDispatched(state, key, headSha, now = Date.now()) {
   const attempts = (Number(state.botCi?.[key]?.attempts) || 0) + 1;
   return { ...state, botCi: { ...state.botCi, [key]: { sha: headSha, dispatchedAt: new Date(now).toISOString(), attempts } } };
+}
+
+// ------------------------------------------------- CI never started (#388)
+
+// Converts a GitHub Actions `paths` glob to a RegExp: `**` spans directories,
+// `*` stays within a path segment, `?` is one non-slash char.
+function globToRegExp(glob) {
+  let re = '';
+  for (let i = 0; i < glob.length; i++) {
+    const c = glob[i];
+    if (c === '*') {
+      if (glob[i + 1] === '*') {
+        i++;
+        if (glob[i + 1] === '/') { i++; re += '(?:.*/)?'; } else re += '.*';
+      } else re += '[^/]*';
+    } else if (c === '?') re += '[^/]';
+    else re += c.replace(/[.+^${}()|[\]\\]/g, '\\$&');
+  }
+  return new RegExp(`^${re}$`);
+}
+
+// GitHub semantics: patterns are evaluated in order; a `!` pattern un-matches.
+function matchesPathFilter(file, patterns) {
+  let matched = false;
+  for (const pat of patterns) {
+    const negated = pat.startsWith('!');
+    if (globToRegExp(negated ? pat.slice(1) : pat).test(file)) matched = !negated;
+  }
+  return matched;
+}
+
+/**
+ * Reads a workflow's `pull_request` trigger. Returns null when the workflow
+ * doesn't run on pull_request; otherwise `{ paths, pathsIgnore }` (null when
+ * absent). Unparseable YAML is treated as "might run" (paths: null) so a
+ * parse problem never hides a missing-CI PR.
+ */
+function parsePullRequestTrigger(yamlText) {
+  let doc;
+  try { doc = YAML.parse(yamlText); } catch { return { paths: null, pathsIgnore: null }; }
+  // YAML 1.1 parsers may read the bare key `on` as boolean true.
+  const on = doc?.on ?? doc?.[true];
+  if (on === 'pull_request') return { paths: null, pathsIgnore: null };
+  if (Array.isArray(on)) return on.includes('pull_request') ? { paths: null, pathsIgnore: null } : null;
+  if (!on || typeof on !== 'object' || !('pull_request' in on)) return null;
+  const pr = on.pull_request || {};
+  const list = (v) => (Array.isArray(v) ? v.map(String) : typeof v === 'string' ? [v] : null);
+  return { paths: list(pr.paths), pathsIgnore: list(pr['paths-ignore']) };
+}
+
+/** Would a pull_request workflow with this trigger run for a PR touching `files`? */
+function triggerCoversFiles(trigger, files) {
+  if (!trigger) return false;
+  if (trigger.paths) return files.some((f) => matchesPathFilter(f, trigger.paths));
+  if (trigger.pathsIgnore) return files.some((f) => !matchesPathFilter(f, trigger.pathsIgnore));
+  return true;
+}
+
+/** True when at least one of `triggers` (from parsePullRequestTrigger) covers `files`. */
+function anyWorkflowCovers(triggers, files) {
+  return triggers.some((t) => triggerCoversFiles(t, files));
+}
+
+/**
+ * Decides what to do about a bot PR whose head has no workflow runs at all.
+ * `covered` = some PR-triggered workflow's path filter matches the changed
+ * files. Retriggers at most once per head sha.
+ */
+function decideCiRetrigger({ key, state, headSha, covered }) {
+  if (!covered) return { action: 'no-ci-expected' };
+  const prev = state.ciRetrigger?.[key];
+  if (prev?.sha === headSha) return { action: 'never-started', retriggeredAt: prev.at };
+  return { action: 'retrigger' };
+}
+
+function markCiRetriggered(state, key, headSha, now = Date.now()) {
+  return { ...state, ciRetrigger: { ...state.ciRetrigger, [key]: { sha: headSha, at: new Date(now).toISOString() } } };
 }
 
 // --------------------------------------------------------------- dependabot
@@ -256,6 +335,11 @@ function isCiGreen({ checkRuns = [], combinedStatus = null } = {}) {
     return { green: false, reason: 'no CI checks found on head commit' };
   }
   return { green: true, reason: null };
+}
+
+// No check runs and no commit statuses at all: distinct from green/pending.
+function hasNoCi({ checkRuns = [], combinedStatus = null } = {}) {
+  return checkRuns.length === 0 && !(combinedStatus?.total_count > 0);
 }
 
 // True only for a definite failure on the head commit. Running checks, or no
@@ -454,7 +538,7 @@ function pruneState(state, openKeys, crawledRepos) {
   const filter = (obj) => Object.fromEntries(
     Object.entries(obj || {}).filter(([k]) => keep.has(k) || !crawled.has(repoOf(k)))
   );
-  return { ...state, conflicts: filter(state.conflicts), botCi: filter(state.botCi), dependabot: filter(state.dependabot), depActions: filter(state.depActions) };
+  return { ...state, conflicts: filter(state.conflicts), botCi: filter(state.botCi), dependabot: filter(state.dependabot), depActions: filter(state.depActions), ciRetrigger: filter(state.ciRetrigger) };
 }
 
 // ------------------------------------------------------------------- report
@@ -487,9 +571,12 @@ function buildReport(events, { runUrl = '', date = new Date() } = {}) {
   const conflicts = events.conflicts || [];
   const rebases = events.rebases || [];
   const ciFixes = events.ciFixes || [];
+  const ciRetriggered = events.ciRetriggered || [];
+  const ciNeverStarted = events.ciNeverStarted || [];
+  const noCiExpected = events.noCiExpected || [];
   const dateLabel = new Date(date).toISOString().slice(0, 10);
-  const shouldSend = merged.length + flagged.length + confirmed.length + conflicts.length + rebases.length + ciFixes.length > 0;
-  const flagOnly = flagged.length > 0 && merged.length + confirmed.length + conflicts.length + rebases.length + ciFixes.length === 0;
+  const shouldSend = merged.length + flagged.length + confirmed.length + conflicts.length + rebases.length + ciFixes.length + ciRetriggered.length + ciNeverStarted.length > 0;
+  const flagOnly = flagged.length > 0 && merged.length + confirmed.length + conflicts.length + rebases.length + ciFixes.length + ciRetriggered.length + ciNeverStarted.length === 0;
 
   const subjectParts = [];
   if (merged.length) subjectParts.push(`${merged.length} merged`);
@@ -498,6 +585,8 @@ function buildReport(events, { runUrl = '', date = new Date() } = {}) {
   if (conflicts.length) subjectParts.push(`${conflicts.length} conflict fix${conflicts.length === 1 ? '' : 'es'}`);
   if (rebases.length) subjectParts.push(`${rebases.length} rebase${rebases.length === 1 ? '' : 's'} requested`);
   if (ciFixes.length) subjectParts.push(`${ciFixes.length} CI fix${ciFixes.length === 1 ? '' : 'es'} dispatched`);
+  if (ciRetriggered.length) subjectParts.push(`${ciRetriggered.length} CI retrigger${ciRetriggered.length === 1 ? '' : 's'}`);
+  if (ciNeverStarted.length) subjectParts.push(`${ciNeverStarted.length} CI never started`);
   const subject = `[the-intern] nightly crawl ${dateLabel}: ${subjectParts.join(', ') || 'nothing to report'}`;
 
   const sections = [];
@@ -519,6 +608,16 @@ function buildReport(events, { runUrl = '', date = new Date() } = {}) {
   if (ciFixes.length) {
     sections.push(`🩹 CI failure dispatched to the-intern (${ciFixes.length})\n${ciFixes.map((c) => `- ${c.key}: ${(c.checks || []).join(', ') || 'failing checks'}\n  ${c.url}`).join('\n')}`);
   }
+  const ciLine = (c) => `- ${c.key}${c.sha ? ` (${c.sha.slice(0, 7)})` : ''}${c.openedBy ? ` opened by ${c.openedBy}` : ''}${c.headCommitter ? `, head by ${c.headCommitter}` : ''}\n  ${c.url}`;
+  if (ciRetriggered.length) {
+    sections.push(`♻️ CI retriggered via close/reopen (${ciRetriggered.length})\n${ciRetriggered.map(ciLine).join('\n')}`);
+  }
+  if (ciNeverStarted.length) {
+    sections.push(`🚨 CI never started after retrigger (${ciNeverStarted.length})\n${ciNeverStarted.map(ciLine).join('\n')}`);
+  }
+  if (noCiExpected.length) {
+    sections.push(`no CI expected (path-filtered) (${noCiExpected.length})\n${noCiExpected.map((c) => `- ${c.key}\n  ${c.url}`).join('\n')}`);
+  }
   if (pending.length) {
     sections.push(`⏳ Waiting (${pending.length})\n${pending.map((i) => `- ${i.key}: ${describeUpdate(i)} — ${i.reason}`).join('\n')}`);
   }
@@ -536,6 +635,8 @@ function buildReport(events, { runUrl = '', date = new Date() } = {}) {
     conflicts.length ? `🔧 conflict fixes: ${conflicts.map((c) => c.key).join(', ')}` : null,
     rebases.length ? `🔁 rebase requested: ${rebases.map((c) => c.key).join(', ')}` : null,
     ciFixes.length ? `🩹 CI fix dispatched: ${ciFixes.map((c) => c.key).join(', ')}` : null,
+    ciRetriggered.length ? `♻️ CI retriggered: ${ciRetriggered.map((c) => c.key).join(', ')}` : null,
+    ciNeverStarted.length ? `🚨 CI never started after retrigger: ${ciNeverStarted.map((c) => c.key).join(', ')}` : null,
     errors.length ? `❌ errors: ${errors.length}` : null,
     runUrl ? `Run: ${runUrl}` : null,
   ].filter(Boolean).join('\n');
@@ -578,6 +679,13 @@ module.exports = {
   markConflictDispatched,
   shouldDispatchBotCiFix,
   markBotCiDispatched,
+  globToRegExp,
+  matchesPathFilter,
+  parsePullRequestTrigger,
+  triggerCoversFiles,
+  anyWorkflowCovers,
+  decideCiRetrigger,
+  markCiRetriggered,
   STALE_FAILURE_MS,
   MAX_BOT_CI_ATTEMPTS,
   parseDependabotTitle,
@@ -586,6 +694,7 @@ module.exports = {
   needsReview,
   parseVerdict,
   isCiGreen,
+  hasNoCi,
   isCiFailing,
   classifyCiFailures,
   needsRebase,

@@ -19,6 +19,7 @@ import {
   needsReview,
   parseVerdict,
   isCiGreen,
+  hasNoCi,
   decideDependabotAction,
   applyVerdict,
   markConfirmed,
@@ -54,6 +55,7 @@ describe('parseState', () => {
       botCi: {},
       dependabot: { 'a/b#1': { verdict: 'safe' } },
       depActions: {},
+      ciRetrigger: {},
     });
   });
 });
@@ -419,5 +421,14 @@ describe('bot CI-failure safety net', () => {
     const action = st.depActions[k];
     expect(shouldDispatchCiFix({ action, headSha: 's', now: NOW }).dispatch).toBe(true);
     expect(shouldDispatchCiFix({ action: { ciFixAttempts: 3 }, headSha: 't', now: NOW }).dispatch).toBe(false);
+  });
+});
+
+describe('hasNoCi / no-CI is never auto-merge material', () => {
+  it('flags zero checks and zero statuses only', () => {
+    expect(hasNoCi({ checkRuns: [], combinedStatus: { state: 'pending', total_count: 0 } })).toBe(true);
+    expect(hasNoCi({})).toBe(true);
+    expect(hasNoCi({ checkRuns: [{ name: 'a' }] })).toBe(false);
+    expect(hasNoCi({ checkRuns: [], combinedStatus: { state: 'success', total_count: 1 } })).toBe(false);
   });
 });

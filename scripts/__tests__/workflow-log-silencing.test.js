@@ -48,6 +48,7 @@ describe.each([
   { file: 'specage.yml', job: 'handle', label: 'specage.yml handle job' },
   { file: 'telegram-session.yml', job: 'respond', label: 'telegram-session.yml respond job' },
   { file: 'security-researcher.yml', job: 'research', label: 'security-researcher.yml research job' },
+  { file: 'dead-code-hunter.yml', job: 'research', label: 'dead-code-hunter.yml research job' },
 ])('$label', ({ file, job }) => {
   const yamlText = readWorkflow(file);
   const jobBody = extractJobBody(yamlText, job);
@@ -63,12 +64,12 @@ describe.each([
     expect(oneLiners.map(s => s.name)).toEqual([]);
   });
 
-  // The upload step itself is exempt: it intentionally surfaces its own exit
+  // The upload and save-report steps are exempt: it intentionally surfaces its own exit
   // code and redacted stderr in the public log (issue #354) and is covered by
   // its own describe block below.
   it('makes `exec >> "$LOG_FILE" 2>&1` the first line of every run: step, so nothing streams to the public log', () => {
     const missing = runSteps.filter(s => {
-      if (/^Upload run log/.test(s.name)) return false;
+      if (/^(Upload run log|Save report)/.test(s.name)) return false;
       const firstLineMatch = s.chunk.match(/\n {8}run: \|\n *\n?( *)(.+)/) || s.chunk.match(/\n {8}run: \|\n( *)(.+)/);
       const firstLine = firstLineMatch ? firstLineMatch[2] : null;
       return firstLine !== 'exec >> "$LOG_FILE" 2>&1';
@@ -127,6 +128,7 @@ describe.each([
   { file: 'telegram-session.yml', job: 'respond', stepName: 'Upload run log', gate: /\n {8}if: always\(\)\n/ },
   { file: 'nightly-crawl.yml', job: 'review', stepName: 'Upload run log', gate: /\n {8}if: always\(\)\n/ },
   { file: 'security-researcher.yml', job: 'research', stepName: 'Upload run log', gate: /\n {8}if: always\(\)\n/ },
+  { file: 'dead-code-hunter.yml', job: 'research', stepName: 'Upload run log', gate: /\n {8}if: always\(\)\n/ },
   {
     file: path.join('..', '..', 'scripts', 'templates', 'scheduled-llm-session.yml'),
     label: 'scripts/templates/scheduled-llm-session.yml',

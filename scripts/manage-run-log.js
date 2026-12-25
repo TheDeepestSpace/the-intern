@@ -132,21 +132,21 @@ async function resolveRemoteUrl() {
 // Same retry-on-non-fast-forward shape as manage-codex-log.js's
 // pushWithRetry: concurrent failures across different runs can race on this
 // single shared branch.
-function pushWithRetry(remoteUrl, gitOpts, prepare, { maxAttempts = 3 } = {}) {
+function pushWithRetry(remoteUrl, gitOpts, prepare, { maxAttempts = 3, branch = BRANCH_NAME } = {}) {
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     runGit(['checkout', '--detach'], { ...gitOpts, allowFailure: true });
-    runGit(['branch', '-D', BRANCH_NAME], { ...gitOpts, allowFailure: true });
-    runGit(['fetch', remoteUrl, `${BRANCH_NAME}:${BRANCH_NAME}`], { ...gitOpts, allowFailure: true });
+    runGit(['branch', '-D', branch], { ...gitOpts, allowFailure: true });
+    runGit(['fetch', remoteUrl, `${branch}:${branch}`], { ...gitOpts, allowFailure: true });
 
     prepare();
 
     try {
-      runGit(['push', remoteUrl, BRANCH_NAME], gitOpts);
+      runGit(['push', remoteUrl, branch], gitOpts);
       return;
     } catch (err) {
       const isRejected = /non-fast-forward|fetch first/i.test(err.message);
       if (isRejected && attempt < maxAttempts) {
-        console.warn(`Push to ${BRANCH_NAME} was rejected (attempt ${attempt}/${maxAttempts}), retrying: ${err.message}`);
+        console.warn(`Push to ${branch} was rejected (attempt ${attempt}/${maxAttempts}), retrying: ${err.message}`);
         continue;
       }
       throw err;
@@ -162,7 +162,7 @@ function isExpiredDir(dirName, now = new Date(), days = RETENTION_DAYS) {
 
 // Runs `fn(worktreeDir, gitOpts)` in a throwaway detached worktree so the
 // caller's own checkout never ends up on the log branch.
-async function withWorktree(fn) {
+async function withWorktree(fn, branch = BRANCH_NAME) {
   ensureSafeDirectory();
   const worktreeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'run-log-'));
   const gitOpts = { cwd: worktreeDir };
@@ -173,10 +173,10 @@ async function withWorktree(fn) {
     runGit(['config', 'user.email', '308992161+the-intern-bot[bot]@users.noreply.github.com'], { ...gitOpts, allowFailure: true });
     return await fn(worktreeDir, gitOpts);
   } finally {
-    runGit(['branch', '-D', BRANCH_NAME], { ...gitOpts, allowFailure: true });
+    runGit(['branch', '-D', branch], { ...gitOpts, allowFailure: true });
     runGit(['worktree', 'remove', '--force', worktreeDir], { allowFailure: true });
     fs.rmSync(worktreeDir, { recursive: true, force: true });
-    runGit(['branch', '-D', `${BRANCH_NAME}-squashed`], { allowFailure: true });
+    runGit(['branch', '-D', `${branch}-squashed`], { allowFailure: true });
   }
 }
 
@@ -335,6 +335,13 @@ if (require.main === module) {
       if (process.argv.includes('--prune')) {
         await pruneRunLogs();
       } else {
+        // Claude transcripts first (issue #395) so any warning it prints
+        // lands in $LOG_FILE before saveRunLog snapshots it.
+        try {
+          await require('./manage-claude-log.js').saveClaudeLog({ info: infoFromEnv() });
+        } catch (err) {
+          console.warn(`::warning::Unexpected error saving Claude logs: ${redactSecrets(err instanceof Error ? err.message : String(err))}`);
+        }
         await saveRunLog({ logFile: process.env.LOG_FILE || undefined, info: infoFromEnv() });
       }
     } catch (err) {
@@ -347,4 +354,6 @@ if (require.main === module) {
 module.exports = {
   BRANCH_NAME, LOG_DIR, RETENTION_DAYS, MAX_LOG_BYTES,
   getLogPath, redactSecrets, buildHeader, isExpiredDir, saveRunLog, pruneRunLogs, infoFromEnv,
+  // Shared with save-agent-report.js and manage-claude-log.js (generic over the branch name).
+  runGit, ensureSafeDirectory, resolveRemoteUrl, pushWithRetry, withWorktree, sanitizeSlug, formatDate,
 };

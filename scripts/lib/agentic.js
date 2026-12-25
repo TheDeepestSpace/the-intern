@@ -19,19 +19,23 @@ const SYSTEM_FIELDS = {
 // Non-LLM scheduled jobs a `schedule` agent may run (`job:`). The code behind
 // each name lives in scripts/; yaml only decides when, how long, under which
 // concurrency group and with which tunables.
-const JOBS = ['nightly-crawl', 'cleanup-data-branches', 'update-model-list', 'poll-pending-retries'];
+const JOBS = ['nightly-crawl', 'cleanup-data-branches', 'update-model-list', 'poll-pending-retries', 'repo-schedules'];
 const SCOPES = ['read', 'read/write'];
 // Access name meaning every repo the GitHub App is installed in.
 const ALL_REPOS = '*';
 const ACTION_KINDS = ['dispatch_agent', 'dispatch_workflow', 'comment', 'label', 'open_issue'];
 const PARAM_TYPES = ['string', 'integer', 'boolean'];
 const COMMENT_ON = ['issue', 'pr', 'review_thread'];
+// `id-token` is a GitHub Actions workflow permission, not an installation-token
+// one: only scheduled job agents may declare it (see validateAgent).
+const JOB_ONLY_PERMISSIONS = ['id-token'];
+const INPUT_TYPES = ['string', 'boolean'];
 const PERMISSIONS = ['contents', 'issues', 'pull_requests', 'workflows', 'actions', 'checks', 'statuses'];
 const AGENT_KEYS = ['trigger', 'access', 'prompt', 'prompt_file', 'prompt_append', 'backend', 'model',
   'effort', 'timeout', 'limits', 'actions', 'permissions', 'secrets', 'network', 'tools',
-  'request', 'job', 'concurrency', 'settings'];
+  'request', 'job', 'concurrency', 'settings', 'save_report'];
 const DEFAULT_KEYS = ['backend', 'model', 'effort', 'timeout', 'limits'];
-const TOP_KEYS = ['version', 'bot', 'defaults', 'repos', 'allowed_owners', 'prompt_repos', 'snippets', 'dispatch', 'relays', 'agents'];
+const TOP_KEYS = ['version', 'bot', 'defaults', 'repos', 'allowed_owners', 'prompt_repos', 'snippets', 'dispatch', 'repo_schedules', 'relays', 'review', 'agents'];
 const REPO_RE = /^[\w.-]+\/[\w.-]+$/;
 const VAR_RE = /\$([a-z_][a-z0-9_]*(?:\.[a-z_][a-z0-9_]*)*)/gi;
 const ONLY_VAR_RE = /^\$([a-z_][a-z0-9_]*(?:\.[a-z_][a-z0-9_]*)*)$/i;
@@ -311,7 +315,7 @@ function validateTrigger(name, trigger, spec, errors) {
       break;
     }
     case 'schedule':
-      unknownKeys(def, ['cron', 'projects'], w, errors);
+      unknownKeys(def, ['cron', 'projects', 'inputs'], w, errors);
       if (typeof def.cron !== 'string' || def.cron.trim().split(/\s+/).length !== 5) {
         errors.push(`${w}.cron: 5-field cron expression required`);
       }
@@ -325,6 +329,22 @@ function validateTrigger(name, trigger, spec, errors) {
           for (const p of def.projects) {
             if (!(p in spec.repos)) errors.push(`${w}.projects: undefined repo alias '${p}' (projects are picked from 'repos:')`);
           }
+        }
+      }
+      // `inputs`: workflow_dispatch inputs of the generated workflow
+      // (manual dry-runs); the job's script reads them from the event.
+      if (def.inputs !== undefined) {
+        if (!isObj(def.inputs)) errors.push(`${w}.inputs: must be a map of input name -> spec`);
+        else for (const [k, v] of Object.entries(def.inputs)) {
+          const iw = `${w}.inputs.${k}`;
+          if (!/^[a-z][a-z0-9_]*$/.test(k)) errors.push(`${iw}: invalid input name`);
+          if (!isObj(v)) { errors.push(`${iw}: must be a map`); continue; }
+          unknownKeys(v, ['description', 'type', 'default', 'required'], iw, errors);
+          if (typeof v.description !== 'string' || !v.description.trim()) errors.push(`${iw}.description: required`);
+          const type = v.type ?? 'string';
+          if (!INPUT_TYPES.includes(type)) errors.push(`${iw}.type: must be ${INPUT_TYPES.join('|')}`);
+          if (v.default !== undefined && typeof v.default !== type) errors.push(`${iw}.default: must be a ${type}`);
+          if (v.required !== undefined && typeof v.required !== 'boolean') errors.push(`${iw}.required: must be a boolean`);
         }
       }
       break;
@@ -393,9 +413,13 @@ function validateAgent(name, agent, spec, errors) {
   if (agent.permissions !== undefined) {
     if (!isObj(agent.permissions)) errors.push(`${where}.permissions: must be a map`);
     else for (const [k, v] of Object.entries(agent.permissions)) {
-      if (!PERMISSIONS.includes(k)) errors.push(`${where}.permissions.${k}: unknown permission`);
+      if (!PERMISSIONS.includes(k) && !(JOB_ONLY_PERMISSIONS.includes(k) && agent.job !== undefined)) errors.push(`${where}.permissions.${k}: unknown permission`);
       else if (!['read', 'write'].includes(v)) errors.push(`${where}.permissions.${k}: must be read|write`);
     }
+    // Explicit permissions replace the derived set, so they may narrow but
+    // never silently widen a read-only access list.
+    const ro = Array.isArray(agent.access?.repos) && agent.access.repos.length && agent.access.repos.every(r => r && r.scope === 'read');
+    if (ro && agent.permissions.contents === 'write') errors.push(`${where}.permissions.contents: write contradicts a read-only access list`);
   }
   if (agent.secrets !== undefined && !(Array.isArray(agent.secrets) && agent.secrets.every(s => /^[A-Z][A-Z0-9_]*$/.test(s)))) {
     errors.push(`${where}.secrets: must be a list of secret names`);
@@ -414,6 +438,8 @@ function validateAgent(name, agent, spec, errors) {
     if (kind === 'schedule' && tdef.projects !== undefined) {
       errors.push(`${where}.trigger.schedule.projects: only valid on a scheduled LLM agent (jobs take no pick)`);
     }
+  } else if (kind === 'schedule' && tdef.inputs !== undefined) {
+    errors.push(`${where}.trigger.schedule.inputs: only valid on a job agent (LLM agents have the fixed \`project\` input)`);
   }
   // Scheduled LLM sessions run with nobody watching, so their reach is locked
   // down harder than event-triggered agents: never '*', only declared `repos:`
@@ -436,6 +462,10 @@ function validateAgent(name, agent, spec, errors) {
   if (agent.concurrency !== undefined) {
     if (kind !== 'schedule') errors.push(`${where}.concurrency: only valid with a schedule trigger`);
     else if (typeof agent.concurrency !== 'string' || !/^[\w.-]+$/.test(agent.concurrency)) errors.push(`${where}.concurrency: must be a group name`);
+  }
+  if (agent.save_report !== undefined) {
+    if (kind !== 'schedule' || isJob) errors.push(`${where}.save_report: only valid on a scheduled LLM agent`);
+    else if (typeof agent.save_report !== 'string' || !/^[a-z][a-z0-9-]*$/.test(agent.save_report)) errors.push(`${where}.save_report: must be a branch name (lowercase letters, digits, hyphens)`);
   }
   if (agent.settings !== undefined) {
     if (!isJob) errors.push(`${where}.settings: only valid on a job agent`);
@@ -598,15 +628,19 @@ function validateAction(where, a, spec, ctx, accessAliases, errors) {
 // repos it may grant the agent, the callbacks it may request and the prompt
 // sources (repo + path/ref globs) it may use. Anything not listed is rejected.
 const DISPATCH_KEYS = ['max_attempts', 'callers'];
-const CALLER_KEYS = ['repos', 'access', 'callbacks', 'prompts', 'inline_prompt'];
+const CALLER_KEYS = ['repos', 'access', 'callbacks', 'prompts', 'inline_prompt', 'target_scope'];
 const DISPATCH_REQUEST_KEYS = ['prompt', 'backend', 'model', 'effort', 'repo', 'issue', 'pr', 'access', 'callback',
-  'context', 'attempt', 'max_attempts'];
+  'context', 'attempt', 'max_attempts', 'repo_scope', 'timeout'];
 const REPO_PATTERN_RE = /^[\w.-]+\/(?:[\w.-]+|\*)$/;
 const WORKFLOW_RE = /^[\w.-]+\.ya?ml$/;
 const PROMPT_SOURCE_RE = /^([\w.-]+\/[\w.-]+):([^@\s]+)@(\S+)$/;
 const MAX_DISPATCH_ACCESS = 10;
 // In a caller's `access`, stands for the dispatch's own (already `repos`-checked) target repo.
 const TARGET_PLACEHOLDER = '$target';
+// In a prompt source `ref`: the prompt repo's default branch (resolved at fetch
+// time and pinned to a sha like any ref). Matches only a `$default` entry in the
+// caller's `refs`, never a glob, so `refs: ['*']` does not grant it.
+const DEFAULT_REF = '$default';
 const MAX_DISPATCH_PROMPT = 60000;
 const MAX_DISPATCH_CONTEXT = 8000;
 const DEFAULT_MAX_ATTEMPTS_CAP = 5;
@@ -650,12 +684,40 @@ function validateDispatch(spec, errors) {
       const w = `${where}.prompts[${i}]`;
       if (!isObj(pr)) { errors.push(`${w}: must be a map`); continue; }
       unknownKeys(pr, ['repo', 'paths', 'refs'], w, errors);
-      if (typeof pr.repo !== 'string' || !(pr.repo in spec.repos || REPO_RE.test(pr.repo))) errors.push(`${w}.repo: undefined repo alias '${pr.repo}'`);
+      if (pr.repo !== TARGET_PLACEHOLDER && (typeof pr.repo !== 'string' || !(pr.repo in spec.repos || REPO_RE.test(pr.repo)))) errors.push(`${w}.repo: undefined repo alias '${pr.repo}'`);
       globs(pr.paths, `${w}.paths`);
       globs(pr.refs, `${w}.refs`); // a ref is always required: prompts are pinned
     }
     if (c.inline_prompt !== undefined && typeof c.inline_prompt !== 'boolean') errors.push(`${where}.inline_prompt: must be a boolean`);
+    // Ceiling for the scope of the dispatch's own target repo (default read/write).
+    if (c.target_scope !== undefined && !SCOPES.includes(c.target_scope)) errors.push(`${where}.target_scope: must be one of ${SCOPES.join('|')}`);
   }
+}
+
+// --- repo_schedules: allowlist for cross-repo scheduled jobs ----------------
+// Repos whose `.the-intern/schedules.yaml` the hourly collector may read and run
+// (docs/repo-schedules.md). Default-deny: installing the app and adding a file
+// is not enough. Entries are aliases or owner/repo; no wildcards.
+function validateRepoSchedules(spec, errors) {
+  const rs = spec.repo_schedules;
+  if (!isObj(rs)) return errors.push('repo_schedules: must be a map');
+  unknownKeys(rs, ['repos'], 'repo_schedules', errors);
+  if (rs.repos === undefined) return;
+  if (!Array.isArray(rs.repos)) return errors.push('repo_schedules.repos: must be a list');
+  rs.repos.forEach((r, i) => {
+    if (typeof r !== 'string' || !(r in spec.repos || REPO_RE.test(r))) errors.push(`repo_schedules.repos[${i}]: undefined repo alias or owner/repo '${r}'`);
+    else if (!allowedOwners(spec).has(lc(String(spec.repos[r] || r).split('/')[0]))) errors.push(`repo_schedules.repos[${i}]: owner of '${r}' is not allowlisted`);
+  });
+}
+
+// Resolved owner/repo list the collector may read (aliases expanded, deduped).
+function repoScheduleRepos(spec) {
+  const out = [];
+  for (const r of ((spec.repo_schedules || {}).repos || [])) {
+    const full = spec.repos[r] || r;
+    if (!out.some(o => lc(o) === lc(full))) out.push(full);
+  }
+  return out;
 }
 
 // alias | owner/repo | owner/* against a concrete owner/repo.
@@ -772,13 +834,31 @@ function normalizeDispatch(spec, event) {
   if (m) {
     const [, srepo, spath, sref] = m;
     if (spath.startsWith('/') || spath.split('/').includes('..') || sref.includes('..')) return fail('prompt source path/ref is not a safe relative reference');
-    const ok = (c.prompts || []).some(g => repoPatternMatches(spec, g.repo, srepo)
-      && g.paths.some(p => globToRegExp(p).test(spath)) && g.refs.some(r => globToRegExp(r).test(sref)));
+    const isDefault = sref === DEFAULT_REF;
+    const ok = (c.prompts || []).some(g => (g.repo === TARGET_PLACEHOLDER ? !!repo && lc(repo) === lc(srepo) : repoPatternMatches(spec, g.repo, srepo))
+      && g.paths.some(p => globToRegExp(p).test(spath))
+      && (isDefault ? g.refs.includes(DEFAULT_REF) : g.refs.some(r => r !== DEFAULT_REF && globToRegExp(r).test(sref))));
     if (!ok) return fail(`prompt source ${srepo}:${spath}@${sref} is not allowed for caller '${caller}'`);
-    promptSource = { repo: srepo, path: spath, ref: sref };
+    // ref '' = the repo's default branch (fetch-prompt-file resolves and pins the sha).
+    promptSource = { repo: srepo, path: spath, ref: isDefault ? '' : sref };
   } else {
     if (c.inline_prompt !== true) return fail(`inline prompts are not allowed for caller '${caller}'`);
     inlinePrompt = rawPrompt;
+  }
+
+  // Scope of the target repo's token: `read` always allowed; `read/write` (the
+  // default) only up to the caller's `target_scope` ceiling.
+  let repoScope = 'read/write';
+  if (req.repo_scope !== undefined) {
+    if (!SCOPES.includes(req.repo_scope)) return fail(`repo_scope must be one of ${SCOPES.join('|')}`);
+    repoScope = req.repo_scope;
+  }
+  if (repoScope === 'read/write' && (c.target_scope || 'read/write') !== 'read/write') return fail(`caller '${caller}' may only grant ${c.target_scope} on its target repo`);
+  // Run timeout, only ever lowering the agent's own (resolveAgent takes the min).
+  let timeoutSeconds = null;
+  if (req.timeout !== undefined) {
+    timeoutSeconds = typeof req.timeout === 'string' ? parseDuration(req.timeout) : null;
+    if (timeoutSeconds === null || timeoutSeconds < 60) return fail(`invalid timeout '${req.timeout}'`);
   }
 
   const backend = req.backend ? String(req.backend).toLowerCase() : '';
@@ -787,7 +867,7 @@ function normalizeDispatch(spec, event) {
       repo, author: caller, issue_number: pr ?? issue ?? '', text: inlinePrompt ?? '',
       params: backend ? { backend } : {},
       dispatch: {
-        caller, repo, issue, pr, attempt, max_attempts: maxAttempts, model: req.model || '', effort: req.effort || '',
+        caller, repo, repo_scope: repoScope, timeout_seconds: timeoutSeconds, issue, pr, attempt, max_attempts: maxAttempts, model: req.model || '', effort: req.effort || '',
         backend, access: extra, callback, context: { ...context, attempt, max_attempts: maxAttempts },
         prompt_source: promptSource,
       },
@@ -832,7 +912,9 @@ function loadSpecObject(raw) {
     prompt_repos: raw.prompt_repos || [],
     snippets: raw.snippets || {},
     dispatch: raw.dispatch || {},
+    repo_schedules: raw.repo_schedules || {},
     relays: raw.relays || {},
+    review: raw.review || {},
     agents: raw.agents || {},
   };
   if (typeof spec.bot !== 'string' || !/^[\w-]+$/.test(spec.bot)) errors.push('bot: must be a GitHub login');
@@ -856,14 +938,48 @@ function loadSpecObject(raw) {
     if (!(r in spec.repos) && !REPO_RE.test(r)) errors.push(`prompt_repos: undefined repo alias '${r}'`);
   }
   validateRelays(spec, errors);
+  validateReview(spec, errors);
   if (!isObj(spec.agents) || !Object.keys(spec.agents).length) {
     errors.push('agents: at least one agent required');
     return { spec: null, errors };
   }
   validateDispatch(spec, errors);
+  validateRepoSchedules(spec, errors);
   for (const [name, agent] of Object.entries(spec.agents)) validateAgent(name, agent, spec, errors);
   if (!errors.length) checkAmbiguity(spec, errors);
   return { spec: errors.length ? null : spec, errors };
+}
+
+// Auto-reviewer settings (README "Auto-reviewer"): which repos/branches it
+// covers, the round limit, and which backend/model reviews an author backend.
+const REVIEW_KEYS = ['max_rounds', 'repos', 'skip_head_branches', 'reviewers'];
+function validateReview(spec, errors) {
+  const r = spec.review;
+  if (!isObj(r)) { errors.push('review: must be a map'); spec.review = {}; return; }
+  unknownKeys(r, REVIEW_KEYS, 'review', errors);
+  if (r.max_rounds !== undefined && !(Number.isInteger(r.max_rounds) && r.max_rounds >= 1 && r.max_rounds <= 10)) {
+    errors.push('review.max_rounds: integer 1-10');
+  }
+  if (r.repos !== undefined) {
+    if (!Array.isArray(r.repos)) errors.push('review.repos: must be a list of repo aliases');
+    else for (const x of r.repos) {
+      if (!(x in spec.repos) && !REPO_RE.test(x)) errors.push(`review.repos: undefined repo alias '${x}'`);
+    }
+  }
+  if (r.skip_head_branches !== undefined && !(Array.isArray(r.skip_head_branches) && r.skip_head_branches.every(g => typeof g === 'string'))) {
+    errors.push('review.skip_head_branches: must be a list of globs');
+  }
+  if (r.reviewers !== undefined) {
+    if (!isObj(r.reviewers)) errors.push('review.reviewers: must be a map of author backend -> {backend, model}');
+    else for (const [author, def] of Object.entries(r.reviewers)) {
+      const w = `review.reviewers.${author}`;
+      if (author !== 'default' && !BACKEND_KEYWORDS.includes(author)) errors.push(`${w}: author backend must be ${BACKEND_KEYWORDS.join('|')}|default`);
+      if (!isObj(def)) { errors.push(`${w}: must be {backend, model}`); continue; }
+      unknownKeys(def, ['backend', 'model'], w, errors);
+      if (def.backend !== undefined && !BACKEND_KEYWORDS.includes(def.backend)) errors.push(`${w}.backend: must be ${BACKEND_KEYWORDS.join('|')}`);
+      if (def.model !== undefined && (typeof def.model !== 'string' || !/^[\w.:\-/\[\]]+$/.test(def.model))) errors.push(`${w}.model: invalid model name`);
+    }
+  }
 }
 
 // Relays: a push to a data repo that touches given paths fires a
@@ -1121,7 +1237,10 @@ function matchAgent(spec, name, event) {
       // Stateless daily pick: a hash of the date (plus the agent name, so two
       // picking agents don't move in lockstep) indexes the list. No KV state;
       // re-runs on the same day pick the same project.
-      alias = def.projects[hashString(`${event.date || ''}:${name}`) % def.projects.length];
+      const skip = (event.skip || []).map(lc);
+      const eligible = def.projects.filter(p => !skip.includes(lc(toRepo(spec, p))));
+      if (!eligible.length) return { kind, values: {}, noProject: true };
+      alias = eligible[hashString(`${event.date || ''}:${name}`) % eligible.length];
     }
     return { kind, values: { repo: toRepo(spec, alias), project: alias } };
   }
@@ -1218,7 +1337,7 @@ function resolveAgent(spec, name, match) {
     // The prompt source is fetched with its own read-only token, so it is not
     // listed here. A repo listed twice keeps the wider scope.
     const wanted = [
-      ...(dispatch.repo ? [{ repo: dispatch.repo, scope: 'read/write' }] : []),
+      ...(dispatch.repo ? [{ repo: dispatch.repo, scope: dispatch.repo_scope || 'read/write' }] : []),
       ...dispatch.access,
     ];
     for (const w of wanted) {
@@ -1252,7 +1371,7 @@ function resolveAgent(spec, name, match) {
     backend: dispatch?.backend || resolveSetting(pick('backend', 'claude'), ctx),
     model: dispatch?.model || resolveSetting(pick('model', 'default'), ctx),
     effort: dispatch?.effort || resolveSetting(pick('effort', 'default'), ctx),
-    timeout_seconds: parseDuration(pick('timeout', '360m')),
+    timeout_seconds: Math.min(parseDuration(pick('timeout', '360m')), dispatch?.timeout_seconds || Infinity),
     limits: { max_runs_per_hour: (agent.limits || d.limits || {}).max_runs_per_hour ?? null },
     access,
     permissions: agent.permissions || {},
@@ -1340,6 +1459,14 @@ function route(spec, event) {
       return (t.comment ?? t.ci_failure ?? t.merge_conflict)?.head_branch !== undefined;
     });
     if (routed.length === 1) return routed[0];
+  }
+  // An explicit verb (`@bot review`) is more specific than the catch-all `*`.
+  if (hits.length > 1) {
+    const verbed = hits.filter(h => {
+      const c = spec.agents[h.name].trigger.comment;
+      return c !== undefined && c !== null && c.verb !== undefined && c.verb !== '*';
+    });
+    if (verbed.length === 1) return verbed[0];
   }
   if (hits.length > 1) throw new Error(`ambiguous: ${hits.map(h => h.name).join(', ')} all match`);
   return hits[0] || null;
@@ -1529,5 +1656,5 @@ function eventFromTelegram(message) {
 
 module.exports = {
   loadSpecObject, matchRelays, explainRelays, matchAgent, route, resolveAgent, resolveAction, explain, accessAllows, branchPattern,
-  parseDuration, eventFromWebhook, eventFromTelegram, eventFromSystem, eventFromDispatch, normalizeDispatch, systemActors, headBranchRoutes, headBranchMatches, botLogin, ALL_REPOS, JOBS,
+  parseDuration, eventFromWebhook, eventFromTelegram, eventFromSystem, eventFromDispatch, normalizeDispatch, systemActors, headBranchRoutes, headBranchMatches, botLogin, ALL_REPOS, JOBS, repoScheduleRepos,
 };
