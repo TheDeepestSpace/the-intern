@@ -500,6 +500,33 @@ describe('specage routes can request a re-review after pushing', () => {
   });
 });
 
+describe('save_report', () => {
+  const sched = extra => `
+  r:
+    trigger: { schedule: { cron: '0 1 * * *' } }
+    access: { repos: [{ name: proj, scope: read }] }
+    prompt: hi
+    request: go
+    concurrency: r
+${extra}`;
+  it('accepts a branch name on a scheduled LLM agent', () => {
+    expect(errs(sched('    save_report: my-reports'))).toEqual([]);
+  });
+  it('rejects a bad branch name', () => {
+    expect(errs(sched('    save_report: Bad Branch')).join('\n')).toMatch(/save_report: must be a branch name/);
+  });
+  it('rejects it on a non-schedule agent', () => {
+    const e = errs(`
+  c:
+    trigger: { comment: { verb: '*', on: [issue] } }
+    access: { repos: [{ name: proj, scope: read }] }
+    prompt: hi
+    save_report: x
+`);
+    expect(e.join('\n')).toMatch(/save_report: only valid on a scheduled LLM agent/);
+  });
+});
+
 describe('auto-reviewer config and routing', () => {
   const spec = loadSpec(rootText).spec;
   const ev = (o = {}) => ({ kind: 'comment', repo: 'TheDeepestSpace/the-intern', author: 'TheDeepestSpace', on: 'pr', issue_number: 3, body: '@the-intern-bot review', implicit: false, head_ref: 'feat/x', review_state: '', ...o });

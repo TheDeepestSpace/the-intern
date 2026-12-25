@@ -85,6 +85,7 @@ function varsFor(name, agent, defaults) {
   };
   const writes = ((agent.access || {}).repos || []).some((r) => r.scope === 'read/write');
   Object.assign(vars, writes ? WRITE_NOTE : READ_NOTE);
+  if (agent.save_report) vars.REPORT_BRANCH = agent.save_report;
   if (agent.concurrency) vars.CONCURRENCY = agent.concurrency;
   for (const [k, v] of Object.entries(agent.permissions || {})) vars[`PERMISSION_${k.toUpperCase().replace(/-/g, '_')}`] = v;
   return vars;
@@ -123,6 +124,10 @@ function render(name, agent, template, templateRel, defaults = {}) {
   const isJob = isJobSchedule(agent);
   if (!isJob && !agent.concurrency) throw new Error(`${name}: scheduled LLM agents must set \`concurrency\``);
   const vars = varsFor(name, agent, defaults);
+  // `# {{#SAVE_REPORT}}` … `# {{/SAVE_REPORT}}` marker lines delimit blocks kept
+  // only for agents with `save_report` (the markers themselves never appear).
+  const keep = Boolean(agent.save_report);
+  template = template.replace(/^[ \t]*# \{\{#SAVE_REPORT\}\}\n([\s\S]*?)^[ \t]*# \{\{\/SAVE_REPORT\}\}\n/gm, (m, inner) => (keep ? inner : ''));
   const body = substitute(template, vars, `${name} (${templateRel})`);
   verify(name, agent, body, isJob);
   const header = `${MARKER}\n# Source: agentic.yaml agent \`${name}\` + scripts/templates/${templateRel}\n# Regenerate with: npm run generate\n\n`;
