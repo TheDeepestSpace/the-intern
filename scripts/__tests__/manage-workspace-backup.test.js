@@ -5,6 +5,7 @@ import { execSync, execFileSync } from 'node:child_process';
 import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach, vi } from 'vitest';
 import {
   getBranchName,
+  getCommitsBranchName,
   collectWorkspaceState,
   collectTranscriptFiles,
   saveBackup,
@@ -110,6 +111,50 @@ describe('manage-workspace-backup', () => {
   describe('getBranchName', () => {
     it('sanitizes non-alphanumeric characters in the repo name', () => {
       expect(getBranchName('acme/weird.repo!name', '3')).toBe('workspace/acme-weird-repo-name/3');
+    });
+  });
+
+  describe('size-safe backup (issue #369)', () => {
+    it('skips large untracked files but still backs up the rest', () => {
+      const work = newWorkDir('large-untracked');
+      process.chdir(work);
+      fs.writeFileSync(path.join(work, 'small.txt'), 'hello\n');
+      fs.writeFileSync(path.join(work, 'golden.png'), Buffer.alloc(2048, 1));
+      const { diffPatch, fileListing } = collectWorkspaceState({ maxFileBytes: 1024 });
+      expect(diffPatch).toContain('small.txt');
+      expect(diffPatch).not.toContain('golden.png');
+      expect(fileListing).toContain('golden.png (2048 bytes)');
+      expect(fileListing).toContain('NOT backed up');
+    });
+
+    it('leaves large files out of commits.patch and reports hasAheadCommits', () => {
+      const work = newWorkDir('large-ahead');
+      process.chdir(work);
+      sh('git checkout -b feature', work);
+      fs.writeFileSync(path.join(work, 'keep.txt'), 'keep\n');
+      fs.writeFileSync(path.join(work, 'big.bin'), Buffer.alloc(2048, 2));
+      sh('git add -A && git commit -m "add files"', work);
+      const baseline = path.join(tmpRoot, 'baseline.txt');
+      fs.writeFileSync(baseline, sh('git rev-parse HEAD~1', work));
+      const state = collectWorkspaceState({ baselineShaFile: baseline, maxFileBytes: 1024 });
+      expect(state.hasAheadCommits).toBe(true);
+      expect(state.commitsPatch).toContain('keep.txt');
+      expect(state.commitsPatch).not.toContain('big.bin');
+      expect(state.fileListing).toContain('big.bin (2048 bytes)');
+    });
+
+    it('pushes unpushed commits as a branch ref and keeps an existing patch when the new one is empty', async () => {
+      const work = newWorkDir('ahead-ref');
+      process.chdir(work);
+      fs.writeFileSync(path.join(work, 'a.txt'), 'a\n');
+      sh('git add -A && git commit -m "local"', work);
+      await saveBackup('acme/repo', '5', { diffPatch: 'diff --git x\n', commitsPatch: '', fileListing: '', hasAheadCommits: true });
+      const refs = sh(`git ls-remote ${dataRemoteDir}`, work);
+      expect(refs).toContain(`refs/heads/${getCommitsBranchName('acme/repo', '5')}`);
+
+      await saveBackup('acme/repo', '5', { diffPatch: '', commitsPatch: '', fileListing: 'skipped big' });
+      const kept = sh(`git --git-dir=${dataRemoteDir} show ${getBranchName('acme/repo', '5')}:diff.patch`, work);
+      expect(kept).toContain('diff --git x');
     });
   });
 
@@ -321,7 +366,7 @@ describe('manage-workspace-backup', () => {
       const bytes = require('crypto').randomBytes(8 * 1024 * 1024);
       fs.writeFileSync(path.join(work, 'large.bin'), bytes);
 
-      const { diffPatch, commitsPatch } = collectWorkspaceState({});
+      const { diffPatch, commitsPatch } = collectWorkspaceState({ maxFileBytes: 100 * 1024 * 1024 });
 
       expect(commitsPatch).toBe('');
       expect(diffPatch).toContain('large.bin');
@@ -339,7 +384,7 @@ describe('manage-workspace-backup', () => {
       sh('git add large.bin', work);
       sh('git commit -m "add large binary file"', work);
 
-      const { diffPatch, commitsPatch } = collectWorkspaceState({ baselineShaFile: baselineFile });
+      const { diffPatch, commitsPatch } = collectWorkspaceState({ baselineShaFile: baselineFile, maxFileBytes: 100 * 1024 * 1024 });
 
       expect(diffPatch).toBe('');
       expect(commitsPatch).toContain('add large binary file');

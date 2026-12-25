@@ -35,6 +35,14 @@ const MAX_COMMITS_PATCH_BYTES = 1024 * 1024 * 90;
 // and restoring it on the next dispatch would dump it back as an uncommitted
 // change for the agent to (wrongly) review and commit.
 const EXCLUDED_PATHS = ['session_result.txt'];
+// Per-file ceiling for the working-tree/ahead-commit backup. Large binaries
+// (e.g. golden screenshots) are skipped — listed in file-listing.txt with
+// their size — so one huge file can't sink the backup of everything else
+// (issue #369). Overridable via WORKSPACE_BACKUP_MAX_FILE_BYTES.
+const MAX_FILE_BYTES = 5 * 1024 * 1024;
+// Unpushed commits are also preserved as a real branch ref on the-intern-data
+// so they survive even when commits.patch had to be skipped.
+const COMMITS_BRANCH_PREFIX = 'workspace-commits';
 // Debugging aid only (see collectTranscriptFiles below) — capped so a crash
 // mid-session doesn't push an unbounded, possibly secret-containing
 // transcript into the-intern-data. The tail is what matters for debugging a
@@ -132,6 +140,55 @@ function runGitToFileSized(cmd, maxBytes, options = {}) {
     fs.closeSync(fd);
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+}
+
+function getCommitsBranchName(targetRepo, issueNumber) {
+  return `${COMMITS_BRANCH_PREFIX}/${sanitizeSlug(targetRepo)}/${sanitizeSlug(issueNumber)}`;
+}
+
+// argv-based (no shell) git, for commands taking file names from the tree.
+function gitArgsToFile(args, { trim = false } = {}) {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'workspace-backup-git-'));
+  const outFile = path.join(tmpDir, 'output');
+  const fd = fs.openSync(outFile, 'w');
+  try {
+    execFileSync('git', args, { stdio: ['ignore', fd, 'pipe'], maxBuffer: LARGE_BUFFER });
+    const out = fs.readFileSync(outFile, 'utf8');
+    return trim ? out.trim() : out;
+  } catch (err) {
+    const detail = (err.stderr || err.message || '').toString().trim();
+    throw new Error(`git ${args.join(' ')} failed: ${redactUrl(detail)}`);
+  } finally {
+    fs.closeSync(fd);
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+// Modified/untracked/staged working-tree files over maxFileBytes.
+function findLargeWorkingTreeFiles(maxFileBytes) {
+  const out = gitArgsToFile(['ls-files', '-m', '-o', '--exclude-standard', '-z']);
+  const staged = gitArgsToFile(['diff', '--cached', '--name-only', '-z', '--diff-filter=d', 'HEAD']);
+  const large = [];
+  for (const file of new Set([...out.split('\0'), ...staged.split('\0')].filter(Boolean))) {
+    try {
+      const { size } = fs.statSync(file);
+      if (size > maxFileBytes) large.push({ file, size });
+    } catch {
+      // Deleted file — nothing to size, still backed up as a deletion.
+    }
+  }
+  return large;
+}
+
+// Files touched by base..HEAD whose blob at HEAD is over maxFileBytes.
+function findLargeAheadFiles(base, maxFileBytes) {
+  const out = gitArgsToFile(['diff', '--name-only', '-z', '--diff-filter=d', `${base}..HEAD`]);
+  const large = [];
+  for (const file of out.split('\0').filter(Boolean)) {
+    const size = Number(gitBlobSize(`HEAD:${file}`));
+    if (size > maxFileBytes) large.push({ file, size });
+  }
+  return large;
 }
 
 function ensureSafeDirectory(dir = process.cwd()) {
@@ -256,30 +313,56 @@ function logUntrackedFiles() {
 // huge diff) is a genuine error, not "nothing to back up" — swallowing it
 // would make the caller believe the tree is clean and delete any existing
 // backup instead of preserving it.
-function collectWorkspaceState({ baselineShaFile, maxCommitsPatchBytes = MAX_COMMITS_PATCH_BYTES } = {}) {
+function collectWorkspaceState({
+  baselineShaFile,
+  maxCommitsPatchBytes = MAX_COMMITS_PATCH_BYTES,
+  maxFileBytes = Number(process.env.WORKSPACE_BACKUP_MAX_FILE_BYTES) || MAX_FILE_BYTES,
+} = {}) {
   const listingLines = [];
   const untrackedLines = logUntrackedFiles();
   if (untrackedLines.length > 0) {
     listingLines.push('untracked files:', ...untrackedLines);
   }
 
-  const pathspec = ['.', ...EXCLUDED_PATHS.map(p => `":(exclude)${p}"`)].join(' ');
-  runGit(`add -A -- ${pathspec}`);
-  const diffPatch = runGitToFile(`diff --cached HEAD --binary`, { trim: false });
+  const skipped = findLargeWorkingTreeFiles(maxFileBytes);
+  const excludes = [...EXCLUDED_PATHS, ...skipped.map(f => f.file)].map(p => `:(exclude,literal)${p}`);
+  for (const { file, size } of skipped) {
+    console.warn(`::warning::workspace-backup: skipping large file ${file} (${size} bytes > ${maxFileBytes})`);
+  }
+  if (skipped.length > 0) {
+    if (listingLines.length > 0) listingLines.push('');
+    listingLines.push(`skipped large working-tree files (> ${maxFileBytes} bytes, NOT backed up):`,
+      ...skipped.map(f => `${f.file} (${f.size} bytes)`));
+  }
+
+  execFileSync('git', ['add', '-A', '--', '.', ...excludes], { stdio: ['ignore', 'pipe', 'pipe'] });
+  const diffPatch = gitArgsToFile(['diff', '--cached', 'HEAD', '--binary']);
+  let hasAheadCommits = false;
 
   const base = resolveAheadBase(baselineShaFile);
   let commitsPatch = '';
   if (base) {
     const commitCount = runGit(`rev-list --count ${base}..HEAD`, { allowFailure: true }) || '(unknown)';
     console.log(`workspace-backup: ahead-base=${base} commits-ahead=${commitCount}`);
+    hasAheadCommits = Number(commitCount) > 0;
     const aheadFileLines = logAheadCommitFiles(base);
+    const largeAhead = findLargeAheadFiles(base, maxFileBytes);
+    for (const { file, size } of largeAhead) {
+      console.warn(`::warning::workspace-backup: large file ${file} (${size} bytes) left out of commits.patch`);
+    }
+    if (largeAhead.length > 0) {
+      listingLines.push('', `large files left out of commits.patch (> ${maxFileBytes} bytes; still on the ${COMMITS_BRANCH_PREFIX} branch):`,
+        ...largeAhead.map(f => `${f.file} (${f.size} bytes)`));
+    }
     if (aheadFileLines.length > 0) {
       if (listingLines.length > 0) listingLines.push('');
       listingLines.push(`ahead commits (base=${base}, commits-ahead=${commitCount}):`, ...aheadFileLines);
     }
 
+    const patchExcludes = [...EXCLUDED_PATHS, ...largeAhead.map(f => f.file)]
+      .map(p => `":(exclude,literal)${p.replace(/(["\\$`])/g, '\\$1')}"`).join(' ');
     const { tooLarge, size, content } = runGitToFileSized(
-      `format-patch ${base}..HEAD --binary --stdout`,
+      `format-patch ${base}..HEAD --binary --stdout -- . ${patchExcludes}`,
       maxCommitsPatchBytes,
       { trim: false }
     );
@@ -296,7 +379,7 @@ function collectWorkspaceState({ baselineShaFile, maxCommitsPatchBytes = MAX_COM
     }
   }
 
-  return { diffPatch, commitsPatch, fileListing: listingLines.join('\n') };
+  return { diffPatch, commitsPatch, fileListing: listingLines.join('\n'), hasAheadCommits };
 }
 
 // Best-effort: picks up the newest Claude session transcript (if any) plus
@@ -452,12 +535,26 @@ async function clearBackup(targetRepo, issueNumber) {
   }
 }
 
+// Best-effort: also pushes the unpushed local commits themselves as a branch
+// on the-intern-data, so they survive even if commits.patch was skipped
+// (too large / wrong base). Runs from cwd (the target checkout) since that's
+// where the commits live. Never fails the backup.
+function pushAheadCommits(remoteUrl, targetRepo, issueNumber) {
+  const ref = getCommitsBranchName(targetRepo, issueNumber);
+  try {
+    runGit(`${CLEAR_TARGET_REPO_EXTRAHEADER} push --force ${remoteUrl} HEAD:refs/heads/${ref}`);
+    console.log(`Pushed unpushed commits to the-intern-data:${ref}`);
+  } catch (err) {
+    console.warn(`::warning::Could not push unpushed commits to ${ref}: ${err.message}`);
+  }
+}
+
 // Pushes the collected diff/commits/transcript to the backup branch. Retries
 // on non-fast-forward like manage-summaries.js/manage-pending-retries.js —
 // a stray leftover branch from an ancient run and this run's write can race.
-async function saveBackup(targetRepo, issueNumber, { diffPatch, commitsPatch, transcriptFiles = [], fileListing = '' }) {
+async function saveBackup(targetRepo, issueNumber, { diffPatch: collectedDiffPatch, commitsPatch: collectedCommitsPatch, transcriptFiles = [], fileListing = '', hasAheadCommits = false }) {
   if (!targetRepo || !issueNumber) return;
-  if (!diffPatch && !commitsPatch && !fileListing) {
+  if (!collectedDiffPatch && !collectedCommitsPatch && !fileListing) {
     console.log('Nothing uncommitted or unpushed to back up; clearing any stale backup instead.');
     await clearBackup(targetRepo, issueNumber);
     return;
@@ -472,6 +569,10 @@ async function saveBackup(targetRepo, issueNumber, { diffPatch, commitsPatch, tr
     process.exitCode = 1;
     return;
   }
+
+  // Independent of the patch-branch save below, and done first so the
+  // listing's "still on the commits branch" claim is true when it is stored.
+  if (hasAheadCommits) pushAheadCommits(remoteUrl, targetRepo, issueNumber);
 
   const branchName = getBranchName(targetRepo, issueNumber);
   const worktreeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'workspace-backup-save-'));
@@ -489,6 +590,12 @@ async function saveBackup(targetRepo, issueNumber, { diffPatch, commitsPatch, tr
       } catch {
         runGit(`checkout ${branchName}`, gitOpts);
       }
+      // Never replace a non-empty backup with an empty one: if this run
+      // produced no patch of a kind (e.g. everything was skipped as too
+      // large) but the branch already holds one from an earlier run, keep it.
+      // Attempt-local so each retry re-reads the freshly fetched branch.
+      const diffPatch = collectedDiffPatch || runGit(`show HEAD:${DIFF_FILE}`, { ...gitOpts, allowFailure: true, trim: false });
+      const commitsPatch = collectedCommitsPatch || runGit(`show HEAD:${COMMITS_FILE}`, { ...gitOpts, allowFailure: true, trim: false });
       // --ignore-unmatch (not allowFailure) so a brand-new orphan with
       // nothing tracked yet is fine, but any other rm failure still throws
       // instead of silently leaving the target repo's own tree staged below.
@@ -587,7 +694,7 @@ async function runBackupStep(env = process.env) {
   if (!targetRepo || !issueNumber) return;
 
   ensureSafeDirectory();
-  const { diffPatch, commitsPatch, fileListing } = collectWorkspaceState({
+  const { diffPatch, commitsPatch, fileListing, hasAheadCommits } = collectWorkspaceState({
     baselineShaFile: env.BASELINE_SHA_FILE || '/tmp/stop_hook_baseline_sha.txt',
   });
 
@@ -602,7 +709,7 @@ async function runBackupStep(env = process.env) {
     codexEventsFile: env.CODEX_EVENTS_FILE,
   });
   console.log(`Backing up ${diffPatch ? 'uncommitted changes' : ''}${diffPatch && commitsPatch ? ' and ' : ''}${commitsPatch ? 'unpushed commits' : ''} for ${targetRepo}#${issueNumber}.`);
-  await saveBackup(targetRepo, issueNumber, { diffPatch, commitsPatch, transcriptFiles, fileListing });
+  await saveBackup(targetRepo, issueNumber, { diffPatch, commitsPatch, transcriptFiles, fileListing, hasAheadCommits });
 }
 
 // Orchestrates the pre-agent restore step: fetch, replay commits then apply
@@ -691,6 +798,7 @@ if (require.main === module) {
 
 module.exports = {
   getBranchName,
+  getCommitsBranchName,
   collectWorkspaceState,
   collectTranscriptFiles,
   saveBackup,

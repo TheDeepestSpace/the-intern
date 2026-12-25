@@ -3,7 +3,23 @@
 // owner's Telegram chat is a fixed destination we can always reach, unlike
 // a GitHub thread tied to whatever triggered this specific run.
 const path = require('path');
+const fs = require('fs');
 const { execFileSync } = require('child_process');
+
+// Last lines of an optional error-log file, secrets redacted and bounded so
+// the alert shows *why* something failed (issue #369).
+function readErrorTail(file, maxLines = 8, maxChars = 800) {
+  if (!file) return '';
+  try {
+    const text = fs.readFileSync(file, 'utf8')
+      .replace(/:\/\/[^/@\s]+@/g, '://***@')
+      .replace(/\b(gh[pousr]_|github_pat_)[A-Za-z0-9_]+/g, '***');
+    const tail = text.split('\n').filter(l => l.trim()).slice(-maxLines).join('\n');
+    return tail.length > maxChars ? `…${tail.slice(-maxChars)}` : tail;
+  } catch {
+    return '';
+  }
+}
 
 function main() {
   const workflowName = process.env.WORKFLOW_NAME || 'workflow';
@@ -22,13 +38,16 @@ function main() {
     ? `${targetRepo}${issueNumber ? `#${issueNumber}` : ''}`
     : 'unknown (failed before trigger was parsed)';
 
-  const messageText = [
+  const lines = [
     `⚠️ ${repo} — ${workflowName} workflow failed`,
     '',
     `Failed job(s): ${failedJobs}`,
     `Triggered by: ${context}`,
     `Run: ${runUrl}`,
-  ].join('\n');
+  ];
+  const errorTail = readErrorTail(process.env.ERROR_LOG_FILE);
+  if (errorTail) lines.push('', 'Error (last lines):', errorTail);
+  const messageText = lines.join('\n');
 
   execFileSync(process.execPath, [path.join(__dirname, 'send-telegram.js'), messageText], {
     stdio: 'inherit',
