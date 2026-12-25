@@ -26,12 +26,16 @@ const ALL_REPOS = '*';
 const ACTION_KINDS = ['dispatch_agent', 'dispatch_workflow', 'comment', 'label', 'open_issue'];
 const PARAM_TYPES = ['string', 'integer', 'boolean'];
 const COMMENT_ON = ['issue', 'pr', 'review_thread'];
+// `id-token` is a GitHub Actions workflow permission, not an installation-token
+// one: only scheduled job agents may declare it (see validateAgent).
+const JOB_ONLY_PERMISSIONS = ['id-token'];
+const INPUT_TYPES = ['string', 'boolean'];
 const PERMISSIONS = ['contents', 'issues', 'pull_requests', 'workflows', 'actions', 'checks', 'statuses'];
 const AGENT_KEYS = ['trigger', 'access', 'prompt', 'prompt_file', 'prompt_append', 'backend', 'model',
   'effort', 'timeout', 'limits', 'actions', 'permissions', 'secrets', 'network', 'tools',
   'request', 'job', 'concurrency', 'settings'];
 const DEFAULT_KEYS = ['backend', 'model', 'effort', 'timeout', 'limits'];
-const TOP_KEYS = ['version', 'bot', 'defaults', 'repos', 'allowed_owners', 'prompt_repos', 'snippets', 'dispatch', 'repo_schedules', 'relays', 'policy_providers', 'agents'];
+const TOP_KEYS = ['version', 'bot', 'defaults', 'repos', 'allowed_owners', 'prompt_repos', 'snippets', 'dispatch', 'repo_schedules', 'relays', 'policy_providers', 'review', 'agents'];
 const REPO_RE = /^[\w.-]+\/[\w.-]+$/;
 const VAR_RE = /\$([a-z_][a-z0-9_]*(?:\.[a-z_][a-z0-9_]*)*)/gi;
 const ONLY_VAR_RE = /^\$([a-z_][a-z0-9_]*(?:\.[a-z_][a-z0-9_]*)*)$/i;
@@ -311,7 +315,7 @@ function validateTrigger(name, trigger, spec, errors) {
       break;
     }
     case 'schedule':
-      unknownKeys(def, ['cron', 'projects'], w, errors);
+      unknownKeys(def, ['cron', 'projects', 'inputs'], w, errors);
       if (typeof def.cron !== 'string' || def.cron.trim().split(/\s+/).length !== 5) {
         errors.push(`${w}.cron: 5-field cron expression required`);
       }
@@ -325,6 +329,22 @@ function validateTrigger(name, trigger, spec, errors) {
           for (const p of def.projects) {
             if (!(p in spec.repos)) errors.push(`${w}.projects: undefined repo alias '${p}' (projects are picked from 'repos:')`);
           }
+        }
+      }
+      // `inputs`: workflow_dispatch inputs of the generated workflow
+      // (manual dry-runs); the job's script reads them from the event.
+      if (def.inputs !== undefined) {
+        if (!isObj(def.inputs)) errors.push(`${w}.inputs: must be a map of input name -> spec`);
+        else for (const [k, v] of Object.entries(def.inputs)) {
+          const iw = `${w}.inputs.${k}`;
+          if (!/^[a-z][a-z0-9_]*$/.test(k)) errors.push(`${iw}: invalid input name`);
+          if (!isObj(v)) { errors.push(`${iw}: must be a map`); continue; }
+          unknownKeys(v, ['description', 'type', 'default', 'required'], iw, errors);
+          if (typeof v.description !== 'string' || !v.description.trim()) errors.push(`${iw}.description: required`);
+          const type = v.type ?? 'string';
+          if (!INPUT_TYPES.includes(type)) errors.push(`${iw}.type: must be ${INPUT_TYPES.join('|')}`);
+          if (v.default !== undefined && typeof v.default !== type) errors.push(`${iw}.default: must be a ${type}`);
+          if (v.required !== undefined && typeof v.required !== 'boolean') errors.push(`${iw}.required: must be a boolean`);
         }
       }
       break;
@@ -393,9 +413,13 @@ function validateAgent(name, agent, spec, errors) {
   if (agent.permissions !== undefined) {
     if (!isObj(agent.permissions)) errors.push(`${where}.permissions: must be a map`);
     else for (const [k, v] of Object.entries(agent.permissions)) {
-      if (!PERMISSIONS.includes(k)) errors.push(`${where}.permissions.${k}: unknown permission`);
+      if (!PERMISSIONS.includes(k) && !(JOB_ONLY_PERMISSIONS.includes(k) && agent.job !== undefined)) errors.push(`${where}.permissions.${k}: unknown permission`);
       else if (!['read', 'write'].includes(v)) errors.push(`${where}.permissions.${k}: must be read|write`);
     }
+    // Explicit permissions replace the derived set, so they may narrow but
+    // never silently widen a read-only access list.
+    const ro = Array.isArray(agent.access?.repos) && agent.access.repos.length && agent.access.repos.every(r => r && r.scope === 'read');
+    if (ro && agent.permissions.contents === 'write') errors.push(`${where}.permissions.contents: write contradicts a read-only access list`);
   }
   if (agent.secrets !== undefined && !(Array.isArray(agent.secrets) && agent.secrets.every(s => /^[A-Z][A-Z0-9_]*$/.test(s)))) {
     errors.push(`${where}.secrets: must be a list of secret names`);
@@ -414,6 +438,8 @@ function validateAgent(name, agent, spec, errors) {
     if (kind === 'schedule' && tdef.projects !== undefined) {
       errors.push(`${where}.trigger.schedule.projects: only valid on a scheduled LLM agent (jobs take no pick)`);
     }
+  } else if (kind === 'schedule' && tdef.inputs !== undefined) {
+    errors.push(`${where}.trigger.schedule.inputs: only valid on a job agent (LLM agents have the fixed \`project\` input)`);
   }
   // Scheduled LLM sessions run with nobody watching, so their reach is locked
   // down harder than event-triggered agents: never '*', only declared `repos:`
@@ -980,6 +1006,7 @@ function loadSpecObject(raw) {
     repo_schedules: raw.repo_schedules || {},
     relays: raw.relays || {},
     policy_providers: raw.policy_providers || {},
+    review: raw.review || {},
     agents: raw.agents || {},
   };
   if (typeof spec.bot !== 'string' || !/^[\w-]+$/.test(spec.bot)) errors.push('bot: must be a GitHub login');
@@ -1003,6 +1030,7 @@ function loadSpecObject(raw) {
     if (!(r in spec.repos) && !REPO_RE.test(r)) errors.push(`prompt_repos: undefined repo alias '${r}'`);
   }
   validateRelays(spec, errors);
+  validateReview(spec, errors);
   if (!isObj(spec.agents) || !Object.keys(spec.agents).length) {
     errors.push('agents: at least one agent required');
     return { spec: null, errors };
@@ -1013,6 +1041,38 @@ function loadSpecObject(raw) {
   for (const [name, agent] of Object.entries(spec.agents)) validateAgent(name, agent, spec, errors);
   if (!errors.length) checkAmbiguity(spec, errors);
   return { spec: errors.length ? null : spec, errors };
+}
+
+// Auto-reviewer settings (README "Auto-reviewer"): which repos/branches it
+// covers, the round limit, and which backend/model reviews an author backend.
+const REVIEW_KEYS = ['max_rounds', 'repos', 'skip_head_branches', 'reviewers'];
+function validateReview(spec, errors) {
+  const r = spec.review;
+  if (!isObj(r)) { errors.push('review: must be a map'); spec.review = {}; return; }
+  unknownKeys(r, REVIEW_KEYS, 'review', errors);
+  if (r.max_rounds !== undefined && !(Number.isInteger(r.max_rounds) && r.max_rounds >= 1 && r.max_rounds <= 10)) {
+    errors.push('review.max_rounds: integer 1-10');
+  }
+  if (r.repos !== undefined) {
+    if (!Array.isArray(r.repos)) errors.push('review.repos: must be a list of repo aliases');
+    else for (const x of r.repos) {
+      if (!(x in spec.repos) && !REPO_RE.test(x)) errors.push(`review.repos: undefined repo alias '${x}'`);
+    }
+  }
+  if (r.skip_head_branches !== undefined && !(Array.isArray(r.skip_head_branches) && r.skip_head_branches.every(g => typeof g === 'string'))) {
+    errors.push('review.skip_head_branches: must be a list of globs');
+  }
+  if (r.reviewers !== undefined) {
+    if (!isObj(r.reviewers)) errors.push('review.reviewers: must be a map of author backend -> {backend, model}');
+    else for (const [author, def] of Object.entries(r.reviewers)) {
+      const w = `review.reviewers.${author}`;
+      if (author !== 'default' && !BACKEND_KEYWORDS.includes(author)) errors.push(`${w}: author backend must be ${BACKEND_KEYWORDS.join('|')}|default`);
+      if (!isObj(def)) { errors.push(`${w}: must be {backend, model}`); continue; }
+      unknownKeys(def, ['backend', 'model'], w, errors);
+      if (def.backend !== undefined && !BACKEND_KEYWORDS.includes(def.backend)) errors.push(`${w}.backend: must be ${BACKEND_KEYWORDS.join('|')}`);
+      if (def.model !== undefined && (typeof def.model !== 'string' || !/^[\w.:\-/\[\]]+$/.test(def.model))) errors.push(`${w}.model: invalid model name`);
+    }
+  }
 }
 
 // Relays: a push to a data repo that touches given paths fires a
@@ -1492,6 +1552,14 @@ function route(spec, event) {
       return (t.comment ?? t.ci_failure ?? t.merge_conflict)?.head_branch !== undefined;
     });
     if (routed.length === 1) return routed[0];
+  }
+  // An explicit verb (`@bot review`) is more specific than the catch-all `*`.
+  if (hits.length > 1) {
+    const verbed = hits.filter(h => {
+      const c = spec.agents[h.name].trigger.comment;
+      return c !== undefined && c !== null && c.verb !== undefined && c.verb !== '*';
+    });
+    if (verbed.length === 1) return verbed[0];
   }
   if (hits.length > 1) throw new Error(`ambiguous: ${hits.map(h => h.name).join(', ')} all match`);
   return hits[0] || null;

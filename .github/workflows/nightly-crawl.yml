@@ -1,3 +1,7 @@
+# GENERATED FILE — DO NOT EDIT.
+# Source: agentic.yaml agent `nightly_crawl` + scripts/templates/jobs/nightly-crawl.yml
+# Regenerate with: npm run generate
+
 name: nightly crawl
 # Issue #257: sweeps the open PRs of every repo the App is installed on.
 #  1. conflict sweep — bot-authored PRs that went dirty without the worker's
@@ -16,11 +20,12 @@ on:
   workflow_dispatch:
     inputs:
       repos:
-        description: 'Comma-separated owner/repo list to limit the crawl (default: every repo the App is installed on)'
+        description: "Comma-separated owner/repo list to limit the crawl (default: every repo the App is installed on)"
         required: false
       dry_run:
-        description: 'Plan and review only — no dispatches, merges, labels, comments, state writes, or report'
+        description: "Plan and review only — no dispatches, merges, labels, comments, state writes, or report"
         type: boolean
+        required: false
         default: false
 
 permissions:

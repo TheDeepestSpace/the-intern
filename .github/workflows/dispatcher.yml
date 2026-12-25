@@ -48,15 +48,23 @@ jobs:
       target_repo: ${{ steps.parse.outputs.target_repo }}
       issue_number: ${{ steps.parse.outputs.issue_number }}
       installation_id: ${{ steps.parse.outputs.installation_id }}
-      backend: ${{ steps.resolve_backend.outputs.backend }}
+      # Reviewer runs: prepare-review.js picks the other backend/model from the
+      # PR author's (see agentic.yaml `review:`); everything else is as resolved.
+      backend: ${{ steps.prepare_review.outputs.backend || steps.resolve_backend.outputs.backend }}
       event_type: ${{ steps.parse.outputs.event_type }}
       comment_id: ${{ steps.parse.outputs.comment_id }}
-      model: ${{ steps.parse.outputs.model }}
+      model: ${{ steps.prepare_review.outputs.model || steps.parse.outputs.model }}
       effort: ${{ steps.parse.outputs.effort }}
       timeout_minutes: ${{ steps.parse.outputs.timeout_minutes }}
       access: ${{ steps.policy.outputs.access }}
       taken_over: ${{ steps.policy.outputs.taken_over }}
       policy_callbacks: ${{ steps.policy.outputs.policy_callbacks }}
+      permissions: ${{ steps.parse.outputs.permissions }}
+      is_review: ${{ steps.parse.outputs.is_review }}
+      review_skip: ${{ steps.prepare_review.outputs.review_skip }}
+      review_round: ${{ steps.prepare_review.outputs.round }}
+      review_max_rounds: ${{ steps.prepare_review.outputs.max_rounds }}
+      review_head_sha: ${{ steps.prepare_review.outputs.head_sha }}
       prompt_repo: ${{ steps.parse.outputs.prompt_repo }}
       prompt_ref: ${{ steps.parse.outputs.prompt_ref }}
       prompt_path: ${{ steps.parse.outputs.prompt_path }}
@@ -149,6 +157,7 @@ jobs:
           INSTALLATION_ID: ${{ steps.parse.outputs.installation_id }}
           TARGET_REPO: ${{ steps.parse.outputs.target_repo }}
           ACCESS: ${{ steps.policy.outputs.access }}
+          PERMISSIONS: ${{ steps.parse.outputs.permissions }}
 
       - name: Check for repo-specific devcontainer image on GHCR
         id: check
@@ -194,10 +203,23 @@ jobs:
             echo "image=$FALLBACK_IMAGE" >> "$GITHUB_OUTPUT"
           fi
 
+      # Reviewer agents only (reviewer, reviewer_manual): claim the review
+      # round, skip drafts / stale or already-reviewed heads / PRs the reviewer
+      # does not cover (neutral check, so a required check never hangs), post
+      # the one-time limit comment, and pick the reviewer backend/model.
+      - name: Prepare PR review
+        id: prepare_review
+        if: steps.parse.outputs.is_review == 'true'
+        run: node scripts/prepare-review.js
+        env:
+          AGENT_FILE: agent.json
+          GH_TOKEN: ${{ steps.temp_token.outputs.token }}
+          DATA_REPO_TOKEN: ${{ secrets.DATA_REPO_TOKEN }}
+
   ensure-agent-overlay:
     needs: detect-image
     # A policy provider that `takes_over` this event handles it itself.
-    if: needs.detect-image.outputs.taken_over != 'true'
+    if: needs.detect-image.outputs.taken_over != 'true' && needs.detect-image.outputs.review_skip != 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -316,7 +338,7 @@ jobs:
 
   handle:
     needs: [detect-image, ensure-agent-overlay]
-    if: needs.detect-image.outputs.taken_over != 'true'
+    if: needs.detect-image.outputs.taken_over != 'true' && needs.detect-image.outputs.review_skip != 'true'
     runs-on: ubuntu-latest
     # contents: write is no longer needed here — session summaries and
     # pending-retries both persist to the-intern-data via a static
@@ -375,6 +397,7 @@ jobs:
           INSTALLATION_ID: ${{ needs.detect-image.outputs.installation_id }}
           TARGET_REPO: ${{ needs.detect-image.outputs.target_repo }}
           ACCESS: ${{ needs.detect-image.outputs.access }}
+          PERMISSIONS: ${{ needs.detect-image.outputs.permissions }}
 
       # Agents with a `prompt_file` get it fetched here (pinned ref when the
       # file gives one, else the default branch; the resolved sha is logged)
@@ -450,7 +473,7 @@ jobs:
       # backup step further down (always()) recaptures whatever state exists.
       - name: Restore prior workspace backup
         id: workspace_restore
-        if: needs.detect-image.outputs.target_repo != '' && needs.detect-image.outputs.issue_number != ''
+        if: needs.detect-image.outputs.target_repo != '' && needs.detect-image.outputs.issue_number != '' && needs.detect-image.outputs.is_review != 'true'
         continue-on-error: true
         working-directory: target
         run: |
@@ -541,6 +564,12 @@ jobs:
         env:
           CODEX_AUTH_JSON: ${{ secrets.CODEX_AUTH_JSON }}
 
+      - name: Record session start
+        id: session_start
+        run: |
+          exec >> "$LOG_FILE" 2>&1
+          echo "started=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
+
       - name: Run agent (fresh session per trigger, as non-root user)
         working-directory: target
         env:
@@ -561,6 +590,7 @@ jobs:
           INSTALLATION_ID: ${{ needs.detect-image.outputs.installation_id }}
           TARGET_REPO: ${{ needs.detect-image.outputs.target_repo }}
           ACCESS: ${{ needs.detect-image.outputs.access }}
+          PERMISSIONS: ${{ needs.detect-image.outputs.permissions }}
           ISSUE_NUMBER: ${{ needs.detect-image.outputs.issue_number }}
           WORKSPACE_RESTORED: ${{ steps.workspace_restore.outputs.restored }}
           AGENT_ACTIONS_FILE: /tmp/agent-actions.jsonl
@@ -587,7 +617,7 @@ jobs:
           # prior-run summary) and "New request:" + the request text. Written
           # here, in the trusted root context, so the untrusted request only
           # ever reaches the agent through /tmp/prompt.txt.
-          rm -f "$AGENT_ACTIONS_FILE"
+          rm -f "$AGENT_ACTIONS_FILE" /tmp/review-findings.json
           AGENT_FILE=../agent.json \
           CLEAN_PROMPT_FILE=../clean_prompt.txt \
           PROMPT_FILE_TEXT=../prompt_file.txt \
@@ -802,6 +832,65 @@ jobs:
           # run succeeded.
           RESULT_FILE=/tmp/result.json node "$GITHUB_WORKSPACE/scripts/handle-agent-outcome.js"
 
+      # Token for the review steps below: the one minted at the start may be
+      # past its 1h cap after a long session.
+      - name: Mint fresh installation token for review steps
+        id: review_token
+        if: always() && needs.detect-image.outputs.target_repo != '' && needs.detect-image.outputs.access != '[]'
+        continue-on-error: true
+        run: |
+          exec >> "$LOG_FILE" 2>&1
+          node scripts/mint-installation-token.js
+        env:
+          APP_ID: ${{ secrets.APP_ID }}
+          APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
+          INSTALLATION_ID: ${{ needs.detect-image.outputs.installation_id }}
+          TARGET_REPO: ${{ needs.detect-image.outputs.target_repo }}
+          ACCESS: ${{ needs.detect-image.outputs.access }}
+          PERMISSIONS: ${{ needs.detect-image.outputs.permissions }}
+
+      # A bot session that opened or pushed to a PR just finished: request a
+      # review (fires the `reviewer` agent; prepare-review.js applies the
+      # gates). Best-effort; never fails the job.
+      - name: Request PR review
+        if: needs.detect-image.outputs.target_repo != '' && needs.detect-image.outputs.is_review != 'true' && steps.review_token.outputs.token != ''
+        continue-on-error: true
+        run: |
+          exec >> "$LOG_FILE" 2>&1
+          node scripts/trigger-pr-review.js
+        env:
+          APP_ID: ${{ secrets.APP_ID }}
+          APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
+          AGENT_FILE: agent.json
+          GH_TOKEN: ${{ steps.review_token.outputs.token }}
+          TARGET_REPO: ${{ needs.detect-image.outputs.target_repo }}
+          BACKEND: ${{ needs.detect-image.outputs.backend }}
+          RUN_STARTED_AT: ${{ steps.session_start.outputs.started }}
+          RESULT_FILE: /tmp/result.json
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          DISPATCH_REF: ${{ github.ref_name }}
+          WORKFLOW_FILE: dispatcher.yml
+
+      # Reviewer runs: post the single COMMENT review (summary + inline
+      # threads), the `the-intern review` check run and, only for blocking
+      # findings under the round limit, the mention that wakes the fixer.
+      # Runs even if the session failed so the check never hangs.
+      - name: Post PR review and check run
+        if: always() && needs.detect-image.outputs.is_review == 'true' && steps.review_token.outputs.token != ''
+        run: |
+          exec >> "$LOG_FILE" 2>&1
+          node scripts/post-review.js
+        env:
+          GH_TOKEN: ${{ steps.review_token.outputs.token }}
+          TARGET_REPO: ${{ needs.detect-image.outputs.target_repo }}
+          ISSUE_NUMBER: ${{ needs.detect-image.outputs.issue_number }}
+          HEAD_SHA: ${{ needs.detect-image.outputs.review_head_sha }}
+          ROUND: ${{ needs.detect-image.outputs.review_round }}
+          MAX_ROUNDS: ${{ needs.detect-image.outputs.review_max_rounds }}
+          REVIEWER_BACKEND: ${{ needs.detect-image.outputs.backend }}
+          REVIEWER_MODEL: ${{ needs.detect-image.outputs.model }}
+          FINDINGS_FILE: /tmp/review-findings.json
+
       # Backstop for the gh shim: stamps the backend/model header onto any
       # App-authored comment from this run that bypassed it (curl, MCP tools).
       # Fresh token (the agent's may have expired); best-effort, never fails the job.
@@ -869,7 +958,7 @@ jobs:
       # unnoticed just because it no longer fails CI.
       - name: Back up incomplete workspace changes
         id: backup
-        if: always() && needs.detect-image.outputs.target_repo != '' && needs.detect-image.outputs.issue_number != ''
+        if: always() && needs.detect-image.outputs.target_repo != '' && needs.detect-image.outputs.issue_number != '' && needs.detect-image.outputs.is_review != 'true'
         continue-on-error: true
         working-directory: target
         run: |
@@ -919,8 +1008,10 @@ jobs:
           APP_ID: ${{ secrets.APP_ID }}
           APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
 
+      # Not for reviewer runs: their summary/backend must never become the
+      # PR's persisted session context (the author's backend stays the PR's).
       - name: Commit session summary
-        if: needs.detect-image.outputs.target_repo != '' && needs.detect-image.outputs.issue_number != ''
+        if: needs.detect-image.outputs.target_repo != '' && needs.detect-image.outputs.issue_number != '' && needs.detect-image.outputs.is_review != 'true'
         run: |
           exec >> "$LOG_FILE" 2>&1
           node scripts/manage-summaries.js save
