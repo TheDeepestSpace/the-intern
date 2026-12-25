@@ -337,6 +337,11 @@ function isCiGreen({ checkRuns = [], combinedStatus = null } = {}) {
   return { green: true, reason: null };
 }
 
+// No check runs and no commit statuses at all: distinct from green/pending.
+function hasNoCi({ checkRuns = [], combinedStatus = null } = {}) {
+  return checkRuns.length === 0 && !(combinedStatus?.total_count > 0);
+}
+
 // True only for a definite failure on the head commit. Running checks, or no
 // checks at all, are not failures: there is nothing to investigate yet.
 function isCiFailing({ checkRuns = [], combinedStatus = null } = {}) {
@@ -689,6 +694,7 @@ module.exports = {
   needsReview,
   parseVerdict,
   isCiGreen,
+  hasNoCi,
   isCiFailing,
   classifyCiFailures,
   needsRebase,
