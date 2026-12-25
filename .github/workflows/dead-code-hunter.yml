@@ -11,7 +11,7 @@ name: dead code hunter
 # issues/PRs.
 on:
   schedule:
-    - cron: '0 5 * * *'
+    - cron: '0 5 * * 1'
   workflow_dispatch:
     inputs:
       project:

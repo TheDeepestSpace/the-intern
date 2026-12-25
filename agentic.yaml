@@ -476,7 +476,7 @@ agents:
     secrets: [APP_ID, APP_PRIVATE_KEY, CLAUDE_CODE_OAUTH_TOKEN, TG_BOT_TOKEN, TG_ADMIN_CHAT_ID, DATA_REPO_TOKEN]
     permissions: { contents: read }
 
-  # Daily scheduled LLM session (dead-code-hunter.yml, GENERATED like
+  # Weekly (Mondays 05:00 UTC) scheduled LLM session (dead-code-hunter.yml, GENERATED like
   # security-researcher.yml): same stateless date-hash pick and read-only token,
   # but hunts for dead code in the picked repo and reports via Telegram only.
   # Cron offset from the other jobs (04:30 crawl, 05:30 security,
@@ -484,7 +484,7 @@ agents:
   dead_code_hunter:
     trigger:
       schedule:
-        cron: '0 5 * * *'
+        cron: '0 5 * * 1'
         projects: [the_intern, specage, tbgwaf]
     access:
       repos:
