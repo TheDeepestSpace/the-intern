@@ -31,7 +31,7 @@ const AGENT_KEYS = ['trigger', 'access', 'prompt', 'prompt_file', 'prompt_append
   'effort', 'timeout', 'limits', 'actions', 'permissions', 'secrets', 'network', 'tools',
   'request', 'job', 'concurrency', 'settings'];
 const DEFAULT_KEYS = ['backend', 'model', 'effort', 'timeout', 'limits'];
-const TOP_KEYS = ['version', 'bot', 'defaults', 'repos', 'allowed_owners', 'prompt_repos', 'snippets', 'dispatch', 'repo_schedules', 'relays', 'agents'];
+const TOP_KEYS = ['version', 'bot', 'defaults', 'repos', 'allowed_owners', 'prompt_repos', 'snippets', 'dispatch', 'repo_schedules', 'relays', 'review', 'agents'];
 const REPO_RE = /^[\w.-]+\/[\w.-]+$/;
 const VAR_RE = /\$([a-z_][a-z0-9_]*(?:\.[a-z_][a-z0-9_]*)*)/gi;
 const ONLY_VAR_RE = /^\$([a-z_][a-z0-9_]*(?:\.[a-z_][a-z0-9_]*)*)$/i;
@@ -396,6 +396,10 @@ function validateAgent(name, agent, spec, errors) {
       if (!PERMISSIONS.includes(k)) errors.push(`${where}.permissions.${k}: unknown permission`);
       else if (!['read', 'write'].includes(v)) errors.push(`${where}.permissions.${k}: must be read|write`);
     }
+    // Explicit permissions replace the derived set, so they may narrow but
+    // never silently widen a read-only access list.
+    const ro = Array.isArray(agent.access?.repos) && agent.access.repos.length && agent.access.repos.every(r => r && r.scope === 'read');
+    if (ro && agent.permissions.contents === 'write') errors.push(`${where}.permissions.contents: write contradicts a read-only access list`);
   }
   if (agent.secrets !== undefined && !(Array.isArray(agent.secrets) && agent.secrets.every(s => /^[A-Z][A-Z0-9_]*$/.test(s)))) {
     errors.push(`${where}.secrets: must be a list of secret names`);
@@ -884,6 +888,7 @@ function loadSpecObject(raw) {
     dispatch: raw.dispatch || {},
     repo_schedules: raw.repo_schedules || {},
     relays: raw.relays || {},
+    review: raw.review || {},
     agents: raw.agents || {},
   };
   if (typeof spec.bot !== 'string' || !/^[\w-]+$/.test(spec.bot)) errors.push('bot: must be a GitHub login');
@@ -907,6 +912,7 @@ function loadSpecObject(raw) {
     if (!(r in spec.repos) && !REPO_RE.test(r)) errors.push(`prompt_repos: undefined repo alias '${r}'`);
   }
   validateRelays(spec, errors);
+  validateReview(spec, errors);
   if (!isObj(spec.agents) || !Object.keys(spec.agents).length) {
     errors.push('agents: at least one agent required');
     return { spec: null, errors };
@@ -916,6 +922,38 @@ function loadSpecObject(raw) {
   for (const [name, agent] of Object.entries(spec.agents)) validateAgent(name, agent, spec, errors);
   if (!errors.length) checkAmbiguity(spec, errors);
   return { spec: errors.length ? null : spec, errors };
+}
+
+// Auto-reviewer settings (README "Auto-reviewer"): which repos/branches it
+// covers, the round limit, and which backend/model reviews an author backend.
+const REVIEW_KEYS = ['max_rounds', 'repos', 'skip_head_branches', 'reviewers'];
+function validateReview(spec, errors) {
+  const r = spec.review;
+  if (!isObj(r)) { errors.push('review: must be a map'); spec.review = {}; return; }
+  unknownKeys(r, REVIEW_KEYS, 'review', errors);
+  if (r.max_rounds !== undefined && !(Number.isInteger(r.max_rounds) && r.max_rounds >= 1 && r.max_rounds <= 10)) {
+    errors.push('review.max_rounds: integer 1-10');
+  }
+  if (r.repos !== undefined) {
+    if (!Array.isArray(r.repos)) errors.push('review.repos: must be a list of repo aliases');
+    else for (const x of r.repos) {
+      if (!(x in spec.repos) && !REPO_RE.test(x)) errors.push(`review.repos: undefined repo alias '${x}'`);
+    }
+  }
+  if (r.skip_head_branches !== undefined && !(Array.isArray(r.skip_head_branches) && r.skip_head_branches.every(g => typeof g === 'string'))) {
+    errors.push('review.skip_head_branches: must be a list of globs');
+  }
+  if (r.reviewers !== undefined) {
+    if (!isObj(r.reviewers)) errors.push('review.reviewers: must be a map of author backend -> {backend, model}');
+    else for (const [author, def] of Object.entries(r.reviewers)) {
+      const w = `review.reviewers.${author}`;
+      if (author !== 'default' && !BACKEND_KEYWORDS.includes(author)) errors.push(`${w}: author backend must be ${BACKEND_KEYWORDS.join('|')}|default`);
+      if (!isObj(def)) { errors.push(`${w}: must be {backend, model}`); continue; }
+      unknownKeys(def, ['backend', 'model'], w, errors);
+      if (def.backend !== undefined && !BACKEND_KEYWORDS.includes(def.backend)) errors.push(`${w}.backend: must be ${BACKEND_KEYWORDS.join('|')}`);
+      if (def.model !== undefined && (typeof def.model !== 'string' || !/^[\w.:\-/\[\]]+$/.test(def.model))) errors.push(`${w}.model: invalid model name`);
+    }
+  }
 }
 
 // Relays: a push to a data repo that touches given paths fires a
@@ -1395,6 +1433,14 @@ function route(spec, event) {
       return (t.comment ?? t.ci_failure ?? t.merge_conflict)?.head_branch !== undefined;
     });
     if (routed.length === 1) return routed[0];
+  }
+  // An explicit verb (`@bot review`) is more specific than the catch-all `*`.
+  if (hits.length > 1) {
+    const verbed = hits.filter(h => {
+      const c = spec.agents[h.name].trigger.comment;
+      return c !== undefined && c !== null && c.verb !== undefined && c.verb !== '*';
+    });
+    if (verbed.length === 1) return verbed[0];
   }
   if (hits.length > 1) throw new Error(`ambiguous: ${hits.map(h => h.name).join(', ')} all match`);
   return hits[0] || null;
