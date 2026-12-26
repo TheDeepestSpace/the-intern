@@ -79,6 +79,27 @@ relays:
     author: the-intern-bot[bot]
     ignore_message_prefix: 'outbox: fired'
     workflow: { repo: specage, file: fire-outbox.yml, ref: main }
+# External policy providers (the-intern/docs/policy-providers.md). A provider
+# owns a jurisdiction check over repos/PRs; on in-jurisdiction work *any* agent
+# (comment, ci_failure, merge_conflict, review, dispatch runs) gets the
+# provider's pinned policy prompts and opaque context, extra access within
+# `policies.access`, and the provider's callbacks fire after the run.
+# scripts/resolve-policies.js resolves it; nothing here names a provider in code.
+# Shape (all repos are aliases | owner/repo; targets/policies.access may use owner/*):
+#   <name>:
+#     identity: some-app[bot]             # the provider's GitHub login
+#     targets: ['owner/*']                # repos it may claim (default-deny)
+#     required: true                      # failed check -> run skipped + Telegram (else: run without policies + Telegram)
+#     jurisdiction:
+#       file: { repo: <alias>, path: jurisdiction.yaml, ref: main }   # pinned; sha recorded in the run log
+#     policies:
+#       prompts: [{ repo: <alias>, path: prompts/policy.md, ref: main }]
+#       access: [{ repo: <alias>, scope: read/write }]                # ceiling for the index entry's `access`
+#     callbacks: [{ repo: <alias>, workflow: callback.yml, events: [run_completed, pr_pushed] }]
+#     takes_over: [ci_failure]            # skip the-intern's own agent for these events in jurisdiction
+# None registered yet: specage moves here once TheDeepestSpace/specage#238
+# lands (its specage_* agents below stay until then).
+policy_providers: {}
 # Auto-reviewer (README "Auto-reviewer"). When a bot session that opened or
 # pushed to a PR finishes, the reviewer agent below reviews it on the OTHER
 # backend from the author's session. `reviewers` maps the author's backend to

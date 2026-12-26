@@ -35,7 +35,7 @@ const AGENT_KEYS = ['trigger', 'access', 'prompt', 'prompt_file', 'prompt_append
   'effort', 'timeout', 'limits', 'actions', 'permissions', 'secrets', 'network', 'tools',
   'request', 'job', 'concurrency', 'settings', 'save_report'];
 const DEFAULT_KEYS = ['backend', 'model', 'effort', 'timeout', 'limits'];
-const TOP_KEYS = ['version', 'bot', 'defaults', 'repos', 'allowed_owners', 'prompt_repos', 'snippets', 'dispatch', 'repo_schedules', 'relays', 'review', 'agents'];
+const TOP_KEYS = ['version', 'bot', 'defaults', 'repos', 'allowed_owners', 'prompt_repos', 'snippets', 'dispatch', 'repo_schedules', 'relays', 'policy_providers', 'review', 'agents'];
 const REPO_RE = /^[\w.-]+\/[\w.-]+$/;
 const VAR_RE = /\$([a-z_][a-z0-9_]*(?:\.[a-z_][a-z0-9_]*)*)/gi;
 const ONLY_VAR_RE = /^\$([a-z_][a-z0-9_]*(?:\.[a-z_][a-z0-9_]*)*)$/i;
@@ -875,6 +875,101 @@ function normalizeDispatch(spec, event) {
   };
 }
 
+// --- policy_providers: external policy providers ----------------------------
+// A provider (another GitHub app/bot) owns a jurisdiction check over some
+// repos/PRs; on in-jurisdiction work the-intern appends the provider's pinned
+// policy prompts to *any* agent's prompt, grants extra access within the
+// declared ceiling and fires the provider's callbacks. The schema lives here
+// (validated in CI and by the worker); resolution is scripts/resolve-policies.js
+// with the pure helpers in scripts/lib/policy-providers.js
+// (the-intern/docs/policy-providers.md).
+const PROVIDER_KEYS = ['identity', 'targets', 'required', 'jurisdiction', 'policies', 'callbacks', 'takes_over'];
+// Jurisdiction check kinds. Only a provider-owned file today; a callable check
+// (workflow/endpoint) would be another key here, exactly one per provider.
+const JURISDICTION_KINDS = ['file'];
+const PROVIDER_CALLBACK_EVENTS = ['run_completed', 'pr_pushed', 'ci_failed', 'merge_conflict'];
+// Trigger kinds the engine hook resolves jurisdiction for (runs with a repo/PR target).
+const POLICY_EVENT_KINDS = ['comment', 'ci_failure', 'merge_conflict', 'review', 'dispatch'];
+// Of those, the ones a provider may take over (never `dispatch`: that is the provider asking).
+const TAKEOVER_KINDS = ['comment', 'ci_failure', 'merge_conflict', 'review'];
+const PROVIDER_NAME_RE = /^[a-z][a-z0-9_-]*$/;
+const LOGIN_RE = /^[\w-]+(\[bot\])?$/;
+
+function validatePinnedFile(f, w, spec, errors) {
+  if (!isObj(f)) return errors.push(`${w}: { repo, path, ref } required`);
+  unknownKeys(f, ['repo', 'path', 'ref'], w, errors);
+  if (typeof f.repo !== 'string' || !(f.repo in spec.repos || REPO_RE.test(f.repo))) errors.push(`${w}.repo: undefined repo alias '${f.repo}'`);
+  else if (!allowedOwners(spec).has(lc(toRepo(spec, f.repo).split('/')[0]))) errors.push(`${w}.repo: owner of '${f.repo}' is not allowlisted`);
+  if (typeof f.path !== 'string' || !f.path || f.path.startsWith('/') || f.path.split('/').includes('..')) errors.push(`${w}.path: relative path required`);
+  // Always pinned: the ref is resolved to a sha at fetch time and recorded in the run log.
+  if (typeof f.ref !== 'string' || !f.ref || f.ref.includes('..') || f.ref.startsWith('$')) errors.push(`${w}.ref: a branch, tag or sha is required (pinned)`);
+}
+
+function validatePolicyProviders(spec, errors) {
+  const pp = spec.policy_providers;
+  if (!isObj(pp)) { errors.push('policy_providers: must be a map of name -> provider'); spec.policy_providers = {}; return; }
+  const identities = new Map();
+  const repoPattern = (v, w) => {
+    if (typeof v !== 'string' || !(v in spec.repos || REPO_PATTERN_RE.test(v))) return errors.push(`${w}: undefined repo alias or pattern '${v}'`);
+    if (!allowedOwners(spec).has(lc(toRepo(spec, v).split('/')[0]))) errors.push(`${w}: owner of '${v}' is not allowlisted`);
+  };
+  const list = v => (v === undefined ? [] : Array.isArray(v) ? v : [null]);
+  for (const [name, p] of Object.entries(pp)) {
+    const where = `policy_providers.${name}`;
+    if (!PROVIDER_NAME_RE.test(name)) errors.push(`${where}: name must match ${PROVIDER_NAME_RE}`);
+    if (!isObj(p)) { errors.push(`${where}: must be a map`); continue; }
+    unknownKeys(p, PROVIDER_KEYS, where, errors);
+    if (typeof p.identity !== 'string' || !LOGIN_RE.test(p.identity)) errors.push(`${where}.identity: GitHub login required`);
+    else if (lc(p.identity) === lc(botLogin(spec)) || lc(p.identity) === lc(spec.bot)) errors.push(`${where}.identity: cannot be the bot itself`);
+    else if (identities.has(lc(p.identity))) errors.push(`${where}.identity: already used by provider '${identities.get(lc(p.identity))}'`);
+    else identities.set(lc(p.identity), name);
+    if (!Array.isArray(p.targets) || !p.targets.length) errors.push(`${where}.targets: non-empty list required (default-deny)`);
+    else p.targets.forEach((t, i) => repoPattern(t, `${where}.targets[${i}]`));
+    if (p.required !== undefined && typeof p.required !== 'boolean') errors.push(`${where}.required: must be a boolean`);
+
+    const j = p.jurisdiction;
+    if (!isObj(j)) errors.push(`${where}.jurisdiction: required map (one of ${JURISDICTION_KINDS.join('|')})`);
+    else {
+      unknownKeys(j, JURISDICTION_KINDS, `${where}.jurisdiction`, errors);
+      const kinds = Object.keys(j).filter(k => JURISDICTION_KINDS.includes(k));
+      if (kinds.length !== 1) errors.push(`${where}.jurisdiction: exactly one of ${JURISDICTION_KINDS.join('|')} required`);
+      if (j.file !== undefined) validatePinnedFile(j.file, `${where}.jurisdiction.file`, spec, errors);
+    }
+
+    const pol = p.policies === undefined ? {} : p.policies;
+    if (!isObj(pol)) errors.push(`${where}.policies: must be a map`);
+    else {
+      unknownKeys(pol, ['prompts', 'access'], `${where}.policies`, errors);
+      list(pol.prompts).forEach((f, i) => validatePinnedFile(f, `${where}.policies.prompts[${i}]`, spec, errors));
+      for (const [i, a] of list(pol.access).entries()) {
+        const w = `${where}.policies.access[${i}]`;
+        if (!isObj(a)) { errors.push(`${w}: must be a map`); continue; }
+        unknownKeys(a, ['repo', 'scope'], w, errors);
+        repoPattern(a.repo, `${w}.repo`);
+        if (!SCOPES.includes(a.scope)) errors.push(`${w}.scope: must be one of ${SCOPES.join('|')}`);
+      }
+    }
+
+    for (const [i, cb] of list(p.callbacks).entries()) {
+      const w = `${where}.callbacks[${i}]`;
+      if (!isObj(cb)) { errors.push(`${w}: must be a map`); continue; }
+      unknownKeys(cb, ['repo', 'workflow', 'events'], w, errors);
+      if (typeof cb.repo !== 'string' || !(cb.repo in spec.repos || REPO_RE.test(cb.repo))) errors.push(`${w}.repo: undefined repo alias '${cb.repo}'`);
+      else if (!allowedOwners(spec).has(lc(toRepo(spec, cb.repo).split('/')[0]))) errors.push(`${w}.repo: owner of '${cb.repo}' is not allowlisted`);
+      if (typeof cb.workflow !== 'string' || !WORKFLOW_RE.test(cb.workflow)) errors.push(`${w}.workflow: workflow file name like callback.yml required`);
+      if (cb.events !== undefined) {
+        if (!Array.isArray(cb.events) || !cb.events.length) errors.push(`${w}.events: non-empty list required`);
+        else for (const e of cb.events) if (!PROVIDER_CALLBACK_EVENTS.includes(e)) errors.push(`${w}.events: unknown event '${e}' (one of ${PROVIDER_CALLBACK_EVENTS.join('|')})`);
+      }
+    }
+
+    if (p.takes_over !== undefined) {
+      if (!Array.isArray(p.takes_over)) errors.push(`${where}.takes_over: must be a list`);
+      else for (const k of p.takes_over) if (!TAKEOVER_KINDS.includes(k)) errors.push(`${where}.takes_over: unknown event '${k}' (one of ${TAKEOVER_KINDS.join('|')})`);
+    }
+  }
+}
+
 // Detect agents whose triggers could both fire on one event.
 function checkAmbiguity(spec, errors) {
   const seen = new Map();
@@ -914,6 +1009,7 @@ function loadSpecObject(raw) {
     dispatch: raw.dispatch || {},
     repo_schedules: raw.repo_schedules || {},
     relays: raw.relays || {},
+    policy_providers: raw.policy_providers || {},
     review: raw.review || {},
     agents: raw.agents || {},
   };
@@ -945,6 +1041,7 @@ function loadSpecObject(raw) {
   }
   validateDispatch(spec, errors);
   validateRepoSchedules(spec, errors);
+  validatePolicyProviders(spec, errors);
   for (const [name, agent] of Object.entries(spec.agents)) validateAgent(name, agent, spec, errors);
   if (!errors.length) checkAmbiguity(spec, errors);
   return { spec: errors.length ? null : spec, errors };
@@ -1657,4 +1754,5 @@ function eventFromTelegram(message) {
 module.exports = {
   loadSpecObject, matchRelays, explainRelays, matchAgent, route, resolveAgent, resolveAction, explain, accessAllows, branchPattern,
   parseDuration, eventFromWebhook, eventFromTelegram, eventFromSystem, eventFromDispatch, normalizeDispatch, systemActors, headBranchRoutes, headBranchMatches, botLogin, ALL_REPOS, JOBS, repoScheduleRepos,
+  repoPatternMatches, globToRegExp, POLICY_EVENT_KINDS, PROVIDER_CALLBACK_EVENTS, SCOPES,
 };
