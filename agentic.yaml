@@ -605,6 +605,8 @@ agents:
     prompt_append: [safety]
     request: |-
       Repository to optimize today: $repo. Work only in this repository.
+    model: opus-5-5
+    effort: high
     timeout: 180m
     concurrency: optimizer
     secrets: [APP_ID, APP_PRIVATE_KEY, CLAUDE_CODE_OAUTH_TOKEN, TG_BOT_TOKEN, TG_ADMIN_CHAT_ID, DATA_REPO_TOKEN]
