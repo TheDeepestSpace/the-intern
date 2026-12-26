@@ -6,7 +6,7 @@ import { describe, it, expect, vi, afterEach, beforeEach } from 'vitest';
 import {
   slugToOwnerRepo,
   parseCandidates,
-  isMergedPr,
+  getTargetState,
   deleteBranch,
   getTokenForRepo,
   main,
@@ -115,29 +115,34 @@ describe('parseCandidates', () => {
   });
 });
 
-describe('isMergedPr', () => {
-  it('returns true when the PR is merged', async () => {
-    const fetchImpl = vi.fn(async () => ({ ok: true, status: 200, json: async () => ({ merged: true }) }));
-    expect(await isMergedPr('acme/widgets', '7', 'tok', fetchImpl)).toBe(true);
+describe('getTargetState', () => {
+  const res = (state) => vi.fn(async () => ({ ok: true, status: 200, json: async () => ({ state }) }));
+
+  it('returns closed for a closed issue/PR (merged or not) via the issues endpoint', async () => {
+    const fetchImpl = res('closed');
+    expect(await getTargetState('acme/widgets', '7', 'tok', fetchImpl)).toBe('closed');
     expect(fetchImpl).toHaveBeenCalledWith(
-      'https://api.github.com/repos/acme/widgets/pulls/7',
+      'https://api.github.com/repos/acme/widgets/issues/7',
       expect.objectContaining({ headers: expect.objectContaining({ Authorization: 'Bearer tok' }) })
     );
   });
 
-  it('returns false when the PR exists but is not merged', async () => {
-    const fetchImpl = vi.fn(async () => ({ ok: true, status: 200, json: async () => ({ merged: false }) }));
-    expect(await isMergedPr('acme/widgets', '7', 'tok', fetchImpl)).toBe(false);
+  it('returns open for an open target', async () => {
+    expect(await getTargetState('acme/widgets', '7', 'tok', res('open'))).toBe('open');
   });
 
-  it('returns false (not an error) on a 404 — a plain issue, not a PR', async () => {
+  it('returns not-found on 404', async () => {
     const fetchImpl = vi.fn(async () => ({ ok: false, status: 404 }));
-    expect(await isMergedPr('acme/widgets', '7', 'tok', fetchImpl)).toBe(false);
+    expect(await getTargetState('acme/widgets', '7', 'tok', fetchImpl)).toBe('not-found');
   });
 
-  it('throws on a real API error instead of treating it as unmerged', async () => {
+  it('throws on a real API error instead of guessing', async () => {
     const fetchImpl = vi.fn(async () => ({ ok: false, status: 500, text: async () => 'boom' }));
-    await expect(isMergedPr('acme/widgets', '7', 'tok', fetchImpl)).rejects.toThrow(/500/);
+    await expect(getTargetState('acme/widgets', '7', 'tok', fetchImpl)).rejects.toThrow(/500/);
+  });
+
+  it('throws on an unexpected state value', async () => {
+    await expect(getTargetState('acme/widgets', '7', 'tok', res(undefined))).rejects.toThrow(/Unexpected state/);
   });
 });
 
@@ -157,7 +162,7 @@ describe('getTokenForRepo', () => {
       appId: 'app',
       privateKey: 'key',
       targetRepo: 'acme/widgets',
-      permissions: { pull_requests: 'read' },
+      permissions: { issues: 'read', pull_requests: 'read' },
     });
   });
 
@@ -241,24 +246,54 @@ describe('main (orchestration)', () => {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   });
 
-  it('deletes both branches for a merged PR and leaves an unmerged one alone', async () => {
-    const work = path.join(tmpRoot, 'work');
+  async function seed(work) {
     initWorkRepo(work);
-    sh(`git push "${dataRemoteDir}" main:refs/heads/summaries/TheDeepestSpace-svsch/1 -q`, work);
-    sh(`git push "${dataRemoteDir}" main:refs/heads/workspace/TheDeepestSpace-svsch/1 -q`, work);
-    sh(`git push "${dataRemoteDir}" main:refs/heads/summaries/TheDeepestSpace-svsch/2 -q`, work);
+    for (const ref of [
+      'summaries/TheDeepestSpace-svsch/1',
+      'workspace/TheDeepestSpace-svsch/1',
+      'summaries/TheDeepestSpace-svsch/2',
+      'summaries/TheDeepestSpace-svsch/3',
+      'summaries/TheDeepestSpace-svsch/4',
+      'summaries/TheDeepestSpace-svsch/5',
+    ]) {
+      sh(`git push "${dataRemoteDir}" main:refs/heads/${ref} -q`, work);
+    }
+  }
+  const stateFn = () =>
+    vi.fn(async (_repo, n) => {
+      if (n === '4') return 'not-found';
+      if (n === '5') throw new Error('500');
+      return n === '2' ? 'open' : 'closed';
+    });
+
+  it('deletes both branches for closed targets; keeps open, 404 and errored ones', async () => {
+    const work = path.join(tmpRoot, 'work');
+    await seed(work);
     process.chdir(work);
 
-    const isMergedPrFn = vi.fn(async (targetRepo, issueNumber) => issueNumber === '1');
-    const getTokenForRepoFn = vi.fn(async () => 'tok');
-
-    await main(baseEnv, { isMergedPrFn, deleteBranchFn: deleteBranch, getTokenForRepoFn });
+    await main(baseEnv, { getTargetStateFn: stateFn(), deleteBranchFn: deleteBranch, getTokenForRepoFn: async () => 'tok' }, []);
 
     const remaining = sh('git ls-remote --heads .', dataRemoteDir);
     expect(remaining).not.toContain('summaries/TheDeepestSpace-svsch/1');
     expect(remaining).not.toContain('workspace/TheDeepestSpace-svsch/1');
+    expect(remaining).not.toContain('summaries/TheDeepestSpace-svsch/3');
     expect(remaining).toContain('summaries/TheDeepestSpace-svsch/2');
+    expect(remaining).toContain('summaries/TheDeepestSpace-svsch/4');
+    expect(remaining).toContain('summaries/TheDeepestSpace-svsch/5');
     expect(process.exitCode).toBe(0);
+  });
+
+  it('deletes nothing in dry-run mode', async () => {
+    const work = path.join(tmpRoot, 'work');
+    await seed(work);
+    process.chdir(work);
+    const before = sh('git ls-remote --heads .', dataRemoteDir);
+    const deleteBranchFn = vi.fn();
+
+    await main({ ...baseEnv, DRY_RUN: '1' }, { getTargetStateFn: stateFn(), deleteBranchFn, getTokenForRepoFn: async () => 'tok' }, []);
+
+    expect(deleteBranchFn).not.toHaveBeenCalled();
+    expect(sh('git ls-remote --heads .', dataRemoteDir)).toBe(before);
   });
 
   it('skips a candidate whose repo has no mintable token, without failing the run', async () => {
@@ -267,12 +302,12 @@ describe('main (orchestration)', () => {
     sh(`git push "${dataRemoteDir}" main:refs/heads/summaries/TheDeepestSpace-svsch/1 -q`, work);
     process.chdir(work);
 
-    const isMergedPrFn = vi.fn();
+    const getTargetStateFn = vi.fn();
     const getTokenForRepoFn = vi.fn(async () => null);
 
-    await main(baseEnv, { isMergedPrFn, deleteBranchFn: deleteBranch, getTokenForRepoFn });
+    await main(baseEnv, { getTargetStateFn, deleteBranchFn: deleteBranch, getTokenForRepoFn });
 
-    expect(isMergedPrFn).not.toHaveBeenCalled();
+    expect(getTargetStateFn).not.toHaveBeenCalled();
     expect(sh('git ls-remote --heads .', dataRemoteDir)).toContain('summaries/TheDeepestSpace-svsch/1');
     expect(process.exitCode).toBe(0);
   });
