@@ -2,9 +2,7 @@ name: __TITLE__
 
 # Scheduled LLM session for agentic.yaml agent `__AGENT__`. If the agent
 # has `projects`, one is picked statelessly by a date hash. The session's only
-# output channel is Telegram. Read-only by construction: the token is minted
-# with explicit read permissions, so the session cannot push, comment or open
-# issues/PRs.
+__HEADER_NOTE__
 on:
   schedule:
     - cron: '__CRON__'
@@ -113,12 +111,8 @@ jobs:
           CLEAN_PROMPT_FILE: clean_prompt.txt
           AGENT_FILE: agent.json
 
-      # Scoped to exactly the one picked repo (ACCESS), with explicit
-      # read-only permissions: unlike the derived `scope: read` set (which
-      # keeps issues/PRs writable so issue agents can report back), this
-      # session's only output channel is Telegram, so the token gets no write
-      # permission of any kind.
-      - name: Mint read-only installation token for the picked repo
+__TOKEN_NOTE__
+      - name: Mint __TOKEN_KIND__ installation token for the picked repo
         id: token
         run: |
           exec >> "$LOG_FILE" 2>&1
@@ -128,7 +122,7 @@ jobs:
           APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
           TARGET_REPO: ${{ needs.resolve.outputs.target_repo }}
           ACCESS: ${{ needs.resolve.outputs.access }}
-          PERMISSIONS: '{"contents":"read","metadata":"read","issues":"read","pull_requests":"read","actions":"read"}'
+          PERMISSIONS: '__TOKEN_PERMISSIONS__'
 
       - name: Mint read-only token for the prompt file repo
         if: needs.resolve.outputs.prompt_repo != ''
@@ -170,13 +164,13 @@ jobs:
           CHAT_ID: ${{ secrets.TG_ADMIN_CHAT_ID }}
           GH_TOKEN: ${{ steps.token.outputs.token }}
           # Let the background token refresher re-mint with the same ACCESS and
-          # the same explicit read-only PERMISSIONS the initial mint used, once
+          # the same explicit PERMISSIONS the initial mint used, once
           # the token expires past GitHub's fixed 1hr cap (issue #145).
           APP_ID: ${{ secrets.APP_ID }}
           APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
           TARGET_REPO: ${{ needs.resolve.outputs.target_repo }}
           ACCESS: ${{ needs.resolve.outputs.access }}
-          PERMISSIONS: '{"contents":"read","metadata":"read","issues":"read","pull_requests":"read","actions":"read"}'
+          PERMISSIONS: '__TOKEN_PERMISSIONS__'
           MODEL: ${{ needs.resolve.outputs.model }}
           EFFORT: ${{ needs.resolve.outputs.effort }}
         run: |
@@ -194,7 +188,7 @@ jobs:
             if (agent.prompt_file) instructions = fs.readFileSync("../prompt_file.txt", "utf8");
             for (const snippet of agent.prompt_append || []) instructions += `\n\n${snippet}`;
             const access = (agent.access || []).map((a) => `${a.repo} (${a.scope})`).join(", ");
-            const accessLine = `Repositories your token can access: ${access}. The token is read-only (it cannot push, comment, or open issues/PRs). Anything else is out of reach by design; do not try to widen it.`;
+            const accessLine = `Repositories your token can access: ${access}. __ACCESS_NOTE__ Anything else is out of reach by design; do not try to widen it.`;
             const request = fs.readFileSync("../clean_prompt.txt", "utf8").trim();
             fs.writeFileSync("/tmp/prompt.txt", `${instructions}\n\n${accessLine}\n\nNew request:\n${request}`);
           '
@@ -231,10 +225,18 @@ jobs:
             export CLAUDE_CODE_OAUTH_TOKEN="$CLAUDE_CODE_OAUTH_TOKEN"
             export TG_BOT_TOKEN="$TG_BOT_TOKEN"
             export CHAT_ID="$CHAT_ID"
+            export MODEL="$MODEL" EFFORT="$EFFORT"
             cd "$TARGET_DIR"
             git config --global --add safe.directory "$TARGET_DIR"
+            git config --global user.name "the-intern-bot[bot]"
+            git config --global user.email "308992161+the-intern-bot[bot]@users.noreply.github.com"
             PROMPT="$(cat /tmp/prompt.txt)"
-            claude -p "$PROMPT" --append-system-prompt "This is a one-shot headless run: no later turn will ever re-invoke you. Any background or async tool result you need must be polled to completion within this same turn, or it and the original request are permanently lost." --disallowedTools "Monitor,ScheduleWakeup,CronCreate,CronList,CronDelete" --output-format json --dangerously-skip-permissions > /tmp/result.json 2>&1 || true
+            # Model/effort come from agentic.yaml (via resolve-agent.js);
+            # allowlisted here so they can never inject into the command.
+            FLAGS=()
+            case "$MODEL" in ""|default) ;; *[!A-Za-z0-9._-]*) echo "::warning::Ignoring invalid model" ;; *) FLAGS+=(--model "$MODEL") ;; esac
+            case "$EFFORT" in low|medium|high|xhigh|max) FLAGS+=(--effort "$EFFORT") ;; esac
+            claude -p "$PROMPT" "${FLAGS[@]}" --append-system-prompt "This is a one-shot headless run: no later turn will ever re-invoke you. Any background or async tool result you need must be polled to completion within this same turn, or it and the original request are permanently lost." --disallowedTools "Monitor,ScheduleWakeup,CronCreate,CronList,CronDelete" --output-format json --dangerously-skip-permissions > /tmp/result.json 2>&1 || true
           '
 
           kill "$REFRESHER_PID" 2>/dev/null || true

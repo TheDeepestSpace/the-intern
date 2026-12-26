@@ -584,3 +584,30 @@ agents:
     concurrency: dead-code-hunter
     secrets: [APP_ID, APP_PRIVATE_KEY, CLAUDE_CODE_OAUTH_TOKEN, TG_BOT_TOKEN, TG_ADMIN_CHAT_ID, DATA_REPO_TOKEN]
     permissions: { contents: read }
+
+  # Every-2-days (03:15 UTC, odd days of month) scheduled LLM session
+  # (optimizer.yml, GENERATED like security-researcher.yml): a performance
+  # engineer for tbgwaf only. Unlike the read-only scheduled agents it opens
+  # PRs: the pick is `scope: read/write` (allowed only because `projects`
+  # lists a single repo) and the generated workflow mints a token with
+  # contents + pull-requests write for that one repo. One measured `perf:` PR
+  # per run, or none; it skips itself while its previous PR is open
+  # (instructions/optimizer.md).
+  optimizer:
+    trigger:
+      schedule:
+        cron: '15 3 */2 * *'
+        projects: [tbgwaf]
+    access:
+      repos:
+        - { name: $trigger.schedule.project, scope: read/write }
+    prompt_file: { repo: the_intern, path: instructions/optimizer.md }
+    prompt_append: [safety]
+    request: |-
+      Repository to optimize today: $repo. Work only in this repository.
+    model: opus-5-5
+    effort: high
+    timeout: 180m
+    concurrency: optimizer
+    secrets: [APP_ID, APP_PRIVATE_KEY, CLAUDE_CODE_OAUTH_TOKEN, TG_BOT_TOKEN, TG_ADMIN_CHAT_ID, DATA_REPO_TOKEN]
+    permissions: { contents: write, pull_requests: write }
