@@ -233,10 +233,18 @@ jobs:
             export CLAUDE_CODE_OAUTH_TOKEN="$CLAUDE_CODE_OAUTH_TOKEN"
             export TG_BOT_TOKEN="$TG_BOT_TOKEN"
             export CHAT_ID="$CHAT_ID"
+            export MODEL="$MODEL" EFFORT="$EFFORT"
             cd "$TARGET_DIR"
             git config --global --add safe.directory "$TARGET_DIR"
+            git config --global user.name "the-intern-bot[bot]"
+            git config --global user.email "308992161+the-intern-bot[bot]@users.noreply.github.com"
             PROMPT="$(cat /tmp/prompt.txt)"
-            claude -p "$PROMPT" --append-system-prompt "This is a one-shot headless run: no later turn will ever re-invoke you. Any background or async tool result you need must be polled to completion within this same turn, or it and the original request are permanently lost." --disallowedTools "Monitor,ScheduleWakeup,CronCreate,CronList,CronDelete" --output-format json --dangerously-skip-permissions > /tmp/result.json 2>&1 || true
+            # Model/effort come from agentic.yaml (via resolve-agent.js);
+            # allowlisted here so they can never inject into the command.
+            FLAGS=()
+            case "$MODEL" in ""|default) ;; *[!A-Za-z0-9._-]*) echo "::warning::Ignoring invalid model" ;; *) FLAGS+=(--model "$MODEL") ;; esac
+            case "$EFFORT" in low|medium|high|xhigh|max) FLAGS+=(--effort "$EFFORT") ;; esac
+            claude -p "$PROMPT" "${FLAGS[@]}" --append-system-prompt "This is a one-shot headless run: no later turn will ever re-invoke you. Any background or async tool result you need must be polled to completion within this same turn, or it and the original request are permanently lost." --disallowedTools "Monitor,ScheduleWakeup,CronCreate,CronList,CronDelete" --output-format json --dangerously-skip-permissions > /tmp/result.json 2>&1 || true
           '
 
           kill "$REFRESHER_PID" 2>/dev/null || true

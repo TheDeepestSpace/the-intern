@@ -457,6 +457,9 @@ function validateAgent(name, agent, spec, errors) {
       // Write is opt-in and only for a single-project agent, so the write
       // token can never land on an arbitrary listed repo.
       const single = isObj(tdef) && Array.isArray(tdef.projects) && tdef.projects.length === 1;
+      if (isVar(r.name) && r.scope === 'read/write' && single && agent.access.repos.length !== 1) {
+        errors.push(`${w}.scope: a read/write pick must be the agent's only access repo (one token covers every listed repo, so others would become writable)`);
+      }
       if (isVar(r.name) && r.scope !== 'read' && !(r.scope === 'read/write' && single)) {
         errors.push(`${w}.scope: the scheduled pick '${r.name}' must be read-only (read/write only when trigger.schedule.projects lists exactly one project)`);
       }

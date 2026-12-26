@@ -58,6 +58,12 @@ describe('optimizer (write-scoped scheduled session)', () => {
     expect(ro).not.toContain('"contents":"write"');
     expect(ro).toContain('The token is read-only');
   });
+  it('passes model/effort to claude and sets the git identity', () => {
+    expect(text).toContain('--model "$MODEL"');
+    expect(text).toContain('--effort "$EFFORT"');
+    expect(text).toContain('git config --global user.name "the-intern-bot[bot]"');
+    expect(text).toContain('git config --global user.email');
+  });
   it('is tbgwaf-only, every 2 days', () => {
     expect(spec.agents.optimizer.trigger.schedule.projects).toEqual(['tbgwaf']);
     expect(spec.agents.optimizer.trigger.schedule.cron).toBe('15 3 */2 * *');
