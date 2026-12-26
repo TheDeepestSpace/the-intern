@@ -179,6 +179,8 @@ describe('validation', () => {
     // ...but never alongside another repo: the one token would make it writable too.
     const rw = ok.replace('scope: read', 'scope: read/write').replace('[proj, data]', '[proj]');
     expect(errs(rw.replace('scope: read/write }\n', 'scope: read/write }\n        - { name: data, scope: read }\n')).join()).toMatch(/only access repo/);
+    // A read/write declared alias next to a read pick is rejected too.
+    expect(errs(ok.replace('scope: read }\n', 'scope: read }\n        - { name: data, scope: read/write }\n')).join()).toMatch(/must be read-only|only access repo/);
     expect(errs(ok.replace('$trigger.schedule.project', "'*'")).join()).toMatch(/'\*' is not allowed on a schedule agent/);
     expect(errs(ok.replace('$trigger.schedule.project', 'Acme/other')).join()).toMatch(/may only reach aliases declared in 'repos:'/);
     // $trigger.schedule.project exists only when the trigger declares projects.
