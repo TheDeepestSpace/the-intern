@@ -33,6 +33,14 @@ describe('dispatcher.yml OIDC scoping', () => {
     expect(wf.indexOf('gpasswd -d dev sudo')).toBeLessThan(wf.indexOf('chown -R dev:dev'));
   });
 
+  it('tolerates images without /etc/sudoers and blanks OIDC vars for later root steps', () => {
+    const wf = fs.readFileSync(path.join(__dirname, '../../.github/workflows/dispatcher.yml'), 'utf8');
+    expect(wf).not.toMatch(/>> \/etc\/sudoers\s*\)/);
+    expect(wf).toContain('[ -f "$f" ] || continue');
+    expect(wf).not.toMatch(/^\s*sed -i[^\n]*\/etc\/sudoers\n/m);
+    expect(wf).toContain("'ACTIONS_ID_TOKEN_REQUEST_URL=\\nACTIONS_ID_TOKEN_REQUEST_TOKEN=\\n' >> \"$GITHUB_ENV\"");
+  });
+
   it('strips both OIDC request vars from every `su dev` in the workflow', () => {
     const lines = WORKFLOW.split('\n').filter(l => /\bsu dev\b/.test(l) && !/^\s*#/.test(l));
     expect(lines.length).toBeGreaterThanOrEqual(3);

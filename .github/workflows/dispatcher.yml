@@ -502,15 +502,18 @@ jobs:
           exec >> "$LOG_FILE" 2>&1
           TARGET_DIR="$(pwd)"
           # Ensure dev user exists and owns the workspace so it has write access
-          id -u dev >/dev/null 2>&1 || (useradd -m -s /bin/bash dev && echo '%sudo ALL=(ALL) NOPASSWD:ALL' >> /etc/sudoers)
+          id -u dev >/dev/null 2>&1 || useradd -m -s /bin/bash dev
 
           # This job holds id-token: write (live monitor, issue #415), so dev must not
           # be able to become root and read the OIDC request credentials from root's
           # /proc. Drop dev from the sudo group (the image grants %sudo NOPASSWD:ALL)
           # and fail closed if escalation is still possible, before any target code runs.
+          # Images differ: /etc/sudoers or /etc/sudoers.d may not exist at all.
           gpasswd -d dev sudo >/dev/null 2>&1 || true
-          sed -i -E '/^dev[[:space:]].*NOPASSWD/d' /etc/sudoers
-          rm -f /etc/sudoers.d/*dev* 2>/dev/null || true
+          for f in /etc/sudoers /etc/sudoers.d/*; do
+            [ -f "$f" ] || continue
+            sed -i -E '/^[[:space:]]*(dev|%sudo|%admin)[[:space:]].*NOPASSWD/d' "$f" || true
+          done
           if env -u ACTIONS_ID_TOKEN_REQUEST_URL -u ACTIONS_ID_TOKEN_REQUEST_TOKEN su dev -c 'sudo -n true' >/dev/null 2>&1; then
             echo "::error::dev user can still escalate via sudo; refusing to run target code in a job with id-token: write"
             exit 1
@@ -829,6 +832,14 @@ jobs:
           node "$GITHUB_WORKSPACE/scripts/live-monitor.js" &
           MONITOR_PID=$!
           stop_bg() {
+            # The OIDC request vars are injected into every step of this job and
+            # only the monitor above needs them. Once the agent run is over, the
+            # later root steps run git/node against a workspace the agent
+            # controlled, so blank the vars here and for every subsequent step.
+            unset ACTIONS_ID_TOKEN_REQUEST_URL ACTIONS_ID_TOKEN_REQUEST_TOKEN
+            if [ -n "$GITHUB_ENV" ]; then
+              printf 'ACTIONS_ID_TOKEN_REQUEST_URL=\nACTIONS_ID_TOKEN_REQUEST_TOKEN=\n' >> "$GITHUB_ENV" 2>/dev/null || true
+            fi
             [ -n "$REFRESHER_PID" ] && { kill "$REFRESHER_PID" 2>/dev/null || true; wait "$REFRESHER_PID" 2>/dev/null || true; }
             [ -n "$MONITOR_PID" ] && { kill "$MONITOR_PID" 2>/dev/null || true; wait "$MONITOR_PID" 2>/dev/null || true; }
             REFRESHER_PID= MONITOR_PID=
@@ -842,7 +853,7 @@ jobs:
           date -u +%Y-%m-%dT%H:%M:%SZ > /tmp/the-intern-sweep-since.txt
           node "$GITHUB_WORKSPACE/scripts/install-gh-wrapper.js" >/dev/null
 
-          env -u TG_BOT_TOKEN -u TG_ADMIN_CHAT_ID -u DATA_REPO_TOKEN -u APP_ID -u APP_PRIVATE_KEY -u GH_TOKEN -u GITHUB_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL -u ACTIONS_ID_TOKEN_REQUEST_TOKEN su dev -c /tmp/run_as_dev.sh
+          env -u TG_BOT_TOKEN -u TG_ADMIN_CHAT_ID -u DATA_REPO_TOKEN -u APP_ID -u APP_PRIVATE_KEY -u GH_TOKEN -u GITHUB_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u GITHUB_ENV -u GITHUB_PATH su dev -c /tmp/run_as_dev.sh
 
           stop_bg
           trap - EXIT

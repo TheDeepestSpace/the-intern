@@ -11,7 +11,10 @@ itself. This doc is the contract the dashboard ingest is built against.
   **root** (like `refresh-gh-token.js`). The agent runs as `dev` and never sees
   the OIDC request vars or the run token. `dev` is removed from the `sudo`
   group before any target code runs (the job fails closed if `sudo -n` still
-  works), so it cannot read them from root's `/proc`.
+  works; missing `/etc/sudoers` is tolerated), so it cannot read them from root's
+  `/proc`. When the agent run ends, the vars are unset and blanked via `$GITHUB_ENV`,
+  so later root steps (backup, git, node) that touch the agent-controlled workspace
+  never see them. `GITHUB_ENV`/`GITHUB_PATH` are also stripped from `dev`.
 - Killed with SIGTERM when the agent CLI exits. It then reads once more, queues
   `status: finished` and flushes. This is capped at about 10 s.
 - Sources:
