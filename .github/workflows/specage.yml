@@ -526,6 +526,7 @@ jobs:
             const {
               buildModelFlag,
               buildCodexModelFlag,
+              CODEX_DEFAULT_MODEL,
             } = require(path.join(agentInfraDir, "scripts", "build-model-flag.js"));
 
             let claudeModelFlag = "";
@@ -556,7 +557,7 @@ jobs:
             // never the effort (there is no effort= plumbing to backend=codex yet; this
             // keeps that a deliberate follow-up rather than an accidental side effect of
             // this change).
-            const codexModelFlags = `${codexModelFlag || "-c model=\\\"gpt-5.6-sol\\\""} -c model_reasoning_effort=\\\"xhigh\\\"`;
+            const codexModelFlags = `${codexModelFlag || `-c model=\\\"${CODEX_DEFAULT_MODEL}\\\"`} -c model_reasoning_effort=\\\"xhigh\\\"`;
 
             const runLines = backend === "codex"
               ? [

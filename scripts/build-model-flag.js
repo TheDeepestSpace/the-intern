@@ -49,4 +49,15 @@ function buildCodexModelFlag(model) {
   return resolveModelFlag(model, { flag: '-c model=\\"$MODEL\\"', defaultDescription: 'the default codex model' });
 }
 
-module.exports = { buildModelFlag, buildCodexModelFlag, MODEL_ALLOWLIST_PATTERN };
+// Single source of truth for the model codex runs when none is requested.
+const CODEX_DEFAULT_MODEL = 'gpt-5.6-sol';
+
+// The model codex will actually run: the requested one, or the default when
+// unset/"default"/invalid. Used for the command flag and for usage stats/run
+// status/run-log so they report the real model, not the literal "default".
+function resolveCodexModel(model) {
+  const trimmed = typeof model === 'string' ? model.trim() : '';
+  return trimmed && trimmed !== 'default' && MODEL_ALLOWLIST_PATTERN.test(trimmed) ? trimmed : CODEX_DEFAULT_MODEL;
+}
+
+module.exports = { buildModelFlag, buildCodexModelFlag, resolveCodexModel, CODEX_DEFAULT_MODEL, MODEL_ALLOWLIST_PATTERN };

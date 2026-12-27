@@ -2,9 +2,10 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execSync } from 'node:child_process';
+import { resolveCodexModel } from '../build-model-flag.js';
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import {
-  extractClaudeUsage, extractCodexUsage, recordRun, renderSection, updateReadme, pushStats, saveUsageStats, START, END,
+  extractClaudeUsage, extractCodexUsage, extractClaudeModel, extractCodexModel, migrateDefaultRows, recordRun, renderSection, updateReadme, pushStats, saveUsageStats, START, END,
 } from '../manage-usage-stats.js';
 
 const sh = (cmd, cwd) => execSync(cmd, { cwd, encoding: 'utf8' }).trim();
@@ -82,5 +83,34 @@ describe('pushStats', () => {
 
   it('saveUsageStats never throws on a bad remote', async () => {
     await expect(saveUsageStats({ env: { USAGE_BACKEND: 'claude', RESULT_FILE: '/nonexistent' }, remoteUrl: '/nonexistent/x.git' })).resolves.toBeUndefined();
+  });
+});
+
+describe('resolved models', () => {
+  it('picks the highest-cost claude model from modelUsage', () => {
+    const r = { modelUsage: { 'claude-haiku-5-5': { costUSD: 0.1 }, 'claude-sonnet-5-5': { costUSD: 1 } } };
+    expect(extractClaudeModel(r)).toBe('claude-sonnet-5-5');
+    expect(extractClaudeModel({})).toBeNull();
+  });
+  it('reads the codex event model', () => {
+    expect(extractCodexModel('x\n' + JSON.stringify({ msg: { model: 'gpt-6.3-astra' } }))).toBe('gpt-6.3-astra');
+    expect(extractCodexModel('{}')).toBeNull();
+  });
+  it('migrates default rows idempotently', () => {
+    const t = { runs: 2, failures: 0, inputTokens: 1, outputTokens: 1, cacheReadTokens: 0, cacheCreationTokens: 0, costUsd: 1, estimated: true };
+    const st = () => ({ models: { 'codex/default': { ...t }, 'codex/gpt-5.6-sol': { ...t }, 'claude/default': { ...t } } });
+    const a = migrateDefaultRows(st());
+    expect(a.models['codex/gpt-5.6-sol'].runs).toBe(4);
+    expect(a.models['claude/default (pre-fix)'].runs).toBe(2);
+    expect(a.models['codex/default']).toBeUndefined();
+    expect(migrateDefaultRows(JSON.parse(JSON.stringify(a)))).toEqual(a);
+  });
+  it('records codex default as gpt-5.6-sol', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ev-'));
+    const f = path.join(dir, 'e.jsonl');
+    fs.writeFileSync(f, JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 10, cached_input_tokens: 0, output_tokens: 1 } }));
+    expect(resolveCodexModel('default')).toBe('gpt-5.6-sol');
+    expect(resolveCodexModel('gpt-6.3-astra')).toBe('gpt-6.3-astra');
+    expect(extractCodexUsage(fs.readFileSync(f, 'utf8'), 'gpt-5.6-sol').estimated).toBe(true);
   });
 });

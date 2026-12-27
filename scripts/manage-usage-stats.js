@@ -10,6 +10,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { execFileSync } = require('child_process');
+const { resolveCodexModel } = require('./build-model-flag.js');
 const { resolveDataRepoRemoteUrl, redactUrl } = require('./data-repo-remote.js');
 
 const STATS_FILE = 'usage-stats.json';
@@ -23,6 +24,9 @@ const BRANCH = 'main';
 // Matched by longest prefix of the model name; DEFAULT_PRICE otherwise.
 const CODEX_PRICES = {
   'gpt-5': { input: 1.25, cachedInput: 0.125, output: 10 },
+  // Estimates from published API pricing; verify against current rates.
+  'gpt-5.6-sol': { input: 1.25, cachedInput: 0.125, output: 10 },
+  'gpt-6.3-astra': { input: 2.5, cachedInput: 0.25, output: 15 },
 };
 const DEFAULT_PRICE = CODEX_PRICES['gpt-5'];
 
@@ -47,6 +51,52 @@ function extractClaudeUsage(resultJson) {
     costUsd: num(data.total_cost_usd),
     estimated: false,
   };
+}
+
+// Model claude actually used, from the result's `modelUsage` keys. With several
+// models in one run (e.g. subagents on a cheaper model) the whole run is
+// attributed to the main model: the one with the highest cost (ties: output tokens).
+function extractClaudeModel(resultJson) {
+  let data;
+  try { data = typeof resultJson === 'string' ? JSON.parse(resultJson) : resultJson; } catch { return null; }
+  const mu = data && typeof data === 'object' ? data.modelUsage : null;
+  if (!mu || typeof mu !== 'object') return null;
+  const rank = k => [num(mu[k] && mu[k].costUSD), num(mu[k] && mu[k].outputTokens)];
+  const keys = Object.keys(mu).sort((a, b) => { const x = rank(a), y = rank(b); return y[0] - x[0] || y[1] - x[1]; });
+  return keys[0] || null;
+}
+
+// Model reported in codex's own JSONL events, if any.
+function extractCodexModel(jsonl) {
+  for (const line of String(jsonl || '').split('\n')) {
+    if (!line.trim().startsWith('{')) continue;
+    let ev;
+    try { ev = JSON.parse(line); } catch { continue; }
+    const m = ev.model || ev.msg?.model || ev.item?.model;
+    if (typeof m === 'string' && m && m !== 'default') return m;
+  }
+  return null;
+}
+
+// One-time, idempotent: rows recorded before the resolved model was stored.
+// codex/default always ran the codex default; claude/default can't be
+// attributed reliably, so it is relabelled rather than guessed.
+function migrateDefaultRows(state) {
+  const s = state && typeof state === 'object' ? state : {};
+  const merge = (a, b) => {
+    const t = { ...emptyTotals(), ...a };
+    for (const k of ['runs', 'failures', 'inputTokens', 'outputTokens', 'cacheReadTokens', 'cacheCreationTokens', 'costUsd']) t[k] += num(b[k]);
+    t.estimated = !!(t.estimated || b.estimated);
+    return t;
+  };
+  const rename = (from, to) => {
+    if (!s.models || !s.models[from]) return;
+    s.models[to] = merge(s.models[to], s.models[from]);
+    delete s.models[from];
+  };
+  rename('codex/default', `codex/${resolveCodexModel('default')}`);
+  rename('claude/default', 'claude/default (pre-fix)');
+  return s;
 }
 
 function priceFor(model) {
@@ -90,7 +140,7 @@ function addUsage(t, usage, { failed = false } = {}) {
 }
 
 function recordRun(state, { backend, model, date, usage, failed }) {
-  const s = state && typeof state === 'object' ? state : {};
+  const s = migrateDefaultRows(state);
   s.backends = s.backends || {};
   s.models = s.models || {};
   s.days = s.days || {};
@@ -207,15 +257,17 @@ function readIf(file) {
 async function saveUsageStats({ env = process.env, now = new Date(), remoteUrl } = {}) {
   try {
     const backend = String(env.USAGE_BACKEND || '').toLowerCase() || 'unknown';
-    const model = env.USAGE_MODEL || '';
+    let model = env.USAGE_MODEL || '';
     const failed = !!env.USAGE_STATUS && env.USAGE_STATUS !== 'success';
     let usage = null;
     if (backend === 'codex') {
       const log = readIf(env.CODEX_EVENTS_FILE || '/tmp/codex-events.jsonl');
+      model = (log && extractCodexModel(log)) || resolveCodexModel(model);
       usage = log && extractCodexUsage(log, model);
     } else {
       const res = readIf(env.RESULT_FILE || '/tmp/result.json');
       usage = res && extractClaudeUsage(res);
+      if (backend === 'claude') model = (res && extractClaudeModel(res)) || (model === 'default' ? 'default (unresolved)' : model);
     }
     const date = now.toISOString().slice(0, 10);
     await pushStats(s => recordRun(s, { backend, model, date, usage, failed }), { remoteUrl });
@@ -230,6 +282,6 @@ if (require.main === module) {
 }
 
 module.exports = {
-  extractClaudeUsage, extractCodexUsage, recordRun, renderSection, updateReadme, pushStats, saveUsageStats,
+  extractClaudeUsage, extractCodexUsage, extractClaudeModel, extractCodexModel, migrateDefaultRows, recordRun, renderSection, updateReadme, pushStats, saveUsageStats,
   START, END, STATS_FILE,
 };

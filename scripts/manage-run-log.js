@@ -16,6 +16,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { execFileSync } = require('child_process');
+const { resolveCodexModel } = require('./build-model-flag.js');
 const { resolveDataRepoRemoteUrl, redactUrl } = require('./data-repo-remote.js');
 
 const BRANCH_NAME = 'action-logs';
@@ -315,7 +316,7 @@ function infoFromEnv(env = process.env) {
     runUrl: env.GITHUB_REPOSITORY && env.GITHUB_RUN_ID ? `${server}/${env.GITHUB_REPOSITORY}/actions/runs/${env.GITHUB_RUN_ID}` : '',
     trigger: env.RUN_LOG_TRIGGER || env.GITHUB_EVENT_NAME,
     backend: env.RUN_LOG_BACKEND,
-    model: env.RUN_LOG_MODEL,
+    model: env.RUN_LOG_BACKEND === 'codex' ? resolveCodexModel(env.RUN_LOG_MODEL) : env.RUN_LOG_MODEL,
     target: env.RUN_LOG_TARGET,
     issue: env.RUN_LOG_ISSUE,
     startedAt: env.RUN_LOG_STARTED,
