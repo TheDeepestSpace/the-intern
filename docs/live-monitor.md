@@ -9,7 +9,9 @@ itself. This doc is the contract the dashboard ingest is built against.
 
 - Started in the background by `dispatcher.yml` → `handle` → "Run agent", as
   **root** (like `refresh-gh-token.js`). The agent runs as `dev` and never sees
-  the OIDC request vars or the run token.
+  the OIDC request vars or the run token. `dev` is removed from the `sudo`
+  group before any target code runs (the job fails closed if `sudo -n` still
+  works), so it cannot read them from root's `/proc`.
 - Killed with SIGTERM when the agent CLI exits. It then reads once more, queues
   `status: finished` and flushes. This is capped at about 10 s.
 - Sources:

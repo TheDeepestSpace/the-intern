@@ -38,7 +38,8 @@ const MAX_LINE_BYTES = 1024 * 1024;
 // key=value / "key": "value" secrets and long opaque blobs, which are never
 // useful in a one-line activity summary anyway.
 const EXTRA_PATTERNS = [
-  [/\b([A-Za-z0-9_]*(?:token|secret|password|passwd|api[_-]?key|private[_-]?key|credentials?))(["']?\s*[:=]\s*["']?)[^\s"',;]{6,}/gi, '$1$2***'],
+  // Quoted values run to the closing quote (any content, incl. spaces); unquoted stop at whitespace.
+  [/\b([A-Za-z0-9_]*(?:token|secret|password|passwd|api[_-]?key|private[_-]?key|credentials?))(["']?\s*[:=]\s*)(?:"(?:[^"\\]|\\.)*"|'[^']*'|[^\s"',;]{6,})/gi, '$1$2***'],
   [/\bhttps?:\/\/[^\s/:@]+:[^\s/@]+@/gi, 'https://***@'],
   // No `/` in the class so long file paths stay readable.
   [/\b[A-Za-z0-9+_-]{40,}={0,2}/g, '***'],

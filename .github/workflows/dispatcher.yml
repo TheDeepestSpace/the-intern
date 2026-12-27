@@ -504,6 +504,18 @@ jobs:
           # Ensure dev user exists and owns the workspace so it has write access
           id -u dev >/dev/null 2>&1 || (useradd -m -s /bin/bash dev && echo '%sudo ALL=(ALL) NOPASSWD:ALL' >> /etc/sudoers)
 
+          # This job holds id-token: write (live monitor, issue #415), so dev must not
+          # be able to become root and read the OIDC request credentials from root's
+          # /proc. Drop dev from the sudo group (the image grants %sudo NOPASSWD:ALL)
+          # and fail closed if escalation is still possible, before any target code runs.
+          gpasswd -d dev sudo >/dev/null 2>&1 || true
+          sed -i -E '/^dev[[:space:]].*NOPASSWD/d' /etc/sudoers
+          rm -f /etc/sudoers.d/*dev* 2>/dev/null || true
+          if env -u ACTIONS_ID_TOKEN_REQUEST_URL -u ACTIONS_ID_TOKEN_REQUEST_TOKEN su dev -c 'sudo -n true' >/dev/null 2>&1; then
+            echo "::error::dev user can still escalate via sudo; refusing to run target code in a job with id-token: write"
+            exit 1
+          fi
+
           if ! chown -R dev:dev "$TARGET_DIR" /tmp /home/dev; then
             echo "::error::chown failed to grant the dev user write access to workspace directories"
             exit 1

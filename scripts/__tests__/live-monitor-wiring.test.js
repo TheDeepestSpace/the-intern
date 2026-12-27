@@ -26,6 +26,13 @@ describe('dispatcher.yml OIDC scoping', () => {
     expect(others).not.toMatch(/id-token:\s*write/);
   });
 
+  it('removes dev sudo and fails closed before target code runs', () => {
+    const wf = fs.readFileSync(path.join(__dirname, '../../.github/workflows/dispatcher.yml'), 'utf8');
+    expect(wf).toContain('gpasswd -d dev sudo');
+    expect(wf).toMatch(/sudo -n true[^\n]*\n\s*then|su dev -c 'sudo -n true'/);
+    expect(wf.indexOf('gpasswd -d dev sudo')).toBeLessThan(wf.indexOf('chown -R dev:dev'));
+  });
+
   it('strips both OIDC request vars from every `su dev` in the workflow', () => {
     const lines = WORKFLOW.split('\n').filter(l => /\bsu dev\b/.test(l) && !/^\s*#/.test(l));
     expect(lines.length).toBeGreaterThanOrEqual(3);

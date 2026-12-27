@@ -20,6 +20,14 @@ describe('redaction and caps', () => {
     expect(out).not.toContain('hunter2');
   });
 
+  it('fully redacts quoted multi-word secrets (shell and JSON)', () => {
+    for (const t of ['password="correct horse battery staple"', "api_key='correct horse battery'", '{"api_key": "correct horse battery staple"}']) {
+      const out = redact(t, {});
+      expect(out).toContain('***');
+      expect(out).not.toMatch(/horse|battery|staple/);
+    }
+  });
+
   it('redacts before truncating so no secret prefix survives the cut', () => {
     const secret = `ghp_${'a'.repeat(36)}`;
     const text = `${'x '.repeat(95)}${secret}`;
