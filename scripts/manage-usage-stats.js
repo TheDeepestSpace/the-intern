@@ -267,7 +267,12 @@ async function saveUsageStats({ env = process.env, now = new Date(), remoteUrl }
     } else {
       const res = readIf(env.RESULT_FILE || '/tmp/result.json');
       usage = res && extractClaudeUsage(res);
-      if (backend === 'claude') model = (res && extractClaudeModel(res)) || (model === 'default' ? 'default (unresolved)' : model);
+      if (backend === 'claude') {
+        // An explicitly requested model wins (subagent models in modelUsage must not re-attribute the run);
+        // only "default"/unset is resolved from the result metadata.
+        const explicit = model && model !== 'default';
+        if (!explicit) model = (res && extractClaudeModel(res)) || 'default (unresolved)';
+      }
     }
     const date = now.toISOString().slice(0, 10);
     await pushStats(s => recordRun(s, { backend, model, date, usage, failed }), { remoteUrl });

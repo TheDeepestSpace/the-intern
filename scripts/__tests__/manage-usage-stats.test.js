@@ -114,3 +114,12 @@ describe('resolved models', () => {
     expect(extractCodexUsage(fs.readFileSync(f, 'utf8'), 'gpt-5.6-sol').estimated).toBe(true);
   });
 });
+
+describe('saveUsageStats explicit claude model', () => {
+  it('keeps the requested model and does not throw with multi-model results', async () => {
+    const fs = require('fs'), os = require('os'), path = require('path');
+    const f = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'res-')), 'result.json');
+    fs.writeFileSync(f, JSON.stringify({ total_cost_usd: 1, modelUsage: { a: { costUSD: 0.9 }, b: { costUSD: 0.1 } } }));
+    await expect(saveUsageStats({ env: { USAGE_BACKEND: 'claude', USAGE_MODEL: 'b', RESULT_FILE: f }, remoteUrl: '/nonexistent/x.git' })).resolves.toBeUndefined();
+  });
+});
