@@ -1,4 +1,5 @@
 import { describe, it, expect, vi } from 'vitest';
+import crypto from 'node:crypto';
 import { emptyState } from '../nightly-crawl-store.js';
 import { watch, watchKey, parseConfig, parseInput, classify } from '../mergeability-watch.js';
 
@@ -7,6 +8,8 @@ const REPO = 'TheDeepestSpace/widgets';
 const HEAD = 'a'.repeat(40);
 const BASE_SHA = 'b'.repeat(40);
 const BOT = 'the-intern-bot[bot]';
+const RUNS_URL = 'https://worker.test';
+const RUNS_SECRET = 'runs-secret';
 
 function pr(overrides = {}) {
   return {
@@ -26,8 +29,11 @@ function pr(overrides = {}) {
 
 // polls: the PR bodies returned by successive GET /pulls/7 calls (the last
 // one repeats). Other routes are fixed.
-function fakeGitHub({ polls = [pr()], installation = { status: 200, body: { id: 99 } }, baseTip = BASE_SHA, dispatchStatus = 204 } = {}) {
+// The worker's POST /runs is faked too: `runs` is its shared per-hour count,
+// `runsLimit` the agent's cap (null = no limit), `runsStatus` forces an error.
+function fakeGitHub({ polls = [pr()], installation = { status: 200, body: { id: 99 } }, baseTip = BASE_SHA, dispatchStatus = 204, runs = { count: 0 }, runsLimit = null, runsStatus = 200 } = {}) {
   const calls = [];
+  const runCalls = [];
   let pollIndex = 0;
   const respond = (status, body) => ({
     ok: status >= 200 && status < 300,
@@ -37,6 +43,16 @@ function fakeGitHub({ polls = [pr()], installation = { status: 200, body: { id: 
   });
   const fetchImpl = vi.fn(async (url, opts = {}) => {
     const method = opts.method || 'GET';
+    if (url === `${RUNS_URL}/runs`) {
+      const expected = `sha256=${crypto.createHmac('sha256', RUNS_SECRET).update(opts.body).digest('hex')}`;
+      const req = JSON.parse(opts.body);
+      runCalls.push({ ...req, signed: opts.headers['X-Intern-Signature-256'] === expected });
+      if (runsStatus !== 200) return respond(runsStatus, null);
+      if (req.op === 'release') { runs.count = Math.max(0, runs.count - 1); return respond(200, { released: true }); }
+      if (runsLimit && runs.count >= runsLimit) return respond(200, { allowed: false, agent: 'fixer', reason: 'rate limit (max_runs_per_hour)' });
+      runs.count++;
+      return respond(200, { allowed: true, agent: 'fixer' });
+    }
     const rel = url.slice(API.length);
     calls.push({ method, rel, body: opts.body ? JSON.parse(opts.body) : undefined, auth: opts.headers?.Authorization });
     if (method === 'GET' && rel === `/repos/${REPO}/installation`) return respond(installation.status, installation.body);
@@ -48,7 +64,7 @@ function fakeGitHub({ polls = [pr()], installation = { status: 200, body: { id: 
     if (method === 'POST' && rel === '/repos/TheDeepestSpace/the-intern/dispatches') return respond(dispatchStatus, null);
     return respond(404, { message: `no fake route for ${method} ${rel}` });
   });
-  return { fetchImpl, calls };
+  return { fetchImpl, calls, runCalls, runs };
 }
 
 function env(overrides = {}) {
@@ -63,6 +79,8 @@ function env(overrides = {}) {
     WATCH_HEAD_SHA: HEAD,
     WATCH_BASE_REF: 'main',
     WATCH_BASE_SHA: BASE_SHA,
+    RUNS_URL,
+    RUNS_SECRET,
     ...overrides,
   };
 }
@@ -158,6 +176,17 @@ describe('mergeability-watch', () => {
     const res = await watch(env(), deps(gh).d);
     expect(res.outcome).toBe('dispatched');
     expect(pollCount(gh.calls)).toBe(2);
+  });
+
+  it('dispatches at the deadline when mergeable stays false with an unknown state', async () => {
+    const gh = fakeGitHub({ polls: [pr({ mergeable: false, mergeable_state: 'unknown' })] });
+    const res = await watch(env(), deps(gh).d);
+    expect(res.outcome).toBe('dispatched');
+    expect(pollCount(gh.calls)).toBe(21);
+    const sent = dispatches(gh.calls);
+    expect(sent).toHaveLength(1);
+    expect(sent[0].body.client_payload.raw.pull_request.mergeable_state).toBe('dirty');
+    expect(sent[0].body.client_payload.raw.merge_conflict.mergeable_state).toBe('dirty');
   });
 
   it('gives up at the timeout without dispatching', async () => {
@@ -300,48 +329,78 @@ describe('routing gate', () => {
 });
 
 describe('shared dedupe and hourly cap', () => {
-  const dirty = () => fakeGitHub({ polls: [pr({ mergeable: false, mergeable_state: 'dirty' })] });
+  const dirty = (opts = {}) => fakeGitHub({ polls: [pr({ mergeable: false, mergeable_state: 'dirty', base: { ref: 'main', sha: BASE_SHA, repo: { default_branch: 'main' } } })], ...opts });
 
-  it('records the dispatch in the nightly-crawl state', async () => {
+  it('records the dispatched head/base in the nightly-crawl state and counts one shared run', async () => {
     const gh = dirty();
     const { d, mem } = deps(gh);
     expect((await watch(env(), d)).outcome).toBe('dispatched');
-    expect(mem.state.conflicts[`${REPO}#7`].dispatchedAt).toBeTruthy();
-    expect(Object.values(mem.state.runs)).toEqual([1]);
+    expect(mem.state.conflicts[`${REPO}#7`]).toEqual({ dispatchedAt: new Date(0).toISOString(), headSha: HEAD, baseSha: BASE_SHA });
+    expect(gh.runCalls).toEqual([expect.objectContaining({ op: 'reserve', event_type: 'merge_conflict', signed: true })]);
+    expect(gh.runCalls[0].raw.pull_request.head.sha).toBe(HEAD);
+    expect(gh.runs.count).toBe(1);
   });
 
-  it('stands down when the nightly crawl already dispatched this PR', async () => {
+  it('stands down when the nightly crawl already dispatched this head', async () => {
     const state = emptyState();
-    state.conflicts[`${REPO}#7`] = { dispatchedAt: new Date(0).toISOString() };
+    state.conflicts[`${REPO}#7`] = { dispatchedAt: new Date(0).toISOString(), headSha: HEAD };
     const gh = dirty();
     const { d } = deps(gh, { initialState: state });
     d.now = () => 1000;
     expect((await watch(env(), d)).outcome).toBe('already_dispatched');
     expect(dispatches(gh.calls)).toEqual([]);
+    expect(gh.runCalls).toEqual([]);
   });
 
-  it('stops at max_runs_per_hour', async () => {
-    // Learn the routed agent and its limit from a first, successful run.
-    const first = deps(dirty());
-    await watch(env(), first.d);
-    const [runKey] = Object.keys(first.mem.state.runs);
-    const agent = runKey.slice(0, runKey.lastIndexOf(':'));
-    const { loadSpecFile } = await import('../lib/agentic-yaml.js');
-    const spec = loadSpecFile();
-    const limit = 2;
-    const limited = { ...spec, agents: Object.fromEntries(Object.entries(spec.agents).map(([k, v]) => [k, k === agent ? { ...v, limits: { max_runs_per_hour: limit } } : v])) };
-
+  it('treats a legacy entry without a sha as the same head', async () => {
+    const state = emptyState();
+    state.conflicts[`${REPO}#7`] = { dispatchedAt: new Date(0).toISOString() };
     const gh = dirty();
-    const { d } = deps(gh, { loadSpec: () => limited, initialState: { ...emptyState(), runs: { [runKey]: limit } } });
+    const { d } = deps(gh, { initialState: state });
+    expect((await watch(env(), d)).outcome).toBe('already_dispatched');
+  });
+
+  it('dispatches for a newer head (or base) despite an earlier dispatch in the window', async () => {
+    for (const previous of [{ headSha: 'c'.repeat(40) }, { headSha: HEAD, baseSha: 'e'.repeat(40) }]) {
+      const state = emptyState();
+      state.conflicts[`${REPO}#7`] = { dispatchedAt: new Date(0).toISOString(), ...previous };
+      const gh = dirty();
+      const { d, mem } = deps(gh, { initialState: state });
+      expect((await watch(env(), d)).outcome).toBe('dispatched');
+      expect(dispatches(gh.calls)).toHaveLength(1);
+      expect(mem.state.conflicts[`${REPO}#7`].headSha).toBe(HEAD);
+    }
+  });
+
+  it('stops when the shared (worker + watcher) hourly count is at max_runs_per_hour', async () => {
+    // e.g. two direct worker dispatches already counted this hour, limit 2.
+    const gh = dirty({ runs: { count: 2 }, runsLimit: 2 });
+    const { d, mem } = deps(gh);
     expect((await watch(env(), d)).outcome).toBe('rate_limited');
     expect(dispatches(gh.calls)).toEqual([]);
+    // The dedupe reservation is undone so a later sender may still cover it.
+    expect(mem.state.conflicts).toEqual({});
   });
 
-  it('releases the reservation when the dispatch fails', async () => {
-    const gh = fakeGitHub({ polls: [pr({ mergeable: false, mergeable_state: 'dirty' })], dispatchStatus: 500 });
-    const { d, mem } = deps(gh);
+  it('fails closed when the shared counter is unreachable or unconfigured', async () => {
+    for (const [opts, envOverrides] of [[{ runsStatus: 500 }, {}], [{}, { RUNS_SECRET: '' }], [{}, { RUNS_URL: '' }]]) {
+      const gh = dirty(opts);
+      const { d, mem } = deps(gh);
+      expect((await watch(env(envOverrides), d)).outcome).toBe('rate_limit_unavailable');
+      expect(dispatches(gh.calls)).toEqual([]);
+      expect(mem.state.conflicts).toEqual({});
+    }
+  });
+
+  it('releases both reservations when the dispatch fails, restoring an older entry', async () => {
+    const older = { dispatchedAt: new Date(0).toISOString(), headSha: 'c'.repeat(40) };
+    const state = emptyState();
+    state.conflicts[`${REPO}#7`] = older;
+    const gh = dirty({ dispatchStatus: 500 });
+    const { d, mem } = deps(gh, { initialState: state });
     await expect(watch(env(), d)).rejects.toThrow(/failed/);
-    expect(mem.state.conflicts).toEqual({});
-    expect(Object.values(mem.state.runs)).toEqual([0]);
+    expect(mem.state.conflicts).toEqual({ [`${REPO}#7`]: older });
+    expect(gh.runCalls.map((c) => c.op)).toEqual(['reserve', 'release']);
+    expect(gh.runs.count).toBe(0);
   });
 });

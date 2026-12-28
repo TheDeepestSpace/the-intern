@@ -26,11 +26,17 @@ function prRaw(repo, pr, installationId, defaultBranch, source = { nightly_crawl
   };
 }
 
+// `mergeable: false` is GitHub's settled conflict result even while
+// `mergeable_state` still reads `unknown`; agentic.yaml merge_conflict
+// triggers match only `dirty`, so such a PR is sent as dirty.
+function conflictState(pr) {
+  return pr.mergeable === false ? 'dirty' : pr.mergeable_state;
+}
+
 function mergeConflictRaw(repo, pr, installationId, defaultBranch, source) {
-  return {
-    ...prRaw(repo, pr, installationId, defaultBranch, source),
-    merge_conflict: { mergeable_state: pr.mergeable_state, base_ref: pr.base?.ref },
-  };
+  const state = conflictState(pr);
+  const raw = prRaw(repo, { ...pr, mergeable_state: state }, installationId, defaultBranch, source);
+  return { ...raw, merge_conflict: { mergeable_state: state, base_ref: pr.base?.ref } };
 }
 
 // POSTs the dispatch to `dispatchRepo` (the-intern) with the Actions token.

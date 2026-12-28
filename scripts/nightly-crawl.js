@@ -232,6 +232,11 @@ async function listOpenAlerts(token, repo, deps) {
   }
 }
 
+// What a conflict dispatch is deduped on (shared with the mergeability watcher).
+function conflictIdentity(pr) {
+  return { headSha: pr.head?.sha || null, baseSha: pr.base?.sha || null };
+}
+
 async function dispatchMergeConflict(env, { repo, pr, installationId, defaultBranch }, deps) {
   const raw = mergeConflictRaw(repo, pr, installationId, defaultBranch);
   await ghRequest(env.GH_TOKEN || env.GITHUB_TOKEN, `/repos/${env.GITHUB_REPOSITORY}/dispatches`, {
@@ -398,12 +403,12 @@ async function plan(env = process.env, deps = {}) {
             console.log(`${key}: CI still failing after ~24h${dryRun ? ' (dry run, not dispatched)' : ', dispatched ci_failure'}.`);
             continue;
           }
-          const decision = store.shouldDispatchConflictFix({ key, state, now });
+          const decision = store.shouldDispatchConflictFix({ key, state, now, ...conflictIdentity(detail) });
           const entry = { key, url: pr.html_url, dispatched: false, reason: decision.reason };
           if (decision.dispatch) {
             if (!dryRun) {
               await dispatchMergeConflict(env, { repo, pr: detail, installationId, defaultBranch }, d);
-              dispatchedKeys.push(key);
+              dispatchedKeys.push({ key, ...conflictIdentity(detail) });
             }
             entry.dispatched = !dryRun;
             entry.reason = dryRun ? 'dry run: would dispatch' : null;
@@ -461,7 +466,7 @@ async function plan(env = process.env, deps = {}) {
   if (dispatchedKeys.length > 0 || ciDispatched.length > 0 || ciRetriggerMarks.length > 0 || actionMutations.length > 0) {
     await (deps.updateState || updateState)((current) => {
       let next = current;
-      for (const key of dispatchedKeys) next = store.markConflictDispatched(next, key, now);
+      for (const { key, ...id } of dispatchedKeys) next = store.markConflictDispatched(next, key, now, id);
       for (const c of ciDispatched) next = store.markBotCiDispatched(next, c.key, c.sha, now);
       for (const c of ciRetriggerMarks) next = store.markCiRetriggered(next, c.key, c.sha, now);
       for (const m of actionMutations) next = m(next);

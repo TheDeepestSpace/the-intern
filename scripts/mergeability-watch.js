@@ -12,6 +12,8 @@
 //                                       payload as the nightly crawl), exit
 //     - closed/merged, head or base
 //       changed, base branch moved on → exit (a newer push owns it)
+//     - mergeable:false at timeout    → dispatch as above (GitHub's
+//       (state never reached dirty)     settled conflict signal)
 //     - still unknown at timeout      → log, leave it to the nightly crawl
 //
 // Trusted script, no LLM, never checks out PR code: GitHub API calls only.
@@ -107,7 +109,8 @@ function classify(pr, expected) {
   if (expected.baseRef && pr.base?.ref && pr.base.ref !== expected.baseRef) return 'base_changed';
   if (pr.mergeable_state === 'dirty') return 'dirty';
   // mergeable_state can settle before mergeable does (and vice versa); a
-  // `false` that hasn't reached `dirty` yet is still being computed.
+  // `false` that hasn't reached `dirty` yet is waited on for the detailed
+  // state, and dispatched anyway at the deadline (see watch()).
   if (pr.mergeable === null || pr.mergeable === undefined || pr.mergeable === false) return 'pending';
   if (!pr.mergeable_state || pr.mergeable_state === 'unknown') return 'pending';
   return 'clean';
@@ -127,7 +130,27 @@ function routes(raw, loadSpec) {
     // The message names the repo; the outcome alone is enough here.
     return { ok: false, reason: `agent ${hit.name} refused the PR (e.g. owner not allowlisted)` };
   }
-  return { ok: true, agent: hit.name, limit: resolved.limits?.max_runs_per_hour ?? null };
+  return { ok: true, agent: hit.name };
+}
+
+// Signed call to the worker's POST /runs (worker/src/index.js
+// handleRunReservation). RUNS_URL is the worker's base URL, RUNS_SECRET the
+// shared HMAC key. Throws on missing config or a non-2xx answer. Error text
+// never includes the body (it names the repo).
+async function reserveRun({ env, op, raw, fetchImpl, now }) {
+  const base = String(env.RUNS_URL || '').trim().replace(/\/+$/, '');
+  const secret = String(env.RUNS_SECRET || '');
+  if (!base || !secret.trim()) throw new Error('RUNS_URL/RUNS_SECRET not configured');
+  const body = JSON.stringify({ op, ts: now(), event_type: 'merge_conflict', raw });
+  const sig = `sha256=${crypto.createHmac('sha256', secret).update(body).digest('hex')}`;
+  const res = await fetchImpl(`${base}/runs`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Intern-Signature-256': sig, 'User-Agent': 'the-intern-bot-mergeability-watch' },
+    body,
+    signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+  });
+  if (!res.ok) throw new Error(`run ${op} failed (${res.status})`);
+  return res.json();
 }
 
 async function watch(env = process.env, deps = {}) {
@@ -177,6 +200,7 @@ async function watch(env = process.env, deps = {}) {
   const deadline = now() + timeoutMs;
   const expected = { headSha: input.headSha, baseRef: input.baseRef };
   let polls = 0;
+  let last = null;
   for (;;) {
     const res = await ghGet(token, `/repos/${input.repo}/pulls/${input.number}`, fetchImpl);
     polls++;
@@ -187,10 +211,14 @@ async function watch(env = process.env, deps = {}) {
       if (!expected.headSha && pr.head?.sha) expected.headSha = pr.head.sha;
       if (!expected.baseRef && pr.base?.ref) expected.baseRef = pr.base.ref;
       const verdict = classify(pr, expected);
+      last = pr;
       if (verdict === 'dirty') return dispatchConflict(pr, polls);
       if (verdict !== 'pending') return done(verdict, { polls, mergeable_state: pr.mergeable_state ?? null });
     }
     if (now() + intervalMs > deadline) {
+      // `mergeable: false` is a completed result (the nightly crawl treats it
+      // as conflicting too): don't let a state stuck at `unknown` drop it.
+      if (last?.mergeable === false) return dispatchConflict(last, polls);
       return done('timeout', { reason: 'mergeability still unknown; left to the nightly crawl', polls });
     }
     await sleep(intervalMs);
@@ -211,32 +239,47 @@ async function watch(env = process.env, deps = {}) {
     const raw = mergeConflictRaw(input.repo, pr, installationId, defaultBranch, { mergeability_watch: true });
     const routed = routes(raw, loadSpec);
     if (!routed.ok) return done('not_routed', { reason: routed.reason, polls });
-    // Shared with the nightly crawl: its 2-day conflict-dispatch dedupe, plus
-    // an hourly per-agent cap (agentic.yaml max_runs_per_hour). Reserved in
-    // the state before sending, so an overlapping nightly run sees it.
+    // Shared with the nightly crawl: its conflict-dispatch dedupe, keyed on
+    // the PR's head (and base) sha, reserved in the state before sending so an
+    // overlapping nightly run sees it.
     const at = now();
     const prKey = store.prKey(input.repo, input.number);
-    let gate = null;
+    const identity = { headSha: pr.head?.sha || expected.headSha || null, baseSha: pr.base?.sha || input.baseSha || null };
+    let previous;
+    let dedupe = null;
     await updateState((state) => {
-      const dedupe = store.shouldDispatchConflictFix({ key: prKey, state, now: at });
-      if (!dedupe.dispatch) { gate = { reason: 'already_dispatched', text: dedupe.reason }; return { state }; }
-      if (routed.limit && store.runsThisHour(state, routed.agent, at) >= routed.limit) {
-        gate = { reason: 'rate_limited', text: `agent ${routed.agent} reached max_runs_per_hour` };
-        return { state };
-      }
-      gate = null;
-      return { state: store.countRun(store.markConflictDispatched(state, prKey, at), routed.agent, at) };
+      previous = state.conflicts?.[prKey];
+      dedupe = store.shouldDispatchConflictFix({ key: prKey, state, now: at, ...identity });
+      if (!dedupe.dispatch) return { state };
+      return { state: store.markConflictDispatched(state, prKey, at, identity) };
     });
-    if (gate) return done(gate.reason, { reason: gate.text.replace(input.repo, '<repo>'), polls });
+    if (!dedupe.dispatch) return done('already_dispatched', { reason: dedupe.reason, polls });
+    const releaseDedupe = () => updateState((state) => {
+      const conflicts = { ...state.conflicts };
+      if (previous) conflicts[prKey] = previous;
+      else delete conflicts[prKey];
+      return { state: { ...state, conflicts } };
+    }).catch(() => {});
+
+    // agentic.yaml max_runs_per_hour: one counter shared with the worker's own
+    // dispatches (worker POST /runs, KV). Fails closed: no answer, no send.
+    let slot;
+    try {
+      slot = await reserveRun({ env, op: 'reserve', raw, fetchImpl, now });
+    } catch (err) {
+      await releaseDedupe();
+      return done('rate_limit_unavailable', { reason: `${String(err.message).split('\n')[0]}; left to the nightly crawl`, polls });
+    }
+    if (!slot.allowed) {
+      await releaseDedupe();
+      return done('rate_limited', { reason: `agent ${slot.agent ?? routed.agent}: ${slot.reason || 'max_runs_per_hour reached'}`, polls });
+    }
     try {
       await sendMergeConflict({ token: env.GH_TOKEN || env.GITHUB_TOKEN, dispatchRepo, raw, fetchImpl });
     } catch (err) {
-      // Release the reservation so the nightly crawl can still cover the PR.
-      await updateState((state) => {
-        const conflicts = { ...state.conflicts };
-        delete conflicts[prKey];
-        return { state: store.countRun({ ...state, conflicts }, routed.agent, at, -1) };
-      }).catch(() => {});
+      // Release both reservations so the nightly crawl can still cover the PR.
+      await releaseDedupe();
+      await reserveRun({ env, op: 'release', raw, fetchImpl, now }).catch(() => {});
       throw err;
     }
     return done('dispatched', { reason: `merge_conflict for agent ${routed.agent}`, polls, raw });

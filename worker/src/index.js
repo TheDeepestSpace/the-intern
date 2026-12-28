@@ -78,6 +78,55 @@ async function rateLimitKey(env, resolved) {
   return { key, exceeded: count >= limit, count };
 }
 
+// POST /runs: lets Actions-side senders (scripts/mergeability-watch.js) share
+// the worker's max_runs_per_hour counter, so worker and watcher dispatches of
+// the same agent count against one cap. Body is JSON
+// { op: 'reserve' | 'release', ts: <ms epoch>, event_type: 'merge_conflict', raw },
+// signed with RUNS_SECRET (X-Intern-Signature-256: sha256=<hex HMAC>), and
+// at most RUNS_MAX_SKEW_MS old. The agent is routed here from `raw`, never
+// taken from the caller. reserve answers { allowed, agent, count, limit } and
+// counts the run when allowed; release undoes one reserve whose dispatch
+// failed. Same approximate (non-atomic KV) semantics as the worker's own cap.
+const RUNS_MAX_SKEW_MS = 5 * 60 * 1000;
+const RUNS_EVENT_TYPES = new Set(['merge_conflict']);
+
+async function handleRunReservation(request, env) {
+  if (isBlank(env.RUNS_SECRET)) return misconfigured('RUNS_SECRET');
+  const body = await request.text();
+  const valid = await verifySignature(body, request.headers.get('X-Intern-Signature-256') || '', env.RUNS_SECRET);
+  if (!valid) return new Response('bad signature', { status: 401 });
+  let req;
+  try {
+    req = JSON.parse(body);
+  } catch {
+    return new Response('bad request: invalid JSON', { status: 400 });
+  }
+  if (!['reserve', 'release'].includes(req?.op)) return new Response('bad request: op', { status: 400 });
+  if (!Number.isFinite(req.ts) || Math.abs(Date.now() - req.ts) > RUNS_MAX_SKEW_MS) {
+    return new Response('bad request: stale or missing ts', { status: 400 });
+  }
+  if (!RUNS_EVENT_TYPES.has(req.event_type) || !req.raw || typeof req.raw !== 'object') {
+    return new Response('bad request: event', { status: 400 });
+  }
+  const routed = routeEvent(env, eventFromSystem(req.event_type, req.raw), req.event_type);
+  if (routed.response) {
+    if (routed.response.status !== 200) return routed.response;
+    return Response.json({ allowed: false, agent: null, reason: 'not routed' });
+  }
+  const agent = routed.hit.name;
+  const limit = await rateLimitKey(env, routed.resolved);
+  const max = routed.resolved.limits?.max_runs_per_hour ?? null;
+  if (!limit.key) return Response.json({ allowed: true, agent, count: null, limit: max });
+  if (req.op === 'release') {
+    const count = Math.max(0, (limit.count || 0) - 1);
+    await env.CI_FAILURE_DEDUP.put(limit.key, String(count), { expirationTtl: 2 * 3600 });
+    return Response.json({ released: true, agent, count, limit: max });
+  }
+  if (limit.exceeded) return Response.json({ allowed: false, agent, count: limit.count, limit: max, reason: 'rate limit (max_runs_per_hour)' });
+  await countRun(env, limit);
+  return Response.json({ allowed: true, agent, count: (limit.count || 0) + 1, limit: max });
+}
+
 // One line per skipped ci_failure / merge_conflict event, so "why did nothing
 // happen" is answerable from the worker logs.
 function logSkip(kind, target, reason) {
@@ -104,6 +153,9 @@ export default {
     const url = new URL(request.url);
     if (url.pathname === '/telegram') {
       return handleTelegram(request, env);
+    }
+    if (url.pathname === '/runs') {
+      return handleRunReservation(request, env);
     }
     return handleGitHub(request, env);
   },

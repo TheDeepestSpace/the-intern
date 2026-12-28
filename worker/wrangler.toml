@@ -12,7 +12,8 @@ AGENT_INFRA_REPO = "the-intern"
 
 # Required secrets (set via `wrangler secret put`); the worker fails closed
 # (500) without them: WEBHOOK_SECRET, ALLOWED_USERS, TG_WEBHOOK_SECRET,
-# ALLOWED_TG_USER_ID. Optional: ALLOWED_TG_CHAT_ID. See README.
+# ALLOWED_TG_USER_ID. Optional: ALLOWED_TG_CHAT_ID. RUNS_SECRET is needed only
+# by POST /runs (the mergeability watcher's shared max_runs_per_hour). See README.
 
 # no-op change to trigger deploy-worker.yml after Node 22 fix (#27)
 

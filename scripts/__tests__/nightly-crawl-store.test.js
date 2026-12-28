@@ -56,7 +56,6 @@ describe('parseState', () => {
       dependabot: { 'a/b#1': { verdict: 'safe' } },
       depActions: {},
       ciRetrigger: {},
-      runs: {},
     });
   });
 });
