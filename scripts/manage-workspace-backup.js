@@ -181,15 +181,22 @@ function findLargeWorkingTreeFiles(maxFileBytes) {
   return large;
 }
 
-// Files touched by base..HEAD whose blob at HEAD is over maxFileBytes.
+// Files touched by any commit in base..HEAD whose blob, in any of those
+// commits, is over maxFileBytes. format-patch embeds every intermediate blob,
+// so a file added big and later shrunk/deleted must still be excluded.
 function findLargeAheadFiles(base, maxFileBytes) {
-  const out = gitArgsToFile(['diff', '--name-only', '-z', '--diff-filter=d', `${base}..HEAD`]);
-  const large = [];
-  for (const file of out.split('\0').filter(Boolean)) {
-    const size = Number(gitBlobSize(`HEAD:${file}`));
-    if (size > maxFileBytes) large.push({ file, size });
+  const out = gitArgsToFile(['log', '--format=', '--raw', '--no-abbrev', '--no-renames', '-z', '--diff-filter=d', `${base}..HEAD`]);
+  const tokens = out.split('\0').filter(t => t !== '' && t !== '\n');
+  const worst = new Map();
+  for (let i = 0; i + 1 < tokens.length; i += 2) {
+    const meta = tokens[i].replace(/^\n+/, '').split(' ');
+    const sha = (meta[3] || '').trim();
+    const file = tokens[i + 1];
+    if (!sha || /^0+$/.test(sha)) continue;
+    const size = Number(gitBlobSize(sha));
+    if (size > maxFileBytes && size > (worst.get(file) || 0)) worst.set(file, size);
   }
-  return large;
+  return [...worst].map(([file, size]) => ({ file, size }));
 }
 
 function ensureSafeDirectory(dir = process.cwd()) {
@@ -336,6 +343,10 @@ function collectWorkspaceState({
       ...skipped.map(f => `${f.file} (${f.size} bytes)`));
   }
 
+  if (skipped.length > 0) {
+    // Exclusion pathspecs don't remove content already staged by the agent.
+    execFileSync('git', ['reset', '-q', 'HEAD', '--', ...skipped.map(f => `:(literal)${f.file}`)], { stdio: ['ignore', 'pipe', 'pipe'] });
+  }
   execFileSync('git', ['add', '-A', '--', '.', ...excludes], { stdio: ['ignore', 'pipe', 'pipe'] });
   const diffPatch = gitArgsToFile(['diff', '--cached', 'HEAD', '--binary']);
   let hasAheadCommits = false;

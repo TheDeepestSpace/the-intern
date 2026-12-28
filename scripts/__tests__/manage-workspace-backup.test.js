@@ -144,6 +144,34 @@ describe('manage-workspace-backup', () => {
       expect(state.fileListing).toContain('big.bin (2048 bytes)');
     });
 
+    it('excludes already-staged large files from diff.patch', () => {
+      const work = newWorkDir('large-staged');
+      process.chdir(work);
+      fs.writeFileSync(path.join(work, 'small.txt'), 'hello\n');
+      fs.writeFileSync(path.join(work, 'staged.bin'), Buffer.alloc(2048, 3));
+      sh('git add staged.bin', work);
+      const { diffPatch, fileListing } = collectWorkspaceState({ maxFileBytes: 1024 });
+      expect(diffPatch).toContain('small.txt');
+      expect(diffPatch).not.toContain('staged.bin');
+      expect(fileListing).toContain('staged.bin');
+    });
+
+    it('excludes a large blob added then deleted within the ahead range', () => {
+      const work = newWorkDir('large-add-delete');
+      process.chdir(work);
+      sh('git checkout -b feature', work);
+      fs.writeFileSync(path.join(work, 'keep.txt'), 'keep\n');
+      fs.writeFileSync(path.join(work, 'temp.bin'), Buffer.alloc(2048, 4));
+      sh('git add -A && git commit -m "add"', work);
+      sh('git rm -q temp.bin && git commit -m "rm"', work);
+      const baseline = path.join(tmpRoot, 'baseline-ad.txt');
+      fs.writeFileSync(baseline, sh('git rev-parse HEAD~2', work));
+      const state = collectWorkspaceState({ baselineShaFile: baseline, maxFileBytes: 1024 });
+      expect(state.commitsPatch).toContain('keep.txt');
+      expect(state.commitsPatch).not.toContain('temp.bin');
+      expect(state.fileListing).toContain('temp.bin (2048 bytes)');
+    });
+
     it('pushes unpushed commits as a branch ref and keeps an existing patch when the new one is empty', async () => {
       const work = newWorkDir('ahead-ref');
       process.chdir(work);
