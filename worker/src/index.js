@@ -676,9 +676,10 @@ async function handleDefaultBranchFailure(payload, env) {
 // leaves an open bot-authored PR unmergeable. GitHub has no webhook for "PR
 // became unmergeable" — mergeable_state is computed asynchronously and only
 // exposed by polling GET /pulls/{n}, which can return null mid-computation
-// (see pollMergeableState). No dedup/KV: a push only fires this once per PR
-// per push (unlike handleCheckSuite's push+pull_request double check-suite),
-// and a PR that's still dirty on the next push just re-dispatches, which is
+// (see pollMergeableState); PRs still unknown after the short poll go to the
+// mergeability-watch.yml Actions watcher (issue #419). No dedup/KV: a push
+// only fires this once per PR per push (unlike handleCheckSuite's
+// push+pull_request double check-suite), and a PR that's still dirty on the next push just re-dispatches, which is
 // the intended retry-until-fixed behavior. A failed agent run is not retried
 // here (no push, no event); the nightly crawl re-dispatches PRs still dirty.
 async function handlePush(payload, env, deliveryId = '') {
@@ -751,7 +752,10 @@ async function handlePush(payload, env, deliveryId = '') {
     );
 
     let dispatched = 0;
-    for (const { number, user: listedUser } of botPulls) {
+    let watching = 0;
+    const fullName = `${sourceOwner}/${sourceRepo}`;
+    for (const listed of botPulls) {
+      const { number, user: listedUser } = listed;
       const polled = await pollMergeableState(
         sourceOwner,
         sourceRepo,
@@ -760,8 +764,26 @@ async function handlePush(payload, env, deliveryId = '') {
         pollAttempts,
         pollDelayMs
       );
+      if (polled && (polled.mergeable === null || polled.mergeable === undefined)) {
+        // Still computing after the short poll: an Actions watcher keeps
+        // polling (30 s x 10 min by default) and dispatches if it turns dirty.
+        const watchRes = await dispatchMergeabilityWatch(env, token, {
+          fullName,
+          pr: { ...listed, ...polled, head: polled.head || listed.head },
+          baseRef: pushedBranch,
+          baseSha: payload.after,
+        });
+        if (!watchRes.ok) {
+          // Best effort: the nightly crawl still covers this PR.
+          logSkip('merge_conflict', `${fullName}#${number}`, `unknown, watcher dispatch failed (${watchRes.status})`);
+          continue;
+        }
+        logSkip('merge_conflict', `${fullName}#${number}`, 'unknown → watching');
+        watching++;
+        continue;
+      }
       if (!polled || polled.mergeable_state !== 'dirty') {
-        logSkip('merge_conflict', `${sourceOwner}/${sourceRepo}#${number}`, `not dirty (${polled?.mergeable_state ?? 'unknown'})`);
+        logSkip('merge_conflict', `${fullName}#${number}`, polled ? `clean (${polled.mergeable_state ?? 'unknown'})` : 'PR fetch failed');
         continue;
       }
       // The author the pre-filter matched on (the list entry) is authoritative.
@@ -799,12 +821,12 @@ async function handlePush(payload, env, deliveryId = '') {
     }
 
     if (dispatched > 0) {
-      return new Response('ok', { status: 200 });
+      return new Response(watching > 0 ? `ok (watching ${watching})` : 'ok', { status: 200 });
     }
-    return new Response(
-      dispatched > 0 ? 'ok' : 'ignored: no bot-authored pull requests became unmergeable',
-      { status: 200 }
-    );
+    if (watching > 0) {
+      return new Response(`ok: watching ${watching} pull request(s) with unknown mergeability`, { status: 200 });
+    }
+    return new Response('ignored: no bot-authored pull requests became unmergeable', { status: 200 });
   } catch (err) {
     return new Response(`internal error: ${err.message}`, { status: 500 });
   }
@@ -993,9 +1015,12 @@ function normalizeKey(key) {
 // Polls GET /pulls/{n} for mergeable, retrying past a null response (GitHub
 // still computing it) with a short fixed backoff. mergeable_state can turn
 // non-null before mergeable finishes computing, so mergeable is the signal
-// that the computation actually settled. Gives up and returns null after the
-// attempt cap, rather than treating a still-null state as a conflict.
+// that the computation actually settled. After the attempt cap it returns the
+// last (still-unsettled, mergeable: null) PR rather than treating it as a
+// conflict; handlePush hands those to the Actions watcher. null = the PR
+// could not be fetched at all.
 async function pollMergeableState(owner, repo, number, token, attempts, delayMs) {
+  let last = null;
   for (let attempt = 0; attempt < attempts; attempt++) {
     const prRes = await fetch(`https://api.github.com/repos/${owner}/${repo}/pulls/${number}`, {
       headers: {
@@ -1004,16 +1029,39 @@ async function pollMergeableState(owner, repo, number, token, attempts, delayMs)
         'User-Agent': 'the-intern-bot-relay',
       },
     });
-    if (!prRes.ok) return null;
+    if (!prRes.ok) return last;
     const pullRequest = await prRes.json();
     if (pullRequest.mergeable !== null && pullRequest.mergeable !== undefined) {
       return pullRequest;
     }
+    last = { ...pullRequest, mergeable: null };
     if (attempt < attempts - 1) {
       await new Promise(resolve => setTimeout(resolve, delayMs));
     }
   }
-  return null;
+  return last;
+}
+
+// Opaque id for (repo, PR): the mergeability-watch.yml concurrency group and
+// its public log label, so private repo names stay out of the Actions UI.
+// Must match scripts/mergeability-watch.js watchKey.
+function watchKey(fullName, number) {
+  return crypto.createHash('sha256').update(`${fullName.toLowerCase()}#${number}`).digest('hex').slice(0, 16);
+}
+
+// Hands a PR whose mergeability is still unknown to
+// .github/workflows/mergeability-watch.yml (issue #419). Not an agent run, so
+// no routing or rate limit here: the watcher's eventual merge_conflict
+// dispatch goes through dispatcher.yml's routing like the nightly crawl's.
+async function dispatchMergeabilityWatch(env, token, { fullName, pr, baseRef, baseSha }) {
+  return postRepositoryDispatch(env, token, 'mergeability_watch', {
+    repo: fullName,
+    pr: pr.number,
+    watch_key: watchKey(fullName, pr.number),
+    head_sha: pr.head?.sha || '',
+    base_ref: baseRef,
+    base_sha: baseSha || '',
+  });
 }
 
 // Extracts the rel="next" URL from a GitHub Link header, or null if there's

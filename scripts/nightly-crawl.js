@@ -25,6 +25,7 @@ const { postReportComment } = require('./send-report.js');
 const { jobSettings } = require('./lib/job-settings.js');
 const nudge = require('./lib/stale-pr-nudge.js');
 const { withHeader } = require('./lib/comment-header.js');
+const { prRaw, mergeConflictRaw } = require('./lib/merge-conflict-dispatch.js');
 
 const GH_API = 'https://api.github.com';
 const FETCH_TIMEOUT_MS = 30_000;
@@ -231,33 +232,8 @@ async function listOpenAlerts(token, repo, deps) {
   }
 }
 
-function prRaw(repo, pr, installationId, defaultBranch) {
-  return {
-    repository: {
-      full_name: repo,
-      name: repo.split('/')[1],
-      owner: { login: repo.split('/')[0] },
-      default_branch: defaultBranch || pr.base?.ref,
-    },
-    pull_request: {
-      number: pr.number,
-      title: pr.title,
-      html_url: pr.html_url,
-      user: { login: pr.user?.login },
-      head: { ref: pr.head?.ref, sha: pr.head?.sha },
-      base: { ref: pr.base?.ref },
-      mergeable_state: pr.mergeable_state,
-    },
-    installation: { id: installationId },
-    nightly_crawl: true,
-  };
-}
-
 async function dispatchMergeConflict(env, { repo, pr, installationId, defaultBranch }, deps) {
-  const raw = {
-    ...prRaw(repo, pr, installationId, defaultBranch),
-    merge_conflict: { mergeable_state: pr.mergeable_state, base_ref: pr.base?.ref },
-  };
+  const raw = mergeConflictRaw(repo, pr, installationId, defaultBranch);
   await ghRequest(env.GH_TOKEN || env.GITHUB_TOKEN, `/repos/${env.GITHUB_REPOSITORY}/dispatches`, {
     method: 'POST',
     body: { event_type: 'merge_conflict', client_payload: { raw } },

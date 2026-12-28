@@ -201,6 +201,10 @@ function githubApiFetchHandler({
     }
 
     if (request.method === 'POST' && url.pathname.match(/\/repos\/.+\/.+\/dispatches$/)) {
+      const { event_type: eventType } = await request.clone().json();
+      if (eventType === 'mergeability_watch') {
+        return watchDispatchOk ? new Response(null, { status: 204 }) : new Response('nope', { status: 422 });
+      }
       return dispatchOk
         ? new Response(null, { status: 204 })
         : new Response('nope', { status: 422 });
@@ -273,6 +277,8 @@ export function mockPushDispatchFlow({
   nullPollsBeforeState = {},
   pendingMergeableStates = {},
   dispatchOk = true,
+  watchDispatchOk = true,
+  pullFetchStatus = {},
 } = {}) {
   const pollCounts = {};
   return vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
@@ -300,6 +306,7 @@ export function mockPushDispatchFlow({
 
     if (request.method === 'GET' && url.pathname.match(/^\/repos\/.+\/.+\/pulls\/\d+$/)) {
       const number = Number(url.pathname.split('/').pop());
+      if (pullFetchStatus[number]) return new Response('nope', { status: pullFetchStatus[number] });
       pollCounts[number] = (pollCounts[number] || 0) + 1;
       const nullPolls = nullPollsBeforeState[number] || 0;
       const pending = pollCounts[number] <= nullPolls;
@@ -307,12 +314,16 @@ export function mockPushDispatchFlow({
         ? pendingMergeableStates[number] ?? null
         : mergeableStates[number] ?? null;
       const mergeable = pending ? null : mergeableState === 'dirty' ? false : mergeableState === 'clean' ? true : null;
-      return new Response(JSON.stringify({ number, mergeable, mergeable_state: mergeableState }), {
+      return new Response(JSON.stringify({ number, mergeable, mergeable_state: mergeableState, head: { sha: 'a'.repeat(40) } }), {
         status: 200,
       });
     }
 
     if (request.method === 'POST' && url.pathname.match(/\/repos\/.+\/.+\/dispatches$/)) {
+      const { event_type: eventType } = await request.clone().json();
+      if (eventType === 'mergeability_watch') {
+        return watchDispatchOk ? new Response(null, { status: 204 }) : new Response('nope', { status: 422 });
+      }
       return dispatchOk
         ? new Response(null, { status: 204 })
         : new Response('nope', { status: 422 });

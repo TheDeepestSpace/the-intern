@@ -1,0 +1,293 @@
+import { describe, it, expect, vi } from 'vitest';
+import { watch, watchKey, parseConfig, parseInput, classify } from '../mergeability-watch.js';
+
+const API = 'https://api.github.com';
+const REPO = 'TheDeepestSpace/widgets';
+const HEAD = 'a'.repeat(40);
+const BASE_SHA = 'b'.repeat(40);
+const BOT = 'the-intern-bot[bot]';
+
+function pr(overrides = {}) {
+  return {
+    number: 7,
+    state: 'open',
+    merged: false,
+    title: 'Bot PR',
+    html_url: `https://github.com/${REPO}/pull/7`,
+    user: { login: BOT },
+    head: { ref: 'fix/thing', sha: HEAD },
+    base: { ref: 'main', repo: { default_branch: 'main' } },
+    mergeable: null,
+    mergeable_state: 'unknown',
+    ...overrides,
+  };
+}
+
+// polls: the PR bodies returned by successive GET /pulls/7 calls (the last
+// one repeats). Other routes are fixed.
+function fakeGitHub({ polls = [pr()], installation = { status: 200, body: { id: 99 } }, baseTip = BASE_SHA, dispatchStatus = 204 } = {}) {
+  const calls = [];
+  let pollIndex = 0;
+  const respond = (status, body) => ({
+    ok: status >= 200 && status < 300,
+    status,
+    json: async () => body,
+    text: async () => JSON.stringify(body ?? {}),
+  });
+  const fetchImpl = vi.fn(async (url, opts = {}) => {
+    const method = opts.method || 'GET';
+    const rel = url.slice(API.length);
+    calls.push({ method, rel, body: opts.body ? JSON.parse(opts.body) : undefined, auth: opts.headers?.Authorization });
+    if (method === 'GET' && rel === `/repos/${REPO}/installation`) return respond(installation.status, installation.body);
+    if (method === 'GET' && rel === `/repos/${REPO}/pulls/7`) {
+      const next = polls[Math.min(pollIndex++, polls.length - 1)];
+      return next.status ? respond(next.status, null) : respond(200, next);
+    }
+    if (method === 'GET' && rel === `/repos/${REPO}/git/ref/heads/main`) return respond(200, { object: { sha: baseTip } });
+    if (method === 'POST' && rel === '/repos/TheDeepestSpace/the-intern/dispatches') return respond(dispatchStatus, null);
+    return respond(404, { message: `no fake route for ${method} ${rel}` });
+  });
+  return { fetchImpl, calls };
+}
+
+function env(overrides = {}) {
+  return {
+    APP_ID: '1',
+    APP_PRIVATE_KEY: 'fake-key',
+    GH_TOKEN: 'actions-token',
+    GITHUB_REPOSITORY: 'TheDeepestSpace/the-intern',
+    WATCH_REPO: REPO,
+    WATCH_PR: '7',
+    WATCH_KEY: watchKey(REPO, 7),
+    WATCH_HEAD_SHA: HEAD,
+    WATCH_BASE_REF: 'main',
+    WATCH_BASE_SHA: BASE_SHA,
+    ...overrides,
+  };
+}
+
+// Fake clock advanced by sleep(), so the timeout is exercised without waiting.
+function deps(gh, extra = {}) {
+  let t = 0;
+  const sleeps = [];
+  const getInstallationToken = vi.fn(async () => 'pr-token');
+  return {
+    sleeps,
+    getInstallationToken,
+    d: {
+      fetchImpl: gh.fetchImpl,
+      now: () => t,
+      sleep: async (ms) => { sleeps.push(ms); t += ms; },
+      mintAppJwt: () => 'app-jwt',
+      getInstallationToken,
+      log: () => {},
+      ...extra,
+    },
+  };
+}
+
+const dispatches = (calls) => calls.filter((c) => c.method === 'POST' && c.rel.endsWith('/dispatches'));
+const pollCount = (calls) => calls.filter((c) => c.rel === `/repos/${REPO}/pulls/7`).length;
+
+describe('mergeability-watch', () => {
+  it('exits quietly once the PR settles clean', async () => {
+    const gh = fakeGitHub({ polls: [pr(), pr(), pr({ mergeable: true, mergeable_state: 'clean' })] });
+    const { d, sleeps } = deps(gh);
+    const res = await watch(env(), d);
+    expect(res.outcome).toBe('clean');
+    expect(pollCount(gh.calls)).toBe(3);
+    expect(sleeps).toEqual([30_000, 30_000]);
+    expect(dispatches(gh.calls)).toEqual([]);
+  });
+
+  it('treats blocked/unstable/behind as settled, not dirty', async () => {
+    for (const state of ['blocked', 'unstable', 'behind']) {
+      const gh = fakeGitHub({ polls: [pr({ mergeable: true, mergeable_state: state })] });
+      const res = await watch(env(), deps(gh).d);
+      expect(res.outcome).toBe('clean');
+      expect(dispatches(gh.calls)).toEqual([]);
+    }
+  });
+
+  it('sends exactly one merge_conflict dispatch with the nightly-crawl payload shape when it turns dirty', async () => {
+    const gh = fakeGitHub({ polls: [pr(), pr({ mergeable: false, mergeable_state: 'dirty' })] });
+    const { d, getInstallationToken } = deps(gh);
+    const res = await watch(env(), d);
+    expect(res.outcome).toBe('dispatched');
+    const sent = dispatches(gh.calls);
+    expect(sent).toHaveLength(1);
+    expect(sent[0].auth).toBe('Bearer actions-token');
+    expect(sent[0].body).toEqual({
+      event_type: 'merge_conflict',
+      client_payload: {
+        raw: {
+          repository: { full_name: REPO, name: 'widgets', owner: { login: 'TheDeepestSpace' }, default_branch: 'main' },
+          pull_request: {
+            number: 7,
+            title: 'Bot PR',
+            html_url: `https://github.com/${REPO}/pull/7`,
+            user: { login: BOT },
+            head: { ref: 'fix/thing', sha: HEAD },
+            base: { ref: 'main' },
+            mergeable_state: 'dirty',
+          },
+          installation: { id: 99 },
+          mergeability_watch: true,
+          merge_conflict: { mergeable_state: 'dirty', base_ref: 'main' },
+        },
+      },
+    });
+    // Token: the App's installation for the repo (not the payload's), one repo, read-only.
+    expect(getInstallationToken).toHaveBeenCalledWith(expect.objectContaining({
+      installationId: 99,
+      targetRepo: REPO,
+      scopeToRepo: true,
+      permissions: { pull_requests: 'read', contents: 'read', metadata: 'read' },
+    }));
+  });
+
+  it('keeps polling while mergeable is false but the state has not reached dirty', async () => {
+    const gh = fakeGitHub({ polls: [pr({ mergeable: false, mergeable_state: 'unknown' }), pr({ mergeable: false, mergeable_state: 'dirty' })] });
+    const res = await watch(env(), deps(gh).d);
+    expect(res.outcome).toBe('dispatched');
+    expect(pollCount(gh.calls)).toBe(2);
+  });
+
+  it('gives up at the timeout without dispatching', async () => {
+    const gh = fakeGitHub({ polls: [pr()] });
+    const { d, sleeps } = deps(gh);
+    const res = await watch(env(), d);
+    expect(res.outcome).toBe('timeout');
+    // 600 s / 30 s: polls at t=0..600 inclusive.
+    expect(pollCount(gh.calls)).toBe(21);
+    expect(sleeps.reduce((a, b) => a + b, 0)).toBe(600_000);
+    expect(dispatches(gh.calls)).toEqual([]);
+  });
+
+  it('respects interval/timeout overrides', async () => {
+    const gh = fakeGitHub({ polls: [pr()] });
+    const { d, sleeps } = deps(gh);
+    const res = await watch(env({ MERGEABLE_WATCH_INTERVAL_SECONDS: '10', MERGEABLE_WATCH_TIMEOUT_SECONDS: '45' }), d);
+    expect(res.outcome).toBe('timeout');
+    expect(sleeps).toEqual([10_000, 10_000, 10_000, 10_000]);
+    expect(pollCount(gh.calls)).toBe(5);
+  });
+
+  it('exits on a closed or merged PR', async () => {
+    for (const closed of [pr({ state: 'closed' }), pr({ state: 'closed', merged: true }), { status: 404 }]) {
+      const gh = fakeGitHub({ polls: [closed] });
+      const res = await watch(env(), deps(gh).d);
+      expect(res.outcome).toBe('closed');
+      expect(dispatches(gh.calls)).toEqual([]);
+    }
+  });
+
+  it('exits when the head or base changes mid-watch', async () => {
+    let gh = fakeGitHub({ polls: [pr(), pr({ head: { ref: 'fix/thing', sha: 'c'.repeat(40) }, mergeable: false, mergeable_state: 'dirty' })] });
+    expect((await watch(env(), deps(gh).d)).outcome).toBe('head_changed');
+    expect(dispatches(gh.calls)).toEqual([]);
+
+    gh = fakeGitHub({ polls: [pr({ base: { ref: 'develop' }, mergeable: false, mergeable_state: 'dirty' })] });
+    expect((await watch(env(), deps(gh).d)).outcome).toBe('base_changed');
+    expect(dispatches(gh.calls)).toEqual([]);
+  });
+
+  it('stands down when the base branch moved on since the push (a newer push owns the PR)', async () => {
+    const gh = fakeGitHub({ polls: [pr({ mergeable: false, mergeable_state: 'dirty' })], baseTip: 'd'.repeat(40) });
+    const res = await watch(env(), deps(gh).d);
+    expect(res.outcome).toBe('superseded');
+    expect(dispatches(gh.calls)).toEqual([]);
+  });
+
+  it('does not dispatch when no merge_conflict agent accepts the PR', async () => {
+    const gh = fakeGitHub({ polls: [pr({ user: { login: 'someone-else' }, mergeable: false, mergeable_state: 'dirty' })] });
+    const res = await watch(env(), deps(gh).d);
+    expect(res.outcome).toBe('not_routed');
+    expect(dispatches(gh.calls)).toEqual([]);
+  });
+
+  it('rejects a repo the App is not installed on', async () => {
+    const gh = fakeGitHub({ installation: { status: 404, body: null } });
+    const { d, getInstallationToken } = deps(gh);
+    const res = await watch(env(), d);
+    expect(res.outcome).toBe('rejected');
+    expect(getInstallationToken).not.toHaveBeenCalled();
+    expect(pollCount(gh.calls)).toBe(0);
+  });
+
+  it('rejects a watch_key that does not match the repo/PR', async () => {
+    const gh = fakeGitHub();
+    const res = await watch(env({ WATCH_KEY: watchKey(REPO, 8) }), deps(gh).d);
+    expect(res.outcome).toBe('rejected');
+    expect(gh.calls).toEqual([]);
+  });
+
+  it('rejects the data repo', async () => {
+    const gh = fakeGitHub();
+    const repo = 'TheDeepestSpace/the-intern-data';
+    const res = await watch(env({ WATCH_REPO: repo, WATCH_KEY: watchKey(repo, 7) }), deps(gh).d);
+    expect(res.outcome).toBe('rejected');
+    expect(gh.calls).toEqual([]);
+  });
+
+  it('masks the repo name and never logs it', async () => {
+    const lines = [];
+    const gh = fakeGitHub({ polls: [pr({ mergeable: false, mergeable_state: 'dirty' })] });
+    await watch(env(), deps(gh, { log: (l) => lines.push(l) }).d);
+    expect(lines.slice(0, 3)).toEqual([`::add-mask::${REPO}`, '::add-mask::TheDeepestSpace', '::add-mask::widgets']);
+    expect(lines.slice(3).join('\n')).not.toContain('widgets');
+  });
+});
+
+describe('parseInput', () => {
+  it('validates repo, PR number and optional shas/ref', () => {
+    expect(parseInput(env())).toEqual({ repo: REPO, number: 7, headSha: HEAD, baseRef: 'main', baseSha: BASE_SHA });
+    expect(parseInput({ WATCH_REPO: REPO, WATCH_PR: '12' })).toEqual({ repo: REPO, number: 12, headSha: null, baseRef: null, baseSha: null });
+    for (const bad of [
+      { WATCH_REPO: 'acme', WATCH_PR: '7' },
+      { WATCH_REPO: 'acme/w; rm -rf /', WATCH_PR: '7' },
+      { WATCH_REPO: 'acme/..', WATCH_PR: '7' },
+      { WATCH_REPO: '../x/y', WATCH_PR: '7' },
+      { WATCH_REPO: REPO, WATCH_PR: '7abc' },
+      { WATCH_REPO: REPO, WATCH_PR: '0' },
+      { WATCH_REPO: REPO, WATCH_PR: '' },
+      { WATCH_REPO: REPO, WATCH_PR: '7', WATCH_HEAD_SHA: 'nothex' },
+      { WATCH_REPO: REPO, WATCH_PR: '7', WATCH_BASE_REF: 'a/../b' },
+      { WATCH_REPO: `${REPO}\n::stop-commands::x`, WATCH_PR: '7' },
+    ]) {
+      expect(() => parseInput(bad)).toThrow();
+    }
+  });
+});
+
+describe('parseConfig', () => {
+  it('defaults to 30 s x 600 s, accepts overrides, ignores junk and caps the timeout', () => {
+    expect(parseConfig({})).toEqual({ intervalMs: 30_000, timeoutMs: 600_000 });
+    expect(parseConfig({ MERGEABLE_WATCH_INTERVAL_SECONDS: '15', MERGEABLE_WATCH_TIMEOUT_SECONDS: '120' })).toEqual({ intervalMs: 15_000, timeoutMs: 120_000 });
+    expect(parseConfig({ MERGEABLE_WATCH_INTERVAL_SECONDS: '-1', MERGEABLE_WATCH_TIMEOUT_SECONDS: 'abc' })).toEqual({ intervalMs: 30_000, timeoutMs: 600_000 });
+    expect(parseConfig({ MERGEABLE_WATCH_TIMEOUT_SECONDS: '99999' }).timeoutMs).toBe(25 * 60 * 1000);
+  });
+});
+
+describe('classify', () => {
+  it('maps PR states to verdicts', () => {
+    const expected = { headSha: HEAD, baseRef: 'main' };
+    expect(classify(pr(), expected)).toBe('pending');
+    expect(classify(pr({ mergeable: true, mergeable_state: 'unknown' }), expected)).toBe('pending');
+    expect(classify(pr({ mergeable: true, mergeable_state: 'clean' }), expected)).toBe('clean');
+    expect(classify(pr({ mergeable: false, mergeable_state: 'dirty' }), expected)).toBe('dirty');
+    expect(classify(pr({ state: 'closed' }), expected)).toBe('closed');
+  });
+});
+
+describe('routing gate', () => {
+  it('does not dispatch for an owner outside the agentic.yaml allowlist', async () => {
+    const repo = 'acme/widgets';
+    const gh = fakeGitHub({ polls: [pr({ mergeable: false, mergeable_state: 'dirty' })] });
+    // Re-point the fake routes at the other repo.
+    const fetchImpl = (url, opts) => gh.fetchImpl(url.replace(`/repos/${repo}/`, `/repos/${REPO}/`), opts);
+    const res = await watch(env({ WATCH_REPO: repo, WATCH_KEY: watchKey(repo, 7) }), deps({ fetchImpl }).d);
+    expect(res.outcome).toBe('not_routed');
+    expect(dispatches(gh.calls)).toEqual([]);
+  });
+});
