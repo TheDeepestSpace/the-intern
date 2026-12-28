@@ -10,14 +10,23 @@ const { execFileSync } = require('child_process');
 // the alert shows *why* something failed (issue #369).
 function readErrorTail(file, maxLines = 8, maxChars = 800) {
   if (!file) return '';
+  let fd;
   try {
-    const text = fs.readFileSync(file, 'utf8')
+    // The log may sit somewhere the (less-trusted) agent can write. Refuse
+    // symlinks and anything not a regular file owned by us, so it can't be
+    // pointed at a secret file and have that relayed to Telegram.
+    fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+    const st = fs.fstatSync(fd);
+    if (!st.isFile() || (typeof process.getuid === 'function' && st.uid !== process.getuid())) return '';
+    const text = fs.readFileSync(fd, 'utf8')
       .replace(/:\/\/[^/@\s]+@/g, '://***@')
       .replace(/\b(gh[pousr]_|github_pat_)[A-Za-z0-9_]+/g, '***');
     const tail = text.split('\n').filter(l => l.trim()).slice(-maxLines).join('\n');
     return tail.length > maxChars ? `…${tail.slice(-maxChars)}` : tail;
   } catch {
     return '';
+  } finally {
+    if (fd !== undefined) fs.closeSync(fd);
   }
 }
 

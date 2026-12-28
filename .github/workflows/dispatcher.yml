@@ -814,8 +814,11 @@ jobs:
           # quote the cause (issue #369); LOG_FILE is uploaded to action-logs
           # by the always() "Upload run log" step.
           set -o pipefail
-          node "$GITHUB_WORKSPACE/scripts/manage-workspace-backup.js" backup 2>&1 | tee /tmp/workspace-backup.log
+          node "$GITHUB_WORKSPACE/scripts/manage-workspace-backup.js" backup 2>&1 | tee "$BACKUP_ERROR_LOG"
         env:
+          # Runner-private dir, not world-writable /tmp: notify-failure reads
+          # this with the Telegram token in scope.
+          BACKUP_ERROR_LOG: ${{ runner.temp }}/workspace-backup.log
           TARGET_REPO: ${{ needs.detect-image.outputs.target_repo }}
           ISSUE_NUMBER: ${{ needs.detect-image.outputs.issue_number }}
           # Lets manage-workspace-backup.js authenticate to the-intern-data
@@ -837,7 +840,7 @@ jobs:
           TARGET_REPO: ${{ needs.detect-image.outputs.target_repo }}
           ISSUE_NUMBER: ${{ needs.detect-image.outputs.issue_number }}
           FAILED_JOBS: workspace-backup
-          ERROR_LOG_FILE: /tmp/workspace-backup.log
+          ERROR_LOG_FILE: ${{ runner.temp }}/workspace-backup.log
 
       # Runs even if the step above failed: OpenAI's CI/CD guidance for this flow is
       # to write back whatever codex left on disk regardless of run outcome, since a

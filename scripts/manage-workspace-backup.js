@@ -169,7 +169,15 @@ function findLargeWorkingTreeFiles(maxFileBytes) {
   const out = gitArgsToFile(['ls-files', '-m', '-o', '--exclude-standard', '-z']);
   const staged = gitArgsToFile(['diff', '--cached', '--name-only', '-z', '--diff-filter=d', 'HEAD']);
   const large = [];
+  // `diff --binary` embeds the old blob too (reverse hunk), so a large tracked
+  // file that was deleted or shrunk must be skipped on its HEAD size as well.
+  const seen = new Set();
+  for (const { file, size } of rawBlobSizes(['diff', 'HEAD', '--raw', '--no-abbrev', '--no-renames', '-z'], maxFileBytes)) {
+    seen.add(file);
+    large.push({ file, size });
+  }
   for (const file of new Set([...out.split('\0'), ...staged.split('\0')].filter(Boolean))) {
+    if (seen.has(file)) continue;
     try {
       // lstat: a symlink is stored as its link text, not its destination.
       const { size } = fs.lstatSync(file);
@@ -181,22 +189,29 @@ function findLargeWorkingTreeFiles(maxFileBytes) {
   return large;
 }
 
-// Files touched by any commit in base..HEAD whose blob, in any of those
-// commits, is over maxFileBytes. format-patch embeds every intermediate blob,
-// so a file added big and later shrunk/deleted must still be excluded.
-function findLargeAheadFiles(base, maxFileBytes) {
-  const out = gitArgsToFile(['log', '--format=', '--raw', '--no-abbrev', '--no-renames', '-z', '--diff-filter=d', `${base}..HEAD`]);
+// Parses `--raw -z` output and returns files where either the old or new blob
+// is over maxFileBytes. Binary patches embed both sides (and format-patch every
+// intermediate blob), so deletions and shrinking edits of big files count too.
+function rawBlobSizes(args, maxFileBytes) {
+  const out = gitArgsToFile(args);
   const tokens = out.split('\0').filter(t => t !== '' && t !== '\n');
   const worst = new Map();
   for (let i = 0; i + 1 < tokens.length; i += 2) {
     const meta = tokens[i].replace(/^\n+/, '').split(' ');
-    const sha = (meta[3] || '').trim();
     const file = tokens[i + 1];
-    if (!sha || /^0+$/.test(sha)) continue;
-    const size = Number(gitBlobSize(sha));
-    if (size > maxFileBytes && size > (worst.get(file) || 0)) worst.set(file, size);
+    for (const sha of [meta[2], meta[3]]) {
+      if (!sha || /^0+$/.test(sha)) continue;
+      const size = Number(gitBlobSize(sha));
+      if (size > maxFileBytes && size > (worst.get(file) || 0)) worst.set(file, size);
+    }
   }
   return [...worst].map(([file, size]) => ({ file, size }));
+}
+
+// Files touched by any commit in base..HEAD whose blob (old or new side), in
+// any of those commits, is over maxFileBytes.
+function findLargeAheadFiles(base, maxFileBytes) {
+  return rawBlobSizes(['log', '--format=', '--raw', '--no-abbrev', '--no-renames', '-z', `${base}..HEAD`], maxFileBytes);
 }
 
 function ensureSafeDirectory(dir = process.cwd()) {
@@ -550,17 +565,28 @@ async function clearBackup(targetRepo, issueNumber) {
 // Best-effort: also pushes the unpushed local commits themselves as a branch
 // on the-intern-data, so they survive even if commits.patch was skipped
 // (too large / wrong base). Runs from cwd (the target checkout) since that's
-// where the commits live. Never fails the backup.
+// where the commits live. Never fails the backup. Never force-pushes: a
+// previous recovery ref may hold the only copy of earlier work, so if HEAD
+// isn't a fast-forward of it, HEAD goes to a new sha-suffixed ref instead.
+// Returns the ref that now holds HEAD, or '' on failure.
 function pushAheadCommits(remoteUrl, targetRepo, issueNumber) {
   const ref = getCommitsBranchName(targetRepo, issueNumber);
-  try {
-    runGit(`${CLEAR_TARGET_REPO_EXTRAHEADER} push --force ${remoteUrl} HEAD:refs/heads/${ref}`);
-    console.log(`Pushed unpushed commits to the-intern-data:${ref}`);
-    return true;
-  } catch (err) {
-    console.warn(`::warning::Could not push unpushed commits to ${ref}: ${err.message}`);
-    return false;
+  const attempts = [ref, `${ref}-${runGit('rev-parse --short=12 HEAD', { allowFailure: true }) || Date.now()}`];
+  for (const candidate of attempts) {
+    try {
+      runGit(`${CLEAR_TARGET_REPO_EXTRAHEADER} push ${remoteUrl} HEAD:refs/heads/${candidate}`);
+      console.log(`Pushed unpushed commits to the-intern-data:${candidate}`);
+      return candidate;
+    } catch (err) {
+      const rejected = /non-fast-forward|fetch first|rejected/i.test(err.message);
+      if (!rejected || candidate === attempts[attempts.length - 1]) {
+        console.warn(`::warning::Could not push unpushed commits to ${candidate}: ${err.message}`);
+        return '';
+      }
+      console.warn(`::warning::${candidate} has diverging history; keeping it and using a new ref.`);
+    }
   }
+  return '';
 }
 
 // Pushes the collected diff/commits/transcript to the backup branch. Retries
@@ -587,8 +613,11 @@ async function saveBackup(targetRepo, issueNumber, { diffPatch: collectedDiffPat
   // Independent of the patch-branch save below, and done first so the
   // listing's "still on the commits branch" claim is true when it is stored.
   let fileListing = collectedFileListing;
-  if (hasAheadCommits && !pushAheadCommits(remoteUrl, targetRepo, issueNumber)) {
-    fileListing = fileListing.replace(`still on the ${COMMITS_BRANCH_PREFIX} branch`, `${COMMITS_BRANCH_PREFIX} branch push failed, not preserved`);
+  if (hasAheadCommits) {
+    const pushedRef = pushAheadCommits(remoteUrl, targetRepo, issueNumber);
+    fileListing = pushedRef
+      ? fileListing.replace(`still on the ${COMMITS_BRANCH_PREFIX} branch`, `still on the ${pushedRef} branch`)
+      : fileListing.replace(`still on the ${COMMITS_BRANCH_PREFIX} branch`, `${COMMITS_BRANCH_PREFIX} branch push failed, not preserved`);
   }
 
   const branchName = getBranchName(targetRepo, issueNumber);

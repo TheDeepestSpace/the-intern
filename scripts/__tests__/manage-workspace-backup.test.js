@@ -172,6 +172,52 @@ describe('manage-workspace-backup', () => {
       expect(state.fileListing).toContain('temp.bin (2048 bytes)');
     });
 
+    it('excludes the old blob of a large tracked file deleted in the working tree', () => {
+      const work = newWorkDir('large-tracked-deleted');
+      process.chdir(work);
+      fs.writeFileSync(path.join(work, 'old.bin'), Buffer.alloc(2048, 5));
+      sh('git add -A && git commit -m "add big"', work);
+      sh('git rm -q old.bin', work);
+      fs.writeFileSync(path.join(work, 'small.txt'), 'hello\n');
+      const { diffPatch, fileListing } = collectWorkspaceState({ maxFileBytes: 1024 });
+      expect(diffPatch).toContain('small.txt');
+      expect(diffPatch).not.toContain('old.bin');
+      expect(fileListing).toContain('old.bin (2048 bytes)');
+    });
+
+    it('excludes a large base blob deleted by an ahead commit', () => {
+      const work = newWorkDir('large-base-deleted');
+      process.chdir(work);
+      sh('git checkout -b feature', work);
+      fs.writeFileSync(path.join(work, 'base.bin'), Buffer.alloc(2048, 6));
+      sh('git add -A && git commit -m "base big"', work);
+      const baseline = path.join(tmpRoot, 'baseline-bd.txt');
+      fs.writeFileSync(baseline, sh('git rev-parse HEAD', work));
+      fs.writeFileSync(path.join(work, 'keep.txt'), 'keep\n');
+      sh('git rm -q base.bin && git add -A && git commit -m "rm big"', work);
+      const state = collectWorkspaceState({ baselineShaFile: baseline, maxFileBytes: 1024 });
+      expect(state.commitsPatch).toContain('keep.txt');
+      expect(state.commitsPatch).not.toContain('base.bin');
+      expect(state.fileListing).toContain('base.bin (2048 bytes)');
+    });
+
+    it('does not overwrite a diverged recovery ref', async () => {
+      const work = newWorkDir('ahead-ref-diverge');
+      process.chdir(work);
+      sh('git checkout -b a', work);
+      fs.writeFileSync(path.join(work, 'a.txt'), 'a\n');
+      sh('git add -A && git commit -m "first"', work);
+      await saveBackup('acme/repo', '6', { diffPatch: 'd\n', commitsPatch: '', fileListing: '', hasAheadCommits: true });
+      const ref = getCommitsBranchName('acme/repo', '6');
+      const first = sh(`git --git-dir=${dataRemoteDir} rev-parse ${ref}`, work);
+      sh('git checkout -q main && git checkout -q -b b', work);
+      fs.writeFileSync(path.join(work, 'b.txt'), 'b\n');
+      sh('git add -A && git commit -m "second"', work);
+      await saveBackup('acme/repo', '6', { diffPatch: 'd\n', commitsPatch: '', fileListing: '', hasAheadCommits: true });
+      expect(sh(`git --git-dir=${dataRemoteDir} rev-parse ${ref}`, work)).toBe(first);
+      expect(sh(`git ls-remote ${dataRemoteDir}`, work)).toContain(`refs/heads/${ref}-`);
+    });
+
     it('pushes unpushed commits as a branch ref and keeps an existing patch when the new one is empty', async () => {
       const work = newWorkDir('ahead-ref');
       process.chdir(work);

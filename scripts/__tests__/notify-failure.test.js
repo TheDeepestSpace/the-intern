@@ -23,4 +23,20 @@ describe('notify-failure error tail', () => {
     expect(msg).not.toContain('ghs_secret123');
     fs.rmSync(dir, { recursive: true, force: true });
   });
+
+  it('ignores an ERROR_LOG_FILE that is a symlink', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'notify-failure-'));
+    fs.copyFileSync(path.resolve(__dirname, '../notify-failure.js'), path.join(dir, 'notify-failure.js'));
+    const out = path.join(dir, 'msg.txt');
+    fs.writeFileSync(path.join(dir, 'send-telegram.js'), `require('fs').writeFileSync(${JSON.stringify(out)}, process.argv[2]);`);
+    const secret = path.join(dir, 'secret.txt');
+    fs.writeFileSync(secret, 'TOP-SECRET-VALUE\n');
+    const link = path.join(dir, 'err.log');
+    fs.symlinkSync(secret, link);
+    execFileSync(process.execPath, [path.join(dir, 'notify-failure.js')], {
+      env: { ...process.env, RUN_URL: 'https://run', ERROR_LOG_FILE: link },
+    });
+    expect(fs.readFileSync(out, 'utf8')).not.toContain('TOP-SECRET-VALUE');
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
 });
