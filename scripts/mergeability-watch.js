@@ -26,6 +26,8 @@
 const crypto = require('node:crypto');
 const { getInstallationToken, getPrivateKey, mintAppJwt } = require('./mint-installation-token.js');
 const { DATA_REPO } = require('./data-repo-remote.js');
+const store = require('./nightly-crawl-store.js');
+const { updateState: updateStateImpl } = require('./manage-nightly-crawl-state.js');
 const { mergeConflictRaw, sendMergeConflict } = require('./lib/merge-conflict-dispatch.js');
 
 const GH_API = 'https://api.github.com';
@@ -118,13 +120,14 @@ function routes(raw, loadSpec) {
   const spec = (loadSpec || loadSpecFile)();
   const hit = route(spec, eventFromSystem('merge_conflict', raw));
   if (!hit) return { ok: false, reason: 'no merge_conflict agent accepts this PR' };
+  let resolved;
   try {
-    resolveAgent(spec, hit.name, hit.match);
+    resolved = resolveAgent(spec, hit.name, hit.match);
   } catch {
     // The message names the repo; the outcome alone is enough here.
     return { ok: false, reason: `agent ${hit.name} refused the PR (e.g. owner not allowlisted)` };
   }
-  return { ok: true, agent: hit.name };
+  return { ok: true, agent: hit.name, limit: resolved.limits?.max_runs_per_hour ?? null };
 }
 
 async function watch(env = process.env, deps = {}) {
@@ -135,6 +138,7 @@ async function watch(env = process.env, deps = {}) {
     mintAppJwt: mintAppJwtFn = mintAppJwt,
     getInstallationToken: getTokenFn = getInstallationToken,
     loadSpec,
+    updateState = updateStateImpl,
     log = console.log,
   } = deps;
 
@@ -207,7 +211,34 @@ async function watch(env = process.env, deps = {}) {
     const raw = mergeConflictRaw(input.repo, pr, installationId, defaultBranch, { mergeability_watch: true });
     const routed = routes(raw, loadSpec);
     if (!routed.ok) return done('not_routed', { reason: routed.reason, polls });
-    await sendMergeConflict({ token: env.GH_TOKEN || env.GITHUB_TOKEN, dispatchRepo, raw, fetchImpl });
+    // Shared with the nightly crawl: its 2-day conflict-dispatch dedupe, plus
+    // an hourly per-agent cap (agentic.yaml max_runs_per_hour). Reserved in
+    // the state before sending, so an overlapping nightly run sees it.
+    const at = now();
+    const prKey = store.prKey(input.repo, input.number);
+    let gate = null;
+    await updateState((state) => {
+      const dedupe = store.shouldDispatchConflictFix({ key: prKey, state, now: at });
+      if (!dedupe.dispatch) { gate = { reason: 'already_dispatched', text: dedupe.reason }; return { state }; }
+      if (routed.limit && store.runsThisHour(state, routed.agent, at) >= routed.limit) {
+        gate = { reason: 'rate_limited', text: `agent ${routed.agent} reached max_runs_per_hour` };
+        return { state };
+      }
+      gate = null;
+      return { state: store.countRun(store.markConflictDispatched(state, prKey, at), routed.agent, at) };
+    });
+    if (gate) return done(gate.reason, { reason: gate.text.replace(input.repo, '<repo>'), polls });
+    try {
+      await sendMergeConflict({ token: env.GH_TOKEN || env.GITHUB_TOKEN, dispatchRepo, raw, fetchImpl });
+    } catch (err) {
+      // Release the reservation so the nightly crawl can still cover the PR.
+      await updateState((state) => {
+        const conflicts = { ...state.conflicts };
+        delete conflicts[prKey];
+        return { state: store.countRun({ ...state, conflicts }, routed.agent, at, -1) };
+      }).catch(() => {});
+      throw err;
+    }
     return done('dispatched', { reason: `merge_conflict for agent ${routed.agent}`, polls, raw });
   }
 }

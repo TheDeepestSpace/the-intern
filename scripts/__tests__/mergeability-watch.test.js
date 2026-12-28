@@ -1,4 +1,5 @@
 import { describe, it, expect, vi } from 'vitest';
+import { emptyState } from '../nightly-crawl-store.js';
 import { watch, watchKey, parseConfig, parseInput, classify } from '../mergeability-watch.js';
 
 const API = 'https://api.github.com';
@@ -71,8 +72,13 @@ function deps(gh, extra = {}) {
   let t = 0;
   const sleeps = [];
   const getInstallationToken = vi.fn(async () => 'pr-token');
+  // In-memory stand-in for the nightly-crawl state branch.
+  const mem = { state: extra.initialState || emptyState() };
+  const updateState = async (mutate) => { const r = mutate(mem.state); mem.state = r.state; return r; };
+  delete extra.initialState;
   return {
     sleeps,
+    mem,
     getInstallationToken,
     d: {
       fetchImpl: gh.fetchImpl,
@@ -80,6 +86,7 @@ function deps(gh, extra = {}) {
       sleep: async (ms) => { sleeps.push(ms); t += ms; },
       mintAppJwt: () => 'app-jwt',
       getInstallationToken,
+      updateState,
       log: () => {},
       ...extra,
     },
@@ -289,5 +296,52 @@ describe('routing gate', () => {
     const res = await watch(env({ WATCH_REPO: repo, WATCH_KEY: watchKey(repo, 7) }), deps({ fetchImpl }).d);
     expect(res.outcome).toBe('not_routed');
     expect(dispatches(gh.calls)).toEqual([]);
+  });
+});
+
+describe('shared dedupe and hourly cap', () => {
+  const dirty = () => fakeGitHub({ polls: [pr({ mergeable: false, mergeable_state: 'dirty' })] });
+
+  it('records the dispatch in the nightly-crawl state', async () => {
+    const gh = dirty();
+    const { d, mem } = deps(gh);
+    expect((await watch(env(), d)).outcome).toBe('dispatched');
+    expect(mem.state.conflicts[`${REPO}#7`].dispatchedAt).toBeTruthy();
+    expect(Object.values(mem.state.runs)).toEqual([1]);
+  });
+
+  it('stands down when the nightly crawl already dispatched this PR', async () => {
+    const state = emptyState();
+    state.conflicts[`${REPO}#7`] = { dispatchedAt: new Date(0).toISOString() };
+    const gh = dirty();
+    const { d } = deps(gh, { initialState: state });
+    d.now = () => 1000;
+    expect((await watch(env(), d)).outcome).toBe('already_dispatched');
+    expect(dispatches(gh.calls)).toEqual([]);
+  });
+
+  it('stops at max_runs_per_hour', async () => {
+    // Learn the routed agent and its limit from a first, successful run.
+    const first = deps(dirty());
+    await watch(env(), first.d);
+    const [runKey] = Object.keys(first.mem.state.runs);
+    const agent = runKey.slice(0, runKey.lastIndexOf(':'));
+    const { loadSpecFile } = await import('../lib/agentic-yaml.js');
+    const spec = loadSpecFile();
+    const limit = 2;
+    const limited = { ...spec, agents: Object.fromEntries(Object.entries(spec.agents).map(([k, v]) => [k, k === agent ? { ...v, limits: { max_runs_per_hour: limit } } : v])) };
+
+    const gh = dirty();
+    const { d } = deps(gh, { loadSpec: () => limited, initialState: { ...emptyState(), runs: { [runKey]: limit } } });
+    expect((await watch(env(), d)).outcome).toBe('rate_limited');
+    expect(dispatches(gh.calls)).toEqual([]);
+  });
+
+  it('releases the reservation when the dispatch fails', async () => {
+    const gh = fakeGitHub({ polls: [pr({ mergeable: false, mergeable_state: 'dirty' })], dispatchStatus: 500 });
+    const { d, mem } = deps(gh);
+    await expect(watch(env(), d)).rejects.toThrow(/failed/);
+    expect(mem.state.conflicts).toEqual({});
+    expect(Object.values(mem.state.runs)).toEqual([0]);
   });
 });

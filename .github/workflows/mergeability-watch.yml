@@ -6,7 +6,10 @@ name: mergeability watch
 # MERGEABLE_WATCH_INTERVAL_SECONDS (default 30) for up to
 # MERGEABLE_WATCH_TIMEOUT_SECONDS (default 600) and sends the nightly crawl's
 # `merge_conflict` dispatch if it turns dirty. dispatcher.yml then routes it
-# like any other merge_conflict (agentic.yaml gates apply there).
+# like any other merge_conflict (agentic.yaml gates apply there). Before
+# sending, the watcher shares the nightly crawl's conflict dedupe and keeps an
+# hourly per-agent count (max_runs_per_hour) in the-intern-data's
+# state/nightly-crawl branch (DATA_REPO_TOKEN).
 #
 # Trusted script only: no LLM, no PR checkout, GitHub API calls only. The
 # payload (repo, PR number, shas, base ref) reaches the script via env and is
@@ -46,6 +49,7 @@ jobs:
         env:
           APP_ID: ${{ secrets.APP_ID }}
           APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
+          DATA_REPO_TOKEN: ${{ secrets.DATA_REPO_TOKEN }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           WATCH_REPO: ${{ github.event.client_payload.repo }}
           WATCH_PR: ${{ github.event.client_payload.pr }}

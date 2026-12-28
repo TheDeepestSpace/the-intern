@@ -41,7 +41,7 @@ function prKey(repo, number) {
 }
 
 function emptyState() {
-  return { version: STATE_VERSION, conflicts: {}, botCi: {}, dependabot: {}, depActions: {}, ciRetrigger: {} };
+  return { version: STATE_VERSION, conflicts: {}, botCi: {}, dependabot: {}, depActions: {}, ciRetrigger: {}, runs: {} };
 }
 
 // Never falls back to an empty state on malformed input: the caller would
@@ -64,6 +64,7 @@ function parseState(raw) {
     dependabot: parsed.dependabot && typeof parsed.dependabot === 'object' ? parsed.dependabot : {},
     depActions: parsed.depActions && typeof parsed.depActions === 'object' ? parsed.depActions : {},
     ciRetrigger: parsed.ciRetrigger && typeof parsed.ciRetrigger === 'object' ? parsed.ciRetrigger : {},
+    runs: parsed.runs && typeof parsed.runs === 'object' ? parsed.runs : {},
   };
 }
 
@@ -101,6 +102,28 @@ function markConflictDispatched(state, key, now = Date.now()) {
     ...state,
     conflicts: { ...state.conflicts, [key]: { dispatchedAt: new Date(now).toISOString() } },
   };
+}
+
+// Per-agent, per-UTC-hour count of merge_conflict dispatches sent from Actions
+// (the mergeability watcher), so agentic.yaml `max_runs_per_hour` also bounds
+// them. The worker's KV counter is unreachable from Actions; this one is
+// shared by watcher runs only. Older hours are pruned on every write.
+const HOUR_MS = 3600000;
+const runsKey = (agent, now) => `${agent}:${Math.floor(now / HOUR_MS)}`;
+
+function runsThisHour(state, agent, now = Date.now()) {
+  return Number(state.runs?.[runsKey(agent, now)]) || 0;
+}
+
+function countRun(state, agent, now = Date.now(), delta = 1) {
+  const hour = Math.floor(now / HOUR_MS);
+  const runs = {};
+  for (const [k, v] of Object.entries(state.runs || {})) {
+    if (Number(k.slice(k.lastIndexOf(':') + 1)) >= hour) runs[k] = v;
+  }
+  const key = runsKey(agent, now);
+  runs[key] = Math.max(0, (Number(runs[key]) || 0) + delta);
+  return { ...state, runs };
 }
 
 // ------------------------------------------------------- bot PR CI failures
@@ -677,6 +700,8 @@ module.exports = {
   isConflicting,
   shouldDispatchConflictFix,
   markConflictDispatched,
+  runsThisHour,
+  countRun,
   shouldDispatchBotCiFix,
   markBotCiDispatched,
   globToRegExp,
