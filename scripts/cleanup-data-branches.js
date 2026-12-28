@@ -16,7 +16,7 @@ const { getInstallationToken, getPrivateKey } = require('./mint-installation-tok
 // hyphens in either the org or repo name — don't swap in a hyphen-split
 // shortcut, that's what would actually break if TARGET_ORG ever gets one.
 const TARGET_ORG = 'TheDeepestSpace';
-const BRANCH_KINDS = ['summaries', 'workspace'];
+const BRANCH_KINDS = ['summaries', 'workspace', 'workspace-commits'];
 const FETCH_TIMEOUT_MS = 30_000;
 
 function runGit(cmd, options = {}) {
@@ -51,7 +51,7 @@ function parseCandidates(lsRemoteOutput, org = TARGET_ORG) {
   const skippedSlugs = new Set();
 
   for (const line of lsRemoteOutput.split('\n')) {
-    const match = line.match(/refs\/heads\/(summaries|workspace)\/(.+)\/([^/]+)$/);
+    const match = line.match(/refs\/heads\/(summaries|workspace|workspace-commits)\/(.+)\/([^/]+)$/);
     if (!match) continue;
     const [, kind, slug, issueNumber] = match;
 

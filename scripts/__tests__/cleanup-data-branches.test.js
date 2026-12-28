@@ -74,6 +74,13 @@ describe('parseCandidates', () => {
     expect(skippedSlugs).toEqual([]);
   });
 
+  it('groups workspace-commits branches with the same repo/issue', () => {
+    const { candidates } = parseCandidates('ccc\trefs/heads/workspace-commits/TheDeepestSpace-svsch/5');
+    expect(candidates).toEqual([
+      { targetRepo: 'TheDeepestSpace/svsch', issueNumber: '5', branches: { 'workspace-commits': 'workspace-commits/TheDeepestSpace-svsch/5' } },
+    ]);
+  });
+
   it('keeps a candidate with only one of the two branch kinds', () => {
     const output = 'aaa\trefs/heads/summaries/TheDeepestSpace-svsch/7';
     const { candidates } = parseCandidates(output);

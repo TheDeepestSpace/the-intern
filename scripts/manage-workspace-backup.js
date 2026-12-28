@@ -171,7 +171,8 @@ function findLargeWorkingTreeFiles(maxFileBytes) {
   const large = [];
   for (const file of new Set([...out.split('\0'), ...staged.split('\0')].filter(Boolean))) {
     try {
-      const { size } = fs.statSync(file);
+      // lstat: a symlink is stored as its link text, not its destination.
+      const { size } = fs.lstatSync(file);
       if (size > maxFileBytes) large.push({ file, size });
     } catch {
       // Deleted file — nothing to size, still backed up as a deletion.
@@ -544,17 +545,19 @@ function pushAheadCommits(remoteUrl, targetRepo, issueNumber) {
   try {
     runGit(`${CLEAR_TARGET_REPO_EXTRAHEADER} push --force ${remoteUrl} HEAD:refs/heads/${ref}`);
     console.log(`Pushed unpushed commits to the-intern-data:${ref}`);
+    return true;
   } catch (err) {
     console.warn(`::warning::Could not push unpushed commits to ${ref}: ${err.message}`);
+    return false;
   }
 }
 
 // Pushes the collected diff/commits/transcript to the backup branch. Retries
 // on non-fast-forward like manage-summaries.js/manage-pending-retries.js —
 // a stray leftover branch from an ancient run and this run's write can race.
-async function saveBackup(targetRepo, issueNumber, { diffPatch: collectedDiffPatch, commitsPatch: collectedCommitsPatch, transcriptFiles = [], fileListing = '', hasAheadCommits = false }) {
+async function saveBackup(targetRepo, issueNumber, { diffPatch: collectedDiffPatch, commitsPatch: collectedCommitsPatch, transcriptFiles = [], fileListing: collectedFileListing = '', hasAheadCommits = false }) {
   if (!targetRepo || !issueNumber) return;
-  if (!collectedDiffPatch && !collectedCommitsPatch && !fileListing) {
+  if (!collectedDiffPatch && !collectedCommitsPatch && !collectedFileListing) {
     console.log('Nothing uncommitted or unpushed to back up; clearing any stale backup instead.');
     await clearBackup(targetRepo, issueNumber);
     return;
@@ -572,7 +575,10 @@ async function saveBackup(targetRepo, issueNumber, { diffPatch: collectedDiffPat
 
   // Independent of the patch-branch save below, and done first so the
   // listing's "still on the commits branch" claim is true when it is stored.
-  if (hasAheadCommits) pushAheadCommits(remoteUrl, targetRepo, issueNumber);
+  let fileListing = collectedFileListing;
+  if (hasAheadCommits && !pushAheadCommits(remoteUrl, targetRepo, issueNumber)) {
+    fileListing = fileListing.replace(`still on the ${COMMITS_BRANCH_PREFIX} branch`, `${COMMITS_BRANCH_PREFIX} branch push failed, not preserved`);
+  }
 
   const branchName = getBranchName(targetRepo, issueNumber);
   const worktreeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'workspace-backup-save-'));
@@ -594,8 +600,18 @@ async function saveBackup(targetRepo, issueNumber, { diffPatch: collectedDiffPat
       // produced no patch of a kind (e.g. everything was skipped as too
       // large) but the branch already holds one from an earlier run, keep it.
       // Attempt-local so each retry re-reads the freshly fetched branch.
-      const diffPatch = collectedDiffPatch || runGit(`show HEAD:${DIFF_FILE}`, { ...gitOpts, allowFailure: true, trim: false });
-      const commitsPatch = collectedCommitsPatch || runGit(`show HEAD:${COMMITS_FILE}`, { ...gitOpts, allowFailure: true, trim: false });
+      const readExisting = (file) => {
+        // File-backed read (no 50 MiB stdout cap). Absent => '', failed read of a
+        // present file => throw so the old patch is never silently dropped.
+        try {
+          runGit(`cat-file -e HEAD:${file}`, gitOpts);
+        } catch {
+          return '';
+        }
+        return runGitToFile(`show HEAD:${file}`, { ...gitOpts, trim: false });
+      };
+      const diffPatch = collectedDiffPatch || readExisting(DIFF_FILE);
+      const commitsPatch = collectedCommitsPatch || readExisting(COMMITS_FILE);
       // --ignore-unmatch (not allowFailure) so a brand-new orphan with
       // nothing tracked yet is fine, but any other rm failure still throws
       // instead of silently leaving the target repo's own tree staged below.
@@ -688,6 +704,10 @@ async function fetchBackup(targetRepo, issueNumber) {
 // Orchestrates the `always()` post-agent workflow step: decide what (if
 // anything) needs backing up in the current cwd (the target-repo checkout),
 // then save or clear accordingly.
+function restoreFailedMarker(env = process.env) {
+  return env.RESTORE_FAILED_MARKER_FILE || '/tmp/workspace-backup-restore-failed';
+}
+
 async function runBackupStep(env = process.env) {
   const targetRepo = env.TARGET_REPO || '';
   const issueNumber = env.ISSUE_NUMBER || '';
@@ -699,6 +719,10 @@ async function runBackupStep(env = process.env) {
   });
 
   if (!diffPatch && !commitsPatch && !fileListing) {
+    if (fs.existsSync(restoreFailedMarker(env))) {
+      console.log('Restore failed earlier in this run; keeping the backup branch for manual recovery.');
+      return;
+    }
     console.log('Working tree is clean and there are no unpushed commits; clearing any stale backup.');
     await clearBackup(targetRepo, issueNumber);
     return;
@@ -728,6 +752,7 @@ async function runRestoreStep(env = process.env) {
   }
 
   ensureSafeDirectory();
+  fs.rmSync(restoreFailedMarker(env), { force: true });
   const backup = await fetchBackup(targetRepo, issueNumber);
   if (!backup.found) {
     writeOutput('restored', 'false');
@@ -771,6 +796,7 @@ async function runRestoreStep(env = process.env) {
   writeOutput('restored', restoredSomething ? 'true' : 'false');
 
   if (restoreFailed) {
+    try { fs.writeFileSync(restoreFailedMarker(env), '1'); } catch { /* best-effort */ }
     console.warn(`::warning::Leaving backup branch ${backup.branchName} in place — part of the restore failed, so it needs manual recovery instead of being auto-cleared.`);
     return;
   }

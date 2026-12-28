@@ -74,6 +74,7 @@ describe('manage-workspace-backup', () => {
   });
 
   beforeEach(() => {
+    fs.rmSync("/tmp/workspace-backup-restore-failed", { force: true });
     originalCwd = process.cwd();
     // Ambient GITHUB_OUTPUT (set when this suite runs inside GitHub Actions
     // itself) must not leak into tests that don't opt in via
