@@ -764,7 +764,13 @@ async function handlePush(payload, env, deliveryId = '') {
         pollAttempts,
         pollDelayMs
       );
-      if (polled && (polled.mergeable === null || polled.mergeable === undefined)) {
+      if (!polled) {
+        logSkip('merge_conflict', `${fullName}#${number}`, 'PR fetch failed');
+        continue;
+      }
+      // Unsettled: still computing after the poll, or only transient 5xx
+      // responses. Either way the watcher keeps trying.
+      if (polled.mergeable === null || polled.mergeable === undefined) {
         // Still computing after the short poll: an Actions watcher keeps
         // polling (30 s x 10 min by default) and dispatches if it turns dirty.
         const watchRes = await dispatchMergeabilityWatch(env, token, {
@@ -782,8 +788,8 @@ async function handlePush(payload, env, deliveryId = '') {
         watching++;
         continue;
       }
-      if (!polled || polled.mergeable_state !== 'dirty') {
-        logSkip('merge_conflict', `${fullName}#${number}`, polled ? `clean (${polled.mergeable_state ?? 'unknown'})` : 'PR fetch failed');
+      if (polled.mergeable_state !== 'dirty') {
+        logSkip('merge_conflict', `${fullName}#${number}`, `clean (${polled.mergeable_state ?? 'unknown'})`);
         continue;
       }
       // The author the pre-filter matched on (the list entry) is authoritative.
@@ -1029,7 +1035,15 @@ async function pollMergeableState(owner, repo, number, token, attempts, delayMs)
         'User-Agent': 'the-intern-bot-relay',
       },
     });
-    if (!prRes.ok) return last;
+    if (!prRes.ok) {
+      // 4xx (deleted/forbidden PR) is permanent: give up. 5xx is transient.
+      if (prRes.status < 500) return null;
+      if (attempt < attempts - 1) {
+        await new Promise(resolve => setTimeout(resolve, delayMs));
+        continue;
+      }
+      return last || { mergeable: null };
+    }
     const pullRequest = await prRes.json();
     if (pullRequest.mergeable !== null && pullRequest.mergeable !== undefined) {
       return pullRequest;

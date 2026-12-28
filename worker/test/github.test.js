@@ -961,6 +961,17 @@ describe('handleGitHub push handling', () => {
     expect(logSpy).toHaveBeenCalledWith('skip merge_conflict TheDeepestSpace/the-intern#7: PR fetch failed');
   });
 
+  it('hands a PR to the watcher when the poll only gets 5xx', async () => {
+    const logSpy = vi.spyOn(console, 'log');
+    mockPushDispatchFlow({ pullFetchStatus: { 7: 502 } });
+    const res = await worker.fetch(
+      githubRequest({ eventType: 'push', body: pushPayload() }),
+      baseGithubEnv({ MERGEABLE_POLL_DELAY_MS: '1', MERGEABLE_POLL_ATTEMPTS: '2' })
+    );
+    expect(res.status).toBe(200);
+    expect(logSpy).toHaveBeenCalledWith('skip merge_conflict TheDeepestSpace/the-intern#7: unknown → watching');
+  });
+
   it('ignores PRs not authored by the bot', async () => {
     const fetchSpy = mockPushDispatchFlow({
       openPulls: [{ number: 7, user: { login: 'someone-else' } }],
