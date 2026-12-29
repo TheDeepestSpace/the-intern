@@ -116,15 +116,22 @@ async function handleRunReservation(request, env) {
   const agent = routed.hit.name;
   const limit = await rateLimitKey(env, routed.resolved);
   const max = routed.resolved.limits?.max_runs_per_hour ?? null;
+  // Fail closed: a configured cap that cannot be checked must not allow a run.
+  if (max && !env.CI_FAILURE_DEDUP) return misconfigured('CI_FAILURE_DEDUP');
   if (!limit.key) return Response.json({ allowed: true, agent, count: null, limit: max });
+  const bucket = Math.floor(Date.now() / 3600000);
   if (req.op === 'release') {
-    const count = Math.max(0, (limit.count || 0) - 1);
-    await env.CI_FAILURE_DEDUP.put(limit.key, String(count), { expirationTtl: 2 * 3600 });
+    // Refund the hour that supplied the reservation, not the current one.
+    const b = Number.isInteger(req.bucket) && req.bucket >= bucket - 1 && req.bucket <= bucket ? req.bucket : bucket;
+    const relKey = `runs:${agent}:${b}`;
+    const current = Number(await env.CI_FAILURE_DEDUP.get(relKey)) || 0;
+    const count = Math.max(0, current - 1);
+    await env.CI_FAILURE_DEDUP.put(relKey, String(count), { expirationTtl: 2 * 3600 });
     return Response.json({ released: true, agent, count, limit: max });
   }
   if (limit.exceeded) return Response.json({ allowed: false, agent, count: limit.count, limit: max, reason: 'rate limit (max_runs_per_hour)' });
   await countRun(env, limit);
-  return Response.json({ allowed: true, agent, count: (limit.count || 0) + 1, limit: max });
+  return Response.json({ allowed: true, agent, count: (limit.count || 0) + 1, limit: max, bucket });
 }
 
 // One line per skipped ci_failure / merge_conflict event, so "why did nothing
@@ -822,7 +829,11 @@ async function handlePush(payload, env, deliveryId = '') {
       }
       // Unsettled: still computing after the poll, or only transient 5xx
       // responses. Either way the watcher keeps trying.
-      if (polled.mergeable === null || polled.mergeable === undefined) {
+      if (
+        polled.mergeable === null ||
+        polled.mergeable === undefined ||
+        (polled.mergeable === false && polled.mergeable_state !== 'dirty')
+      ) {
         // Still computing after the short poll: an Actions watcher keeps
         // polling (30 s x 10 min by default) and dispatches if it turns dirty.
         const watchRes = await dispatchMergeabilityWatch(env, token, {
@@ -1120,14 +1131,19 @@ function watchKey(fullName, number) {
 // no routing or rate limit here: the watcher's eventual merge_conflict
 // dispatch goes through dispatcher.yml's routing like the nightly crawl's.
 async function dispatchMergeabilityWatch(env, token, { fullName, pr, baseRef, baseSha }) {
-  return postRepositoryDispatch(env, token, 'mergeability_watch', {
-    repo: fullName,
-    pr: pr.number,
-    watch_key: watchKey(fullName, pr.number),
-    head_sha: pr.head?.sha || '',
-    base_ref: baseRef,
-    base_sha: baseSha || '',
-  });
+  // Never throws: a network failure must not abort the caller's PR loop.
+  try {
+    return await postRepositoryDispatch(env, token, 'mergeability_watch', {
+      repo: fullName,
+      pr: pr.number,
+      watch_key: watchKey(fullName, pr.number),
+      head_sha: pr.head?.sha || '',
+      base_ref: baseRef,
+      base_sha: baseSha || '',
+    });
+  } catch {
+    return { ok: false, status: 'network error' };
+  }
 }
 
 // Extracts the rel="next" URL from a GitHub Link header, or null if there's

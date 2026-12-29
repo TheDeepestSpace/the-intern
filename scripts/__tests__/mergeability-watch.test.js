@@ -205,8 +205,8 @@ describe('mergeability-watch', () => {
     const { d, sleeps } = deps(gh);
     const res = await watch(env({ MERGEABLE_WATCH_INTERVAL_SECONDS: '10', MERGEABLE_WATCH_TIMEOUT_SECONDS: '45' }), d);
     expect(res.outcome).toBe('timeout');
-    expect(sleeps).toEqual([10_000, 10_000, 10_000, 10_000]);
-    expect(pollCount(gh.calls)).toBe(5);
+    expect(sleeps).toEqual([10_000, 10_000, 10_000, 10_000, 5_000]);
+    expect(pollCount(gh.calls)).toBe(6);
   });
 
   it('exits on a closed or merged PR', async () => {

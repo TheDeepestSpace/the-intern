@@ -43,7 +43,8 @@ const PR_TOKEN_PERMISSIONS = { pull_requests: 'read', contents: 'read', metadata
 const REPO_RE = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})\/[A-Za-z0-9._-]{1,100}$/;
 const PR_RE = /^[1-9][0-9]{0,9}$/;
 const SHA_RE = /^[0-9a-f]{40}$/i;
-const REF_RE = /^(?!.*\.\.)[A-Za-z0-9._\/-]{1,255}$/;
+// Git ref syntax (git check-ref-format), minus control chars; not ASCII-only.
+const REF_RE = /^(?!.*\.\.)(?!.*@\{)(?!\/)(?!.*\/\/)(?!.*\/$)(?!.*\.$)(?!.*\.lock(?:\/|$))(?!.*(?:^|\/)\.)(?!@$)[^\x00-\x20\x7f~^:?*\[\\]{1,255}$/u;
 
 // Stable opaque id for (repo, PR): the workflow's concurrency group, and the
 // label used in the public log instead of the repo name. The worker computes
@@ -137,11 +138,11 @@ function routes(raw, loadSpec) {
 // handleRunReservation). RUNS_URL is the worker's base URL, RUNS_SECRET the
 // shared HMAC key. Throws on missing config or a non-2xx answer. Error text
 // never includes the body (it names the repo).
-async function reserveRun({ env, op, raw, fetchImpl, now }) {
+async function reserveRun({ env, op, raw, fetchImpl, now, bucket }) {
   const base = String(env.RUNS_URL || '').trim().replace(/\/+$/, '');
   const secret = String(env.RUNS_SECRET || '');
   if (!base || !secret.trim()) throw new Error('RUNS_URL/RUNS_SECRET not configured');
-  const body = JSON.stringify({ op, ts: now(), event_type: 'merge_conflict', raw });
+  const body = JSON.stringify({ op, ts: now(), event_type: 'merge_conflict', raw, ...(bucket !== undefined && { bucket }) });
   const sig = `sha256=${crypto.createHmac('sha256', secret).update(body).digest('hex')}`;
   const res = await fetchImpl(`${base}/runs`, {
     method: 'POST',
@@ -200,10 +201,10 @@ async function watch(env = process.env, deps = {}) {
   const deadline = now() + timeoutMs;
   const expected = { headSha: input.headSha, baseRef: input.baseRef };
   let polls = 0;
-  let last = null;
   for (;;) {
     const res = await ghGet(token, `/repos/${input.repo}/pulls/${input.number}`, fetchImpl);
     polls++;
+    let fresh = null;
     if (res.status === 404) return done('closed', { reason: 'PR not found', polls });
     if (res.body) {
       const pr = res.body;
@@ -211,17 +212,19 @@ async function watch(env = process.env, deps = {}) {
       if (!expected.headSha && pr.head?.sha) expected.headSha = pr.head.sha;
       if (!expected.baseRef && pr.base?.ref) expected.baseRef = pr.base.ref;
       const verdict = classify(pr, expected);
-      last = pr;
+      if (verdict === 'pending') fresh = pr;
       if (verdict === 'dirty') return dispatchConflict(pr, polls);
       if (verdict !== 'pending') return done(verdict, { polls, mergeable_state: pr.mergeable_state ?? null });
     }
-    if (now() + intervalMs > deadline) {
+    const remaining = deadline - now();
+    if (remaining <= 0) {
       // `mergeable: false` is a completed result (the nightly crawl treats it
       // as conflicting too): don't let a state stuck at `unknown` drop it.
-      if (last?.mergeable === false) return dispatchConflict(last, polls);
+      // Only a fresh read from this final poll counts, never a stale one.
+      if (fresh?.mergeable === false) return dispatchConflict(fresh, polls);
       return done('timeout', { reason: 'mergeability still unknown; left to the nightly crawl', polls });
     }
-    await sleep(intervalMs);
+    await sleep(Math.min(intervalMs, remaining));
   }
 
   async function dispatchConflict(pr, polls) {
@@ -231,7 +234,9 @@ async function watch(env = process.env, deps = {}) {
     if (input.baseSha && expected.baseRef) {
       const ref = await ghGet(token, `/repos/${input.repo}/git/ref/heads/${expected.baseRef.split('/').map(encodeURIComponent).join('/')}`, fetchImpl);
       const tip = ref.body?.object?.sha;
-      if (tip && tip.toLowerCase() !== input.baseSha.toLowerCase()) {
+      // Fail closed: without the current tip we can't rule out a newer watch.
+      if (!tip) return done('base_check_failed', { reason: 'could not read the base branch tip; left to the nightly crawl', polls });
+      if (tip.toLowerCase() !== input.baseSha.toLowerCase()) {
         return done('superseded', { reason: 'base branch moved on since the push', polls });
       }
     }
@@ -245,6 +250,7 @@ async function watch(env = process.env, deps = {}) {
     const at = now();
     const prKey = store.prKey(input.repo, input.number);
     const identity = { headSha: pr.head?.sha || expected.headSha || null, baseSha: pr.base?.sha || input.baseSha || null };
+    const reservedAt = new Date(at).toISOString();
     let previous;
     let dedupe = null;
     await updateState((state) => {
@@ -255,6 +261,10 @@ async function watch(env = process.env, deps = {}) {
     });
     if (!dedupe.dispatch) return done('already_dispatched', { reason: dedupe.reason, polls });
     const releaseDedupe = () => updateState((state) => {
+      // Only undo our own reservation: a newer record from the nightly crawl
+      // (different head/base) must survive.
+      const cur = state.conflicts?.[prKey];
+      if (!cur || cur.dispatchedAt !== reservedAt) return { state };
       const conflicts = { ...state.conflicts };
       if (previous) conflicts[prKey] = previous;
       else delete conflicts[prKey];
@@ -279,7 +289,7 @@ async function watch(env = process.env, deps = {}) {
     } catch (err) {
       // Release both reservations so the nightly crawl can still cover the PR.
       await releaseDedupe();
-      await reserveRun({ env, op: 'release', raw, fetchImpl, now }).catch(() => {});
+      await reserveRun({ env, op: 'release', raw, fetchImpl, now, bucket: slot.bucket }).catch(() => {});
       throw err;
     }
     return done('dispatched', { reason: `merge_conflict for agent ${routed.agent}`, polls, raw });
