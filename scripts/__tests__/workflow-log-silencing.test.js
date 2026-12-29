@@ -95,7 +95,8 @@ describe.each([
   it('declares LOG_FILE once at job level rather than per-step', () => {
     const jobLevelEnvMatch = yamlText.match(new RegExp(`\\n  ${job}:\\n[\\s\\S]*?\\n {4}env:\\n([\\s\\S]*?)\\n {4}steps:`));
     expect(jobLevelEnvMatch).not.toBeNull();
-    expect(jobLevelEnvMatch[1]).toMatch(/LOG_FILE: \/tmp\/run\.log/);
+    // Root-owned location, deliberately NOT under agent-writable /tmp (issue #421).
+    expect(jobLevelEnvMatch[1]).toMatch(/LOG_FILE: \/var\/log\/the-intern-run\.log/);
   });
 
   // issue #226: the runner auto-echoes a step's resolved `env:` mapping as a
@@ -157,7 +158,7 @@ describe.each([
   // LOG_FILE, keep node's stdout in the private log, and always exit 0.
   it('never fails: disarms errexit, defaults LOG_FILE and ends with exit 0', () => {
     expect(uploadStep.chunk).toMatch(/\n {8}run: \|\n {10}set \+e\n/);
-    expect(uploadStep.chunk).toMatch(/\$\{LOG_FILE:=\/tmp\/run\.log\}/);
+    expect(uploadStep.chunk).toMatch(/\$\{LOG_FILE:=\/var\/log\/the-intern-run\.log\}/);
     expect(uploadStep.chunk).toMatch(/\n {10}exit 0\n/);
   });
 
