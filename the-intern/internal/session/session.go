@@ -156,7 +156,13 @@ func New(cfg Config, out *protocol.Writer, requestID, version string) (*Session,
 		}
 	}
 
-	mem, err := memory.Open(cfg.Memory)
+	// With a root supervisor, Persist hands the workspace back to the worker
+	// after every checkpoint and distrusts its .git/config (issue #427).
+	workerUser := ""
+	if worker != nil {
+		workerUser = cfg.Worker.User
+	}
+	mem, err := memory.OpenForWorker(cfg.Memory, workerUser)
 	if err != nil {
 		return nil, fmt.Errorf("open memory: %w", err)
 	}
@@ -404,6 +410,8 @@ func (s *Session) checkpoint(turn int, force bool) {
 	ev := protocol.Event{Event: protocol.EventCheckpoint, Turn: turn, OK: protocol.Bool(err == nil)}
 	if err != nil {
 		ev.Message = err.Error()
+		// Not just a protocol event: the supervisor's log must show it too.
+		fmt.Fprintf(os.Stderr, "warning: memory checkpoint failed (turn %d): %v\n", turn, err)
 	}
 	s.out.Emit(ev)
 }

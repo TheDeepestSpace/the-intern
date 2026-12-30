@@ -379,7 +379,8 @@ func ChownTreeToWorker(root, username string) error {
 		if err != nil {
 			return err
 		}
-		return os.Chown(path, uid, gid)
+		// Lchown: a worker-planted symlink must not hand its target over.
+		return os.Lchown(path, uid, gid)
 	})
 }
 

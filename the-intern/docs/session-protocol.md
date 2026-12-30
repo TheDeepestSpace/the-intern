@@ -77,7 +77,10 @@ Unknown fields are rejected (fail closed).
 - **Memory** is loaded at initialize (the first turn's prompt carries the
   bounded prior context) and checkpointed after every turn (`checkpoint:
   "turn"`) or only at shutdown (`"shutdown"`); the shutdown checkpoint always
-  runs either way.
+  runs either way. The memory file merges with git's union driver, so a
+  concurrent writer's appends and ours are both kept; a sync that still
+  fails is aborted (never left mid-rebase), logged to stderr and reported as
+  `checkpoint` with `ok: false`, and the commit is retried next checkpoint.
 - **`state_dir`** makes backend credentials persistent: the session creates
   `<state_dir>/claude` and `<state_dir>/codex` (0700, chowned to the worker
   when running as a root supervisor) and points `CLAUDE_CONFIG_DIR` /
@@ -106,7 +109,10 @@ Unknown fields are rejected (fail closed).
   (`sudo`/`wheel`/`admin`/`root`) — and verifies the worker can write and
   reach the workspace, the memory file and the credential directories —
   before `ready` is emitted. A root supervisor chowns the memory workspace
-  and credential directories to the worker at initialize.
+  and credential directories to the worker at initialize, rebuilds the
+  worker-writable `.git/config` from inert values before each checkpoint's
+  git commands, and hands the workspace back to the worker after every
+  checkpoint, successful or not.
 - **Transport independence:** no Telegram credentials, callbacks, or
   Telegram-specific instructions are involved; the answer comes back through
   the `answer` event. (`TG_BOT_TOKEN` etc. are simply unused.)
