@@ -1,5 +1,5 @@
 # CI image (base build and runtime environment)
-FROM docker.io/ubuntu:22.04 AS ci
+FROM docker.io/ubuntu:26.04 AS ci
 ARG DEBIAN_FRONTEND=noninteractive
 
 # Update and install essential tools
@@ -71,9 +71,13 @@ RUN ARCH="$(uname -m)"; \
     install -m 0755 "${GH_DIR}/bin/gh" /usr/local/bin/gh && \
     rm -rf "${GH_DIR}.tar.gz" "${GH_DIR}"
 
-# Prepare temp and workspace directories with wide permissions for GHA runner
+# Prepare temp and workspace directories with wide permissions for GHA runner.
+# /tmp keeps its sticky bit (1777, not a plain recursive 777) so one user
+# cannot replace another user's files there — the agent workflows rely on
+# root-created files in /tmp staying root-controlled (issue #421).
 RUN mkdir -p /__w /github/workspace /tmp && \
-    chmod -R 777 /__w /github /tmp 2>/dev/null || true
+    chmod -R 777 /__w /github 2>/dev/null || true && \
+    chmod 1777 /tmp
 
 # Setup oh-my-zsh for dev user
 USER dev
@@ -93,7 +97,7 @@ USER dev
 # instructions/config and helper scripts, serving the persistent session
 # protocol by default (the-intern/docs/session-protocol.md). Mount a volume at
 # /state for persistent memory and backend credentials.
-FROM docker.io/golang:1.23.4-bookworm AS the-intern-build
+FROM docker.io/golang:1.27.5-bookworm AS the-intern-build
 WORKDIR /src
 COPY the-intern/ ./
 ARG THE_INTERN_VERSION=dev

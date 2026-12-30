@@ -55,9 +55,10 @@ describe('scheduler caller (agentic.yaml)', () => {
 });
 
 describe('repo_schedules allowlist', () => {
-  const withList = (list) => loadSpec(fs.readFileSync(new URL('../../agentic.yaml', import.meta.url), 'utf8').replace('repo_schedules:\n  repos: []', `repo_schedules:\n  repos: ${JSON.stringify(list)}`));
-  it('is default-deny and resolves aliases', () => {
-    expect(repoScheduleRepos(spec)).toEqual([]);
+  const withList = (list) => loadSpec(fs.readFileSync(new URL('../../agentic.yaml', import.meta.url), 'utf8').replace('repo_schedules:\n  repos: [tbgwaf]', `repo_schedules:\n  repos: ${JSON.stringify(list)}`));
+  it('is an explicit allowlist and resolves aliases', () => {
+    expect(repoScheduleRepos(spec)).toEqual([REPO]);
+    expect(repoScheduleRepos(withList([]).spec)).toEqual([]);
     expect(repoScheduleRepos(withList(['calculator', 'TheDeepestSpace/tbgwaf']).spec)).toEqual(['TheDeepestSpace/calculator', REPO]);
   });
   it('rejects wildcards, unknown aliases and foreign owners', () => {

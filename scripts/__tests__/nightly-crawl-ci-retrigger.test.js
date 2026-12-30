@@ -148,3 +148,50 @@ describe('plan: missing CI on bot PRs', () => {
     expect(calls.filter((c) => c.startsWith('PATCH'))).toHaveLength(0);
   });
 });
+
+describe('plan: missing CI on Dependabot PRs', () => {
+  let tmp; let cwd;
+  beforeEach(() => { cwd = process.cwd(); tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'crawl-dep-')); process.chdir(tmp); });
+  afterEach(() => { process.chdir(cwd); fs.rmSync(tmp, { recursive: true, force: true }); });
+
+  it('retriggers once per sha', async () => {
+    const pr = {
+      number: 1, state: 'open', title: 'Bump x from 1.0.0 to 1.0.1', html_url: 'https://github.com/o/r/pull/1', labels: [],
+      user: { login: 'dependabot[bot]' }, head: { ref: 'dependabot/npm/x', sha: 'sha1' }, base: { ref: 'main' }, mergeable: true, mergeable_state: 'clean',
+    };
+    const calls = [];
+    const json = (body) => ({ ok: true, status: 200, text: async () => (typeof body === 'string' ? body : JSON.stringify(body)), json: async () => body, headers: { get: () => null } });
+    const fetchImpl = vi.fn(async (url, opts = {}) => {
+      const rel = url.replace('https://api.github.com', '');
+      const method = opts.method || 'GET';
+      calls.push(`${method} ${rel}`);
+      if (rel.startsWith('/repos/o/r/pulls?state=open')) return json([pr]);
+      if (rel === '/repos/o/r/pulls/1' && method === 'GET') return json(pr);
+      if (rel === '/repos/o/r/pulls/1' && method === 'PATCH') return json({});
+      if (rel.startsWith('/repos/o/r/pulls/1') && rel.includes('files')) return json([{ filename: 'package.json' }]);
+      if (rel.includes('/check-runs')) return json({ check_runs: [] });
+      if (rel.endsWith('/status')) return json({ state: 'pending', total_count: 0, statuses: [] });
+      if (rel.startsWith('/repos/o/r/actions/runs')) return json({ total_count: 0, workflow_runs: [] });
+      if (rel.startsWith('/repos/o/r/contents/.github/workflows?')) return json([{ name: 'ci.yaml', path: '.github/workflows/ci.yaml' }]);
+      if (rel.startsWith('/repos/o/r/contents/.github/workflows/ci.yaml')) return json(CI_YAML);
+      if (rel.startsWith('/repos/o/r/commits/sha1')) return json({ committer: { login: 'dependabot[bot]' } });
+      if (rel === '/repos/o/r/pulls/1' || rel.includes('dependabot/alerts')) return json([]);
+      return json([]);
+    });
+    let state = emptyState();
+    const deps = {
+      fetchImpl, mintToken: async () => 't', enumerateRepos: async () => [{ repo: 'o/r', installationId: 1, defaultBranch: 'main' }],
+      now: () => 1000, readState: async () => state,
+      updateState: async (fn) => { const { state: n } = fn(state); state = n; return {}; },
+    };
+    const env = { GH_TOKEN: 'x', GITHUB_REPOSITORY: 'o/ti', PLAN_FILE: 'plan.json' };
+    const out = await plan(env, deps);
+    expect(out.ciRetriggers).toMatchObject([{ key: 'o/r#1', action: 'retrigger' }]);
+    expect(calls.filter((c) => c === 'PATCH /repos/o/r/pulls/1')).toHaveLength(2);
+    expect(state.ciRetrigger['o/r#1'].sha).toBe('sha1');
+    calls.length = 0;
+    const again = await plan(env, deps);
+    expect(again.ciRetriggers[0].action).toBe('never-started');
+    expect(calls.filter((c) => c.startsWith('PATCH'))).toHaveLength(0);
+  });
+});

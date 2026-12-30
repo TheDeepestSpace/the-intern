@@ -64,7 +64,7 @@ dispatch:
 # (default-deny: installing the app and adding a file is not enough). Entries
 # are aliases from `repos` or owner/repo; no wildcards. Onboarding = a PR here.
 repo_schedules:
-  repos: []
+  repos: [tbgwaf]
 # Relays: a push to a data repo touching `paths` fires workflow_dispatch on a
 # workflow elsewhere (inputs: repo, sha, project = the branch's @project
 # capture); all per-entry logic lives in that workflow. `author` is the

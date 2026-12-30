@@ -19,16 +19,16 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Delete the-intern-data branches for merged PRs
+      - name: Delete the-intern-data branches for closed issues and PRs
         run: node scripts/cleanup-data-branches.js
         env:
           # Lets the script list/delete summaries/ and workspace/ branches on
           # the-intern-data (issue #124's static PAT).
           DATA_REPO_TOKEN: ${{ secrets.DATA_REPO_TOKEN }}
           # Mints a per-target-repo installation token (same as
-          # dispatcher.yml/mint-installation-token.js) to check each branch's
-          # PR merge state — this repo's own GITHUB_TOKEN has no access to
-          # other repos' pulls.
+          # dispatcher.yml/mint-installation-token.js) to check each target's
+          # open/closed state — this repo's own GITHUB_TOKEN has no access to
+          # other repos' issues/PRs.
           APP_ID: ${{ secrets.APP_ID }}
           APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
 

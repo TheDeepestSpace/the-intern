@@ -44,7 +44,7 @@ function sanitize(text) {
 }
 
 function buildNudgeComment({ number, threads = [], ci = {}, mergeable = true }) {
-  const ciState = ci.green ? 'green' : ci.failing?.length ? 'failing' : 'pending/unknown';
+  const ciState = ci.none ? 'none' : ci.green ? 'green' : ci.failing?.length ? 'failing' : 'pending/unknown';
   const lines = [NUDGE_MARKER, `@${OWNER} status note: PR #${number} has had no activity for 2+ days.`, ''];
   lines.push(`CI: ${ciState}${ci.failing?.length ? ` (${ci.failing.map(sanitize).join(', ')})` : ''}. Mergeable: ${mergeable ? 'yes' : 'no'}.`);
   if (threads.length > 0) {
@@ -58,6 +58,7 @@ function buildNudgeComment({ number, threads = [], ci = {}, mergeable = true }) 
     const needed = [];
     if (threads.length > 0) needed.push('how to resolve the open review threads');
     if (ci.failing?.length) needed.push('whether to fix or override the failing CI');
+    else if (ci.none) needed.push('whether to retrigger CI (none ran on the head commit)');
     else if (!ci.green) needed.push('whether to wait for CI');
     if (!mergeable) needed.push('how to handle the merge conflict');
     lines.push(`Owner decision needed: ${needed.join('; ')}.`);
