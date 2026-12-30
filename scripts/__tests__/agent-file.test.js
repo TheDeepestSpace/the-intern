@@ -345,6 +345,7 @@ describe('workflow guards', () => {
     '.github/workflows/telegram-session.yml',
     '.github/workflows/security-researcher.yml',
     '.github/workflows/dead-code-hunter.yml',
+    '.github/workflows/optimizer.yml',
     '.github/workflows/nightly-crawl.yml',
     'scripts/templates/scheduled-llm-session.yml',
     'scripts/templates/jobs/nightly-crawl.yml',
@@ -375,6 +376,7 @@ describe('workflow guards', () => {
       const src = read(file)
         .replace(/^ {2}__WORKFLOW_DISPATCH__$/m, '  workflow_dispatch: {}')
         .replace(/__TIMEOUT_MINUTES__/g, '90')
+        .replace(/^__[A-Z_]+__$/gm, '') // whole-line comment blocks
         .replace(/__[A-Z_]+__/g, 'placeholder');
       const doc = YAML.parse(src);
       const offenders = [];
