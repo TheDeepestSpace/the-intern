@@ -1,3 +1,7 @@
+# GENERATED FILE — DO NOT EDIT.
+# Source: agentic.yaml agent `nightly_crawl` + scripts/templates/jobs/nightly-crawl.yml
+# Regenerate with: npm run generate
+
 name: nightly crawl
 # Issue #257: sweeps the open PRs of every repo the App is installed on.
 #  1. conflict sweep — bot-authored PRs that went dirty without the worker's
@@ -16,11 +20,12 @@ on:
   workflow_dispatch:
     inputs:
       repos:
-        description: 'Comma-separated owner/repo list to limit the crawl (default: every repo the App is installed on)'
+        description: "Comma-separated owner/repo list to limit the crawl (default: every repo the App is installed on)"
         required: false
       dry_run:
-        description: 'Plan and review only — no dispatches, merges, labels, comments, state writes, or report'
+        description: "Plan and review only — no dispatches, merges, labels, comments, state writes, or report"
         type: boolean
+        required: false
         default: false
 
 permissions:
@@ -85,15 +90,30 @@ jobs:
       image: ghcr.io/thedeepestspace/the-intern-dev:latest
       options: --user root
     env:
+      # The isolated, sudo-less user the review agent runs as (issue #421) —
+      # created by scripts/setup-agent-isolation.sh with a uid that owns
+      # neither the workspace nor the runner's command files. (The image's
+      # `dev` user sits in the sudo group; the review agent never runs as it.)
+      AGENT_USER: agent
+      AGENT_HOME: /home/agent
+      # Root-owned snapshot of scripts/ (+ node_modules) taken before the
+      # review agent runs; root steps after that point execute from it.
+      TRUSTED_DIR: /opt/the-intern/trusted
+      # Root-owned dir for root-written, agent-read run files — never /tmp.
+      RUN_DIR: /opt/the-intern/run
       # Same log silencing as dispatcher.yml (issue #224): the agent's
       # output can quote private-repo diffs, so it only reaches the-intern-data
-      # (on failure), never the public Actions log.
-      LOG_FILE: /tmp/run.log
+      # (on failure), never the public Actions log. Root-owned location (not
+      # /tmp) so the agent user can't swap it for a symlink (issue #421).
+      LOG_FILE: /var/log/the-intern-run.log
     steps:
       - name: Checkout agent-infra
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      - name: Install root dependencies (yaml parser for review-prompt)
+        run: npm ci --omit=dev --include=prod --no-audit --no-fund
 
       # Read-only: the review agent must be able to read the PR and nothing
       # else — merging/labeling/commenting is the act job's business, with
@@ -120,9 +140,10 @@ jobs:
           MODEL: ${{ vars.NIGHTLY_REVIEW_MODEL }}
         run: |
           exec >> "$LOG_FILE" 2>&1
-          id -u dev >/dev/null 2>&1 || useradd -m -s /bin/bash dev
-          mkdir -p /tmp/review /home/dev/.claude
-          PROMPT_FILE=/tmp/prompt.txt node scripts/nightly-crawl.js review-prompt
+          # Isolated agent user + trusted script copy; fails closed (issue #421).
+          bash "$GITHUB_WORKSPACE/scripts/setup-agent-isolation.sh"
+          mkdir -p /tmp/review "$AGENT_HOME/.claude"
+          PROMPT_FILE="$RUN_DIR/prompt.txt" node scripts/nightly-crawl.js review-prompt
 
           # Model comes from a repo variable (trusted), but it still goes
           # through build-model-flag.js's allowlist and a shell variable
@@ -130,28 +151,48 @@ jobs:
           node -e '
             const fs = require("fs");
             const { buildModelFlag } = require("./scripts/build-model-flag.js");
+            const runDir = process.env.RUN_DIR || "/opt/the-intern/run";
+            const agentHome = process.env.AGENT_HOME || "/home/agent";
             const modelResult = buildModelFlag(process.env.MODEL);
             if (modelResult.warning) console.log(modelResult.warning);
-            fs.writeFileSync("/tmp/model.txt", modelResult.valid ? process.env.MODEL.trim() : "");
+            fs.writeFileSync(runDir + "/model.txt", modelResult.valid ? process.env.MODEL.trim() : "");
             const script = [
               "#!/bin/bash",
-              "export HOME=/home/dev",
+              `export HOME=${agentHome}`,
               "cd /tmp/review",
-              "PROMPT=\"$(cat /tmp/prompt.txt)\"",
-              "MODEL=\"$(cat /tmp/model.txt)\"",
+              `PROMPT=\"$(cat ${runDir}/prompt.txt)\"`,
+              `MODEL=\"$(cat ${runDir}/model.txt)\"`,
               "set +e",
               `claude -p \"$PROMPT\" --append-system-prompt \"This is a one-shot headless run: no later turn will ever re-invoke you. Never install or execute code from the packages under review. Your final message must be the single JSON verdict object and nothing else.\" --disallowedTools \"Monitor,ScheduleWakeup,CronCreate,CronList,CronDelete\" --output-format json --dangerously-skip-permissions${modelResult.valid ? " " + modelResult.flag : ""} > /tmp/result.json 2>&1`,
               "exit 0",
               "",
             ].join("\n");
-            fs.writeFileSync("/tmp/run_review.sh", script, { mode: 0o755 });
+            // Root-owned, world-readable/executable (issue #421).
+            fs.writeFileSync(runDir + "/run-review.sh", script, { mode: 0o755 });
           '
-          chown -R dev:dev /tmp/review /tmp/prompt.txt /tmp/model.txt /tmp/run_review.sh /home/dev
+          chown -R "$AGENT_USER:$AGENT_USER" /tmp/review "$AGENT_HOME/.claude"
 
-          INIT_TOKEN="$GH_TOKEN" env -u GH_TOKEN su dev -c 'echo "$INIT_TOKEN" | gh auth login --with-token'
-          env -u GH_TOKEN su dev -c /tmp/run_review.sh
+          printf '%s\n' "$GH_TOKEN" | env -i PATH="$PATH" su "$AGENT_USER" -c 'gh auth login --with-token'
+          env -u GH_TOKEN su "$AGENT_USER" -c "$RUN_DIR/run-review.sh"
 
-          RESULT_FILE=/tmp/result.json VERDICT_FILE="verdict-${{ matrix.slug }}-${{ matrix.number }}.json" node scripts/nightly-crawl.js record-verdict
+          # Nothing the agent started may outlive its step (issue #421);
+          # record-verdict below runs from the trusted copy since the agent
+          # has run by now.
+          bash "$TRUSTED_DIR/scripts/kill-agent-processes.sh"
+
+          RESULT_FILE=/tmp/result.json VERDICT_FILE="verdict-${{ matrix.slug }}-${{ matrix.number }}.json" node "$TRUSTED_DIR/scripts/nightly-crawl.js" record-verdict
+
+      # Backstop for the in-step kill above (issue #421): fails the job if an
+      # agent-user process survives SIGKILL into the secret-holding steps below.
+      - name: Terminate surviving agent-user processes
+        id: kill_agent
+        if: always()
+        run: |
+          exec >> "$LOG_FILE" 2>&1
+          KILLER="$TRUSTED_DIR/scripts/kill-agent-processes.sh"
+          [ -f "$KILLER" ] || KILLER="$GITHUB_WORKSPACE/scripts/kill-agent-processes.sh"
+          [ -f "$KILLER" ] || exit 0
+          bash "$KILLER"
 
       - name: Upload verdict for the act job
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -160,14 +201,36 @@ jobs:
           path: verdict-${{ matrix.slug }}-${{ matrix.number }}.json
           retention-days: 7
 
-      - name: Upload run log on failure
-        if: failure()
+      # Best-effort by construction (issue #354): the step always exits 0 and
+      # reports its own exit code and redacted stderr to the public Actions
+      # log — a crash here used to hide its cause inside $LOG_FILE, the very
+      # file it then failed to upload.
+      - name: Upload run log
+        if: always() && steps.kill_agent.outcome == 'success'
         continue-on-error: true
         run: |
-          exec >> "$LOG_FILE" 2>&1
-          node scripts/manage-run-log.js
+          set +e
+          : "${LOG_FILE:=/var/log/the-intern-run.log}"
+          STDERR_FILE="$(mktemp)"
+          # Setup never ran = no target code ran: the workspace copy is safe.
+          LOGGER="$TRUSTED_DIR/scripts/manage-run-log.js"
+          [ -f "$LOGGER" ] || LOGGER="$GITHUB_WORKSPACE/scripts/manage-run-log.js"
+          node "$LOGGER" >> "$LOG_FILE" 2> "$STDERR_FILE"
+          CODE=$?
+          if [ "$CODE" -ne 0 ]; then
+            echo "::warning::manage-run-log.js exited with code $CODE; the run log may not have been saved."
+          fi
+          # Only the script's own diagnostics reach the public log — $LOG_FILE
+          # itself stays private (issue #335). The sed is belt-and-braces for
+          # anything the script could not redact itself (e.g. raw stderr after
+          # node crashed outright).
+          sed -E -e 's#://[^/@[:space:]]+@#://***@#g' \
+                 -e 's#\b(gh[pousr]_|github_pat_)[A-Za-z0-9_]+#***#g' "$STDERR_FILE"
+          exit 0
         env:
-          RUN_LOG_PREFIX: nightly-crawl/${{ matrix.repo }}/${{ matrix.number }}
+          RUN_LOG_TARGET: ${{ matrix.repo }}
+          RUN_LOG_ISSUE: ${{ matrix.number }}
+          RUN_LOG_STATUS: ${{ job.status }}
           DATA_REPO_TOKEN: ${{ secrets.DATA_REPO_TOKEN }}
 
   act:

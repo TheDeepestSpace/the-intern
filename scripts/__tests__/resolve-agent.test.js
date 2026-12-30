@@ -269,8 +269,67 @@ describe('telegram trigger (telegram_message)', () => {
   });
 });
 
+describe('schedule trigger (security_researcher)', () => {
+  const env = { SCHEDULE_AGENT: 'security_researcher', SCHEDULE_DATE: '2026-12-12' };
+
+  it('resolves the daily pick: one repo, read-only, request names it, 90m timeout', () => {
+    const { outputs, text, githubOutput } = run('schedule', { schedule: '30 5 * * *' }, env);
+    const access = JSON.parse(outputs.access);
+    expect(access).toHaveLength(1);
+    expect(access[0].scope).toBe('read');
+    expect(access[0].repo).toMatch(/^TheDeepestSpace\//);
+    expect(outputs).toMatchObject({
+      agent: 'security_researcher', target_repo: access[0].repo, issue_number: '', event_type: 'schedule',
+      backend: 'claude', timeout_minutes: 90, prompt_repo: INTERN, prompt_path: 'instructions/security-researcher.md',
+    });
+    expect(text).toContain(`Repository to audit today: ${access[0].repo}.`);
+    expect(githubOutput).toContain('agent=security_researcher');
+    // Same date, same pick (stateless re-runs).
+    expect(run('schedule', { schedule: '30 5 * * *' }, env).outputs.target_repo).toBe(outputs.target_repo);
+  });
+
+  it('skips listed repos in the pick and exits cleanly when none remain', () => {
+    const all = JSON.parse(run('schedule', { schedule: '30 5 * * *' }, env).outputs.access)[0].repo;
+    const picked = run('schedule', { schedule: '30 5 * * *' }, { ...env, SCHEDULE_SKIP: all }).outputs.target_repo;
+    expect(picked).not.toBe(all);
+    const every = ['the-intern', 'specage', 'tbgwaf'].map((r) => `TheDeepestSpace/${r}`);
+    const { outputs } = run('schedule', { schedule: '30 5 * * *' }, { ...env, SCHEDULE_SKIP: every.join(',') });
+    expect(outputs).toEqual({ no_project: 'true' });
+  });
+
+  it('honors a project override on workflow_dispatch, refusing unlisted ones', () => {
+    const { outputs } = run('workflow_dispatch', { inputs: { project: 'specage' } }, { SCHEDULE_AGENT: 'security_researcher' });
+    expect(outputs.target_repo).toBe('TheDeepestSpace/specage');
+    expect(JSON.parse(outputs.access)).toEqual([{ repo: 'TheDeepestSpace/specage', scope: 'read' }]);
+    expect(() => run('schedule', { schedule: '30 5 * * *' }, { ...env, SCHEDULE_PROJECT: 'TheDeepestSpace/the-intern-data' }))
+      .toThrow(/not in trigger.schedule.projects/);
+  });
+
+  it('fails closed on a schedule event that names no agent', () => {
+    expect(() => run('schedule', { schedule: '30 5 * * *' })).toThrow(/SCHEDULE_AGENT/);
+  });
+});
+
 describe('resolve()', () => {
   it('rejects unsupported events', () => {
     expect(() => resolve({ GITHUB_EVENT_NAME: 'push' })).toThrow(/unsupported event/);
+  });
+});
+
+describe('reviewer agents', () => {
+  it('a manual reviewer dispatch resolves read-only access, explicit permissions and the review flag', () => {
+    const { outputs, agent } = run('workflow_dispatch', {}, {
+      INPUT_AGENT: 'reviewer', INPUT_PARAMETERS: JSON.stringify({ repo: INTERN, pr_number: 12, author_backend: 'claude' }),
+    });
+    expect(outputs.is_review).toBe('true');
+    expect(JSON.parse(outputs.access)).toEqual([{ repo: INTERN, scope: 'read' }]);
+    expect(JSON.parse(outputs.permissions)).toEqual({ metadata: 'read', contents: 'read', pull_requests: 'write', issues: 'write', checks: 'write' });
+    expect(outputs.issue_number).toBe('12');
+    expect(agent.params.author_backend).toBe('claude');
+  });
+  it('ordinary agents carry no explicit permissions and are not reviews', () => {
+    const { outputs } = run('workflow_dispatch', {}, { INPUT_TARGET_REPO: INTERN, INPUT_PR_NUMBER: '3', INPUT_COMMENT_BODY: '@the-intern-bot hi' });
+    expect(outputs.is_review).toBe('false');
+    expect(outputs.permissions).toBe('');
   });
 });

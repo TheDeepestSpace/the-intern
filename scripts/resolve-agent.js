@@ -38,6 +38,24 @@ function buildEvent(spec, env) {
   const eventType = raw.action || raw.event_type || '';
   const cp = raw.client_payload || {};
 
+  // Scheduled LLM agents: a cron payload names nothing, so the workflow names
+  // its own agent (SCHEDULE_AGENT, a literal in the workflow file). A manual
+  // workflow_dispatch of the same workflow is a dry-run of the same trigger;
+  // SCHEDULE_PROJECT (the workflow's `project` input) overrides the daily pick,
+  // and must still be one of the agent's listed projects.
+  if (env.SCHEDULE_AGENT && (eventName === 'schedule' || eventName === 'workflow_dispatch')) {
+    const event = {
+      kind: 'schedule',
+      agent: env.SCHEDULE_AGENT,
+      date: env.SCHEDULE_DATE || new Date().toISOString().slice(0, 10),
+      project: env.SCHEDULE_PROJECT || (raw.inputs || {}).project || '',
+      // Candidate repos (owner/repo) the daily pick must pass over, e.g. empty ones.
+      skip: (env.SCHEDULE_SKIP || '').split(',').map((r) => r.trim()).filter(Boolean),
+    };
+    return { event, expectedAgent: env.SCHEDULE_AGENT, shape: null };
+  }
+  if (eventName === 'schedule') throw new Error('schedule events need SCHEDULE_AGENT (the workflow must name its agent)');
+
   if (eventName === 'workflow_dispatch') {
     const inputs = raw.inputs || {};
     // Generic dispatch_agent entrypoint: one JSON input, validated against the
@@ -124,6 +142,7 @@ function requestText(resolved, event) {
     const params = Object.entries(event.parameters || {}).map(([k, v]) => `${k}=${v}`).join(', ');
     return `Manual run of agent ${resolved.agent}${params ? ` with parameters: ${params}` : ''}.`;
   }
+  if (event.kind === 'schedule') return `Scheduled run of agent ${resolved.agent}.`;
   return '';
 }
 
@@ -139,6 +158,7 @@ function resolve(env = process.env) {
   const { event, expectedAgent, shape } = buildEvent(spec, env);
   const hit = route(spec, event); // throws on ambiguity
   if (!hit) throw new Error(`no agent trigger in agentic.yaml matches this ${event.kind} event`);
+  if (hit.match.noProject) return { noProject: true, agent: hit.name };
   if (hit.match.error) throw new Error(`agent '${hit.name}': ${hit.match.error}`);
   if (expectedAgent && expectedAgent !== hit.name) {
     throw new Error(`the dispatch named agent '${expectedAgent}' but agentic.yaml routes this event to '${hit.name}'`);
@@ -163,7 +183,7 @@ function resolve(env = process.env) {
     spec_repos: spec.repos,
     match: hit.match,
     event_kind: event.kind,
-    event_type: env.GITHUB_EVENT_NAME === 'workflow_dispatch' ? (event.kind === 'manual' ? 'manual' : 'workflow_dispatch') : (readEvent(env).action || readEvent(env).event_type || ''),
+    event_type: event.kind === 'schedule' ? 'schedule' : env.GITHUB_EVENT_NAME === 'workflow_dispatch' ? (event.kind === 'manual' ? 'manual' : 'workflow_dispatch') : (readEvent(env).action || readEvent(env).event_type || ''),
     comment_id: event.comment_id !== undefined ? String(event.comment_id) : (shape?.comment_id || ''),
     installation_id: shape?.installation_id || '',
     target_repo: targetRepo,
@@ -174,7 +194,14 @@ function resolve(env = process.env) {
 }
 
 function main(env = process.env) {
-  const { resolved, agentJson, text } = resolve(env);
+  const result = resolve(env);
+  if (result.noProject) {
+    // Every candidate project was skipped: exit cleanly, the research job is gated on this.
+    writeOutput(env, 'no_project', 'true');
+    console.log(`::notice::${result.agent}: no eligible project (all candidates skipped); nothing to do.`);
+    return { no_project: 'true' };
+  }
+  const { resolved, agentJson, text } = result;
 
   if (env.CLEAN_PROMPT_FILE) fs.writeFileSync(env.CLEAN_PROMPT_FILE, text, 'utf8');
   if (env.AGENT_FILE) fs.writeFileSync(env.AGENT_FILE, JSON.stringify(agentJson, null, 2), 'utf8');
@@ -195,6 +222,11 @@ function main(env = process.env) {
     comment_id: agentJson.comment_id,
     callback_repo: resolved.dispatch?.callback?.repo || '',
     access: JSON.stringify(resolved.access),
+    // Explicit token permissions (agentic.yaml `permissions`), '' = derive from
+    // `access` as before. metadata:read is always needed to mint a token.
+    permissions: Object.keys(resolved.permissions || {}).length ? JSON.stringify({ metadata: 'read', ...resolved.permissions }) : '',
+    // Reviewer agents (reviewer, reviewer_manual): prepare-review.js / post-review.js apply.
+    is_review: /^reviewer(_|$)/.test(resolved.agent) ? 'true' : 'false',
     prompt_repo: promptSource ? promptSource.repo : '',
     prompt_ref: promptSource ? promptSource.ref || '' : '',
     prompt_path: promptSource ? promptSource.path : '',

@@ -66,9 +66,11 @@ const REQUEST_TIMEOUT_MS = Number(process.env.TELEGRAM_REQUEST_TIMEOUT_MS) || 10
 // already succeeded.
 const SENT_SENTINEL_PATH = process.env.TELEGRAM_SENT_SENTINEL_PATH || '/tmp/telegram-sent';
 
-function markSent() {
+// The sentinel also accumulates the text of every message sent, so a
+// scheduled agent's report can be saved verbatim (save-agent-report.js).
+function markSent(text = '') {
   try {
-    fs.writeFileSync(SENT_SENTINEL_PATH, '');
+    fs.appendFileSync(SENT_SENTINEL_PATH, text ? `${text}\n\n` : '');
   } catch (err) {
     console.error(`Warning: could not write sentinel file ${SENT_SENTINEL_PATH}: ${err.message}`);
   }
@@ -154,7 +156,7 @@ async function sendTelegramMessage() {
       const plainRes = await postToTelegram(botToken, plainPayload);
       const plainText = await plainRes.text();
       if (plainRes.ok && isTelegramOk(plainText)) {
-        markSent();
+        markSent(messageText);
         console.log('Telegram message sent successfully (plain fallback).');
         return;
       }
@@ -166,7 +168,7 @@ async function sendTelegramMessage() {
     process.exit(1);
   }
 
-  markSent();
+  markSent(messageText);
   console.log('Telegram message sent successfully.');
 }
 

@@ -62,6 +62,14 @@ async function persist() {
     return;
   }
 
+  // Root reads this from an agent-owned directory: a symlink (the file or any
+  // parent) could point the upload at a root-only file.
+  if (!fs.lstatSync(authPath).isFile() || fs.realpathSync(authPath) !== path.resolve(authPath)) {
+    console.error(`${authPath} is not a plain file; refusing to persist it.`);
+    process.exitCode = 1;
+    return;
+  }
+
   const repo = process.env.GITHUB_REPOSITORY;
   if (!repo) {
     console.error('GITHUB_REPOSITORY is not set; cannot determine which repo owns the secret.');

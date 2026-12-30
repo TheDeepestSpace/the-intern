@@ -16,7 +16,7 @@ ARG GH_CLI_VERSION=2.63.2
 ARG GH_TARBALL_HASH_X64="912fdb1ca29cb005fb746fc5d2b787a289078923a29d0f9ec19a0b00272ded00  gh_${GH_CLI_VERSION}_linux_amd64.tar.gz"
 ARG GH_TARBALL_HASH_ARM64="0f31e2a8549c64b5c1679f0b99ce5e0dac7c91da9e86f6246adb8805b0f0b4bb  gh_${GH_CLI_VERSION}_linux_arm64.tar.gz"
 
-ARG CODEX_VERSION=0.160.0
+ARG CODEX_VERSION=0.178.0
 
 ARG JQ_VERSION=1.7.1
 ARG JQ_BINARY_HASH_X64="5942c9b0934e510ee61eb3e30273f1b3fe2590df93933a93d7c58b81d19c8ff5  jq-linux-amd64"
@@ -51,7 +51,12 @@ RUN if ! { command -v node && command -v npm; } >/dev/null 2>&1; then \
 # conflicting unmanaged binary instead of failing with EEXIST.
 RUN npm install -g --force @anthropic-ai/claude-code
 
-RUN npm install -g --force @openai/codex@${CODEX_VERSION}
+ARG CODEX_TARBALL_SHA512=0ee1858b3223242bb483d6c07ecb52060643966023d48c5e9439f35900f4cb3469f4064ffd94989dff13728014037ce79a2fa4bac980bea645fa0ba0781d3801
+RUN cd /tmp && \
+    curl -fsSLO "https://registry.npmjs.org/@openai/codex/-/codex-${CODEX_VERSION}.tgz" && \
+    echo "${CODEX_TARBALL_SHA512}  codex-${CODEX_VERSION}.tgz" | sha512sum -c && \
+    npm install -g --force "/tmp/codex-${CODEX_VERSION}.tgz" && \
+    rm -f "codex-${CODEX_VERSION}.tgz"
 
 RUN if ! command -v gh >/dev/null 2>&1; then \
       ARCH="$(uname -m)"; \

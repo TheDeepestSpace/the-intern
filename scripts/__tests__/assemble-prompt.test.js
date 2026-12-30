@@ -112,3 +112,22 @@ describe('assemble-prompt', () => {
     expect(build({ ...baseAgent, access: [{ repo: '*', scope: 'read/write' }] }).prompt).toContain('every repository the app is installed in');
   });
 });
+
+describe('assemble-prompt: reviewer agents', () => {
+  it('omits the shared style and the prior-run summary for reviewers only', () => {
+    const style = path.join(dir, 'style.md');
+    const prior = path.join(dir, 'prior.txt');
+    fs.writeFileSync(style, 'STYLE-MARKER');
+    fs.writeFileSync(prior, 'PRIOR-MARKER');
+    const env = { STYLE_FILE: style, PRIOR_SUMMARY_FILE: prior };
+    const plain = build(baseAgent, env).prompt;
+    expect(plain).toContain('STYLE-MARKER');
+    expect(plain).toContain('PRIOR-MARKER');
+    for (const name of ['reviewer', 'reviewer_manual']) {
+      const p = build({ ...baseAgent, agent: name }, env).prompt;
+      expect(p).not.toContain('STYLE-MARKER');
+      expect(p).not.toContain('PRIOR-MARKER');
+      expect(p).toContain('New request:');
+    }
+  });
+});

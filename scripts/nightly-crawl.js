@@ -23,6 +23,8 @@ const store = require('./nightly-crawl-store.js');
 const { readState, updateState } = require('./manage-nightly-crawl-state.js');
 const { postReportComment } = require('./send-report.js');
 const { jobSettings } = require('./lib/job-settings.js');
+const nudge = require('./lib/stale-pr-nudge.js');
+const { withHeader } = require('./lib/comment-header.js');
 
 const GH_API = 'https://api.github.com';
 const FETCH_TIMEOUT_MS = 30_000;
@@ -163,6 +165,51 @@ async function getPrDetail(token, repo, number, deps) {
   return pr;
 }
 
+// PR-triggered workflows' `pull_request` triggers on the default branch.
+async function loadPrTriggers(token, repo, ref, deps) {
+  let listing;
+  try {
+    listing = await ghJson(token, `/repos/${repo}/contents/.github/workflows?ref=${encodeURIComponent(ref)}`, {}, deps.fetchImpl);
+  } catch (err) {
+    if (err.status === 404) return [];
+    throw err;
+  }
+  const triggers = [];
+  for (const f of Array.isArray(listing) ? listing : []) {
+    if (!/\.ya?ml$/.test(f.name)) continue;
+    const res = await ghRequest(token, `/repos/${repo}/contents/${f.path}?ref=${encodeURIComponent(ref)}`, { accept: 'application/vnd.github.raw+json' }, deps.fetchImpl);
+    const t = store.parsePullRequestTrigger(await res.text());
+    if (t) triggers.push(t);
+  }
+  return triggers;
+}
+
+// Bot PR with no CI: retrigger once per head sha via close/reopen when a
+// PR-triggered workflow's path filter covers the changed files.
+async function handleMissingCi({ token, repo, detail, key, state, dryRun, triggerCache }, deps) {
+  const sha = detail.head?.sha;
+  const runs = await ghJson(token, `/repos/${repo}/actions/runs?head_sha=${sha}&per_page=1`, {}, deps.fetchImpl);
+  if ((runs?.total_count || 0) > 0) return null;
+  const baseRef = detail.base?.ref;
+  if (!triggerCache.has(repo)) triggerCache.set(repo, await loadPrTriggers(token, repo, baseRef, deps));
+  const files = (await ghPaginate(token, `/repos/${repo}/pulls/${detail.number}/files?per_page=100`, deps.fetchImpl)).map((f) => f.filename);
+  const covered = store.anyWorkflowCovers(triggerCache.get(repo), files);
+  const decision = store.decideCiRetrigger({ key, state, headSha: sha, covered });
+  const commit = await ghJson(token, `/repos/${repo}/commits/${sha}`, {}, deps.fetchImpl).catch(() => null);
+  const info = {
+    key, url: detail.html_url, sha,
+    openedBy: detail.user?.login,
+    headCommitter: commit?.committer?.login || commit?.commit?.committer?.name,
+  };
+  if (decision.action === 'retrigger' && !dryRun) {
+    for (const s of ['closed', 'open']) {
+      await ghJson(token, `/repos/${repo}/pulls/${detail.number}`, { method: 'PATCH', body: { state: s } }, deps.fetchImpl);
+    }
+  }
+  console.log(`${key}: no CI runs on ${sha.slice(0, 7)} (opened by ${info.openedBy}, head by ${info.headCommitter}) — ${decision.action}${dryRun && decision.action === 'retrigger' ? ' (dry run)' : ''}.`);
+  return { ...info, action: decision.action };
+}
+
 async function getPrDiff(token, repo, number, deps) {
   const res = await ghRequest(token, `/repos/${repo}/pulls/${number}`, { accept: 'application/vnd.github.diff' }, deps.fetchImpl);
   return res.text();
@@ -243,6 +290,44 @@ function appendOutput(env, key, value) {
   fs.appendFileSync(env.GITHUB_OUTPUT, `${key}=${value}\n`);
 }
 
+// ------------------------------------------------------- stale PR nudge
+
+async function nudgeStalePrs(pool, { dryRun, now }, deps) {
+  const byRef = new Map(pool.map((e) => [e.pr, e]));
+  const stale = nudge.selectStalePrs(pool.map((e) => e.pr), now);
+  const done = [];
+  for (const pr of stale) {
+    if (done.length >= nudge.MAX_NUDGES) break;
+    const { repo, token } = byRef.get(pr);
+    const key = store.prKey(repo, pr.number);
+    try {
+      const comments = await ghPaginate(token, `/repos/${repo}/issues/${pr.number}/comments?per_page=100`, deps.fetchImpl);
+      if (nudge.hasNudgeAsLatest(comments)) continue;
+      const detail = await getPrDetail(token, repo, pr.number, deps);
+      const sha = detail.head?.sha;
+      const inputs = sha ? await fetchCiInputs(token, repo, sha, deps) : {};
+      const ci = {
+        green: sha ? store.isCiGreen(inputs).green : false,
+        none: sha ? store.hasNoCi(inputs) : true,
+        failing: sha ? store.classifyCiFailures(inputs).failing : [],
+      };
+      const [owner, name] = repo.split('/');
+      const gql = await ghJson(token, '/graphql', {
+        method: 'POST',
+        body: { query: nudge.THREADS_QUERY, variables: { owner, name, number: pr.number } },
+      }, deps.fetchImpl);
+      const threads = nudge.summarizeThreads(gql?.data?.repository?.pullRequest?.reviewThreads?.nodes);
+      const body = nudge.buildNudgeComment({ number: pr.number, threads, ci, mergeable: !store.isConflicting(detail) });
+      if (!dryRun) await postComment(token, repo, pr.number, body, deps);
+      done.push({ key, url: pr.html_url, posted: !dryRun });
+      console.log(`${key}: stale PR nudge${dryRun ? ' (dry run, not posted)' : ' posted'}.`);
+    } catch (err) {
+      console.warn(`::warning::${key}: stale nudge failed: ${err.message}`);
+    }
+  }
+  return done;
+}
+
 // ------------------------------------------------------------------ plan
 
 async function plan(env = process.env, deps = {}) {
@@ -265,11 +350,16 @@ async function plan(env = process.env, deps = {}) {
     dependabot: [],
     rebases: [],
     ciFailures: [],
+    ciRetriggers: [],
     reviews: [],
+    nudges: [],
   };
   const dispatchedKeys = [];
   const ciDispatched = [];
   const actionMutations = [];
+  const stalePool = [];
+  const triggerCache = new Map();
+  const ciRetriggerMarks = [];
 
   for (const { repo, installationId, defaultBranch } of repos) {
     let pulls;
@@ -282,6 +372,7 @@ async function plan(env = process.env, deps = {}) {
       continue;
     }
     planOut.crawledRepos.push(repo);
+    for (const p of pulls) stalePool.push({ repo, token, pr: p });
     const dependabotPrs = pulls.filter(store.isDependabotPr);
     const alerts = dependabotPrs.length > 0 ? await listOpenAlerts(token, repo, d) : [];
 
@@ -295,6 +386,14 @@ async function plan(env = process.env, deps = {}) {
             // Not conflicting: safety net for a head that has stayed red.
             const sha = detail.head?.sha;
             const inputs = sha ? await fetchCiInputs(token, repo, sha, d) : null;
+            if (inputs && inputs.checkRuns.length === 0) {
+              const missing = await handleMissingCi({ token, repo, detail, key, state, dryRun, triggerCache }, d);
+              if (missing) {
+                planOut.ciRetriggers.push(missing);
+                if (missing.action === 'retrigger' && !dryRun) ciRetriggerMarks.push({ key, sha });
+                continue;
+              }
+            }
             if (!inputs || store.classifyCiFailures(inputs).failing.length === 0) continue;
             const failing = store.classifyCiFailures(inputs).failing;
             // Same safeguard as the worker's skip_preexisting: ignore failures that also fail on the base.
@@ -360,10 +459,11 @@ async function plan(env = process.env, deps = {}) {
             needsReview: store.needsReview(state.dependabot[key], diffHash),
           };
           planOut.dependabot.push(candidate);
-          const maint = await maintainDependabotPr({ token, repo, detail, key, state, dryRun, now }, d);
+          const maint = await maintainDependabotPr({ token, repo, detail, key, state, dryRun, now, triggerCache }, d);
           actionMutations.push(...maint.mutations);
           if (maint.rebase) planOut.rebases.push(maint.rebase);
           if (maint.ciFix) planOut.ciFailures.push(maint.ciFix);
+          if (maint.ciRetrigger) planOut.ciRetriggers.push(maint.ciRetrigger);
           console.log(`${key}: dependabot ${candidate.classification} update (${parsed.package}) — ${candidate.needsReview ? 'needs review' : 'verdict cached'}.`);
         }
       } catch (err) {
@@ -371,6 +471,8 @@ async function plan(env = process.env, deps = {}) {
       }
     }
   }
+
+  planOut.nudges = await nudgeStalePrs(stalePool, { dryRun, now }, d);
 
   const needing = planOut.dependabot.filter((c) => c.needsReview);
   planOut.reviews = needing.slice(0, maxReviews).map(({ key, repo, number, slug, installationId, title }) => ({
@@ -380,11 +482,12 @@ async function plan(env = process.env, deps = {}) {
     console.log(`${needing.length - planOut.reviews.length} review(s) deferred to a later run (MAX_REVIEWS=${maxReviews}).`);
   }
 
-  if (dispatchedKeys.length > 0 || ciDispatched.length > 0 || actionMutations.length > 0) {
+  if (dispatchedKeys.length > 0 || ciDispatched.length > 0 || ciRetriggerMarks.length > 0 || actionMutations.length > 0) {
     await (deps.updateState || updateState)((current) => {
       let next = current;
       for (const key of dispatchedKeys) next = store.markConflictDispatched(next, key, now);
       for (const c of ciDispatched) next = store.markBotCiDispatched(next, c.key, c.sha, now);
+      for (const c of ciRetriggerMarks) next = store.markCiRetriggered(next, c.key, c.sha, now);
       for (const m of actionMutations) next = m(next);
       return { state: next };
     });
@@ -498,8 +601,9 @@ async function addLabel(token, repo, number, name, deps) {
   await ghJson(token, `/repos/${repo}/issues/${number}/labels`, { method: 'POST', body: { labels: [name] } }, deps.fetchImpl);
 }
 
-async function postComment(token, repo, number, body, deps) {
-  await ghJson(token, `/repos/${repo}/issues/${number}/comments`, { method: 'POST', body: { body } }, deps.fetchImpl);
+// `raw` skips the attribution header (needed for bot commands like `@dependabot rebase`).
+async function postComment(token, repo, number, body, deps, { raw = false } = {}) {
+  await ghJson(token, `/repos/${repo}/issues/${number}/comments`, { method: 'POST', body: { body: raw ? body : withHeader(body) } }, deps.fetchImpl);
 }
 
 async function pickMergeMethod(token, repo, cache, deps) {
@@ -536,8 +640,8 @@ async function fetchCi(token, repo, sha, deps) {
  * failure on the head. Returns the actions taken plus state mutations; the
  * caller persists them. Rerunnable/infra failures are left alone.
  */
-async function maintainDependabotPr({ token, repo, detail, key, state, dryRun, now }, deps) {
-  const out = { rebase: null, ciFix: null, mutations: [] };
+async function maintainDependabotPr({ token, repo, detail, key, state, dryRun, now, triggerCache = new Map() }, deps) {
+  const out = { rebase: null, ciFix: null, ciRetrigger: null, mutations: [] };
   const action = state.depActions?.[key] || {};
   if (store.needsRebase(detail)) {
     const decision = store.shouldRequestRebase({ action, now });
@@ -546,7 +650,7 @@ async function maintainDependabotPr({ token, repo, detail, key, state, dryRun, n
       return out;
     }
     if (!dryRun) {
-      await postComment(token, repo, detail.number, store.REBASE_COMMENT, deps);
+      await postComment(token, repo, detail.number, store.REBASE_COMMENT, deps, { raw: true });
       out.mutations.push((s) => store.markRebaseRequested(s, key, now));
     }
     out.rebase = { key, url: detail.html_url, requested: !dryRun, reason: detail.mergeable_state || 'conflicting' };
@@ -557,6 +661,14 @@ async function maintainDependabotPr({ token, repo, detail, key, state, dryRun, n
 
   const sha = detail.head?.sha;
   const inputs = await fetchCiInputs(token, repo, sha, deps);
+  if (store.hasNoCi(inputs)) {
+    const missing = await handleMissingCi({ token, repo, detail, key, state, dryRun, triggerCache }, deps);
+    if (missing) {
+      out.ciRetrigger = missing;
+      if (missing.action === 'retrigger' && !dryRun) out.mutations.push((s) => store.markCiRetriggered(s, key, sha, now));
+      return out;
+    }
+  }
   const { failing, rerunnable } = store.classifyCiFailures(inputs);
   if (failing.length === 0) {
     if (rerunnable.length > 0) console.log(`${key}: only rerunnable/infra failures (${rerunnable.join(', ')}); not dispatching.`);
@@ -595,6 +707,9 @@ async function act(env = process.env, deps = {}) {
     conflicts: planOut.conflicts.filter((c) => c.dispatched),
     rebases: (planOut.rebases || []).filter((r) => r.requested),
     ciFixes: (planOut.ciFailures || []).filter((c) => c.dispatched),
+    ciRetriggered: (planOut.ciRetriggers || []).filter((c) => c.action === 'retrigger' && !planOut.dryRun),
+    ciNeverStarted: (planOut.ciRetriggers || []).filter((c) => c.action === 'never-started'),
+    noCiExpected: (planOut.ciRetriggers || []).filter((c) => c.action === 'no-ci-expected'),
   };
   const mutations = [];
   const mergeMethods = new Map();
@@ -804,6 +919,7 @@ module.exports = {
   dispatchBotCiFailure,
   buildReviewPrompt,
   plan,
+  nudgeStalePrs,
   reviewPrompt,
   recordVerdict,
   loadVerdicts,

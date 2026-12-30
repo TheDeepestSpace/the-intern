@@ -1,0 +1,42 @@
+name: the-intern review gate
+
+# Makes the `the-intern review` check exist on every PR head so it can be a
+# required check on main without hanging (see README "Auto-reviewer"):
+# non-bot PRs get a neutral "skipped" result; bot PRs are reviewed by the
+# reviewer agent (fired when a bot session finishes, on ready_for_review, or
+# when someone other than the bot pushes). pull_request_target so the App
+# secrets are available; it runs the default branch's code and never checks
+# out or executes anything from the PR.
+on:
+  pull_request_target:
+    types: [opened, reopened, synchronize, ready_for_review]
+
+permissions:
+  contents: read
+  checks: write   # GITHUB_TOKEN fallback when the App token cannot be minted (Dependabot, forks)
+
+concurrency:
+  group: pr-review-gate-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout default branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install script dependencies
+        run: npm ci --omit=dev --include=prod --no-audit --no-fund
+
+      - name: Skip or request review
+        run: node scripts/pr-review-gate.js
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          APP_ID: ${{ secrets.APP_ID }}
+          APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
+          DISPATCH_REF: ${{ github.event.repository.default_branch }}
+          WORKFLOW_FILE: dispatcher.yml

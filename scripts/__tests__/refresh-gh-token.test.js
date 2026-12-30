@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { MockAgent, setGlobalDispatcher, getGlobalDispatcher } from 'undici';
-import { mintToken, applyToken, runLoop } from '../refresh-gh-token.js';
+import { mintToken, applyToken, verifyToken, refreshOnce, runLoop } from '../refresh-gh-token.js';
 
 // A throwaway RSA key generated fresh per test run; only used to exercise the
 // signing code path, never a real credential.
@@ -135,23 +135,25 @@ describe('runLoop', () => {
       .times(2);
 
     const calls = [];
-    const exec = (cmd, args, opts) => calls.push({ cmd, args, opts });
+    const exec = (cmd, args, opts) => { calls.push({ cmd, args, opts }); return 'true'; };
 
     await runLoop({
       intervalMs: 0,
+      retryDelayMs: 0,
       maxIterations: 2,
       env: { APP_ID: '123', APP_PRIVATE_KEY: TEST_PRIVATE_KEY_PEM, TARGET_REPO: 'acme/widgets', ACCESS: '[{"repo":"acme/widgets","scope":"read/write"}]' },
       exec,
     });
 
-    expect(calls).toHaveLength(2);
-    expect(calls.every((call) => call.opts.env.REFRESHED_GH_TOKEN === 'ghs_loop')).toBe(true);
+    // apply + verify per iteration
+    expect(calls).toHaveLength(4);
+    expect(calls.filter((call) => call.opts.env.REFRESHED_GH_TOKEN === 'ghs_loop')).toHaveLength(2);
   });
 
   it('logs a warning and keeps going when a single iteration fails', async () => {
     const errors = [];
-    const originalError = console.error;
-    console.error = (msg) => errors.push(msg);
+    const originalError = console.log;
+    console.log = (msg) => errors.push(msg);
     const calls = [];
     const exec = (cmd, args, opts) => calls.push({ cmd, args, opts });
 
@@ -159,14 +161,50 @@ describe('runLoop', () => {
       await runLoop({
         intervalMs: 0,
         maxIterations: 1,
+        retryDelayMs: 0,
         env: {}, // missing APP_ID/APP_PRIVATE_KEY
         exec,
       });
     } finally {
-      console.error = originalError;
+      console.log = originalError;
     }
 
     expect(calls).toHaveLength(0);
-    expect(errors.some((msg) => msg.includes('::warning::Background token refresh failed'))).toBe(true);
+    expect(errors.some((msg) => msg.includes('::warning::Background token refresh attempt'))).toBe(true);
+  });
+});
+
+describe('verifyToken / refreshOnce', () => {
+  it('throws when push permission is not true', () => {
+    const exec = () => 'false\n';
+    expect(() => verifyToken({ env: { TARGET_REPO: 'acme/widgets' }, exec })).toThrow(/permissions.push=false/);
+  });
+
+  it('retries until verification passes', async () => {
+    const agent = new MockAgent();
+    agent.disableNetConnect();
+    const original = getGlobalDispatcher();
+    setGlobalDispatcher(agent);
+    const client = agent.get('https://api.github.com');
+    client.intercept({ method: 'GET', path: '/repos/acme/widgets/installation' }).reply(200, { id: 555 }).times(2);
+    client.intercept({ method: 'POST', path: '/app/installations/555/access_tokens' }).reply(201, { token: 'ghs_x' }).times(2);
+    let verifies = 0;
+    const exec = (cmd, args) => (args[2].includes('gh api') ? (++verifies === 1 ? 'false' : 'true') : undefined);
+    const logs = [];
+    const origLog = console.log;
+    console.log = (m) => logs.push(m);
+    try {
+      const ok = await refreshOnce({
+        env: { APP_ID: '123', APP_PRIVATE_KEY: TEST_PRIVATE_KEY_PEM, TARGET_REPO: 'acme/widgets', ACCESS: '[{"repo":"acme/widgets","scope":"read/write"}]' },
+        exec,
+        retryDelayMs: 0,
+      });
+      expect(ok).toBe(true);
+    } finally {
+      console.log = origLog;
+      setGlobalDispatcher(original);
+    }
+    expect(verifies).toBe(2);
+    expect(logs.some((m) => m.includes('::warning::') && m.includes('attempt 1/3'))).toBe(true);
   });
 });

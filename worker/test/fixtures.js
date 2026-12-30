@@ -1,4 +1,9 @@
 import { vi } from 'vitest';
+import { createHmac } from 'node:crypto';
+
+export const TEST_WEBHOOK_SECRET = 'test-webhook-secret';
+export const TEST_TG_SECRET = 'test-tg-secret';
+export const TEST_TG_USER_ID = '555';
 
 // Test-only RSA key pair, unrelated to any real GitHub App. Used to exercise
 // the JWT-minting path (mintAppJwt / getInstallationToken) against mocked fetch.
@@ -39,6 +44,8 @@ export function baseGithubEnv(overrides = {}) {
     AGENT_INFRA_OWNER: 'TheDeepestSpace',
     AGENT_INFRA_REPO: 'the-intern',
     CI_FAILURE_DEDUP: createFakeKvNamespace(),
+    WEBHOOK_SECRET: TEST_WEBHOOK_SECRET,
+    ALLOWED_USERS: 'alice, TheDeepestSpace, the-intern-bot[bot], someone-else, coderabbitai[bot]',
     ...overrides,
   };
 }
@@ -78,25 +85,30 @@ export function baseTelegramEnv(overrides = {}) {
     AGENT_INFRA_INSTALLATION_ID: '999',
     AGENT_INFRA_OWNER: 'TheDeepestSpace',
     AGENT_INFRA_REPO: 'the-intern',
+    TG_WEBHOOK_SECRET: TEST_TG_SECRET,
+    ALLOWED_TG_USER_ID: TEST_TG_USER_ID,
     ...overrides,
   };
 }
 
 export function githubRequest({ eventType = 'issue_comment', body, headers = {} } = {}) {
+  const raw = JSON.stringify(body);
+  const signature = 'sha256=' + createHmac('sha256', TEST_WEBHOOK_SECRET).update(raw).digest('hex');
   return new Request('https://example.com/webhook', {
     method: 'POST',
     headers: {
       'X-GitHub-Event': eventType,
+      'X-Hub-Signature-256': signature,
       ...headers,
     },
-    body: JSON.stringify(body),
+    body: raw,
   });
 }
 
 export function telegramRequest({ update, headers = {} } = {}) {
   return new Request('https://example.com/telegram', {
     method: 'POST',
-    headers: { ...headers },
+    headers: { 'X-Telegram-Bot-Api-Secret-Token': TEST_TG_SECRET, ...headers },
     body: JSON.stringify(update),
   });
 }

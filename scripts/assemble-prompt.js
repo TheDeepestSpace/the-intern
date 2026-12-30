@@ -115,9 +115,13 @@ function assemble(env = process.env) {
   }
   prompt += dispatchBlock(agent);
   prompt += actionsBlock(agent, env);
-  if (style.trim()) prompt += `${style}\n\n`;
+  // Reviewers are read-only and report through the harness: the shared style
+  // (open PRs, request reviews, post comments) and the author's prior-run
+  // summary would only pull them off the task.
+  const isReviewer = /^reviewer(_|$)/.test(agent.agent || '');
+  if (style.trim() && !isReviewer) prompt += `${style}\n\n`;
   prompt += specageBlock(agent);
-  if (prior.trim()) prompt += `Previous work summary on this issue/PR:\n${prior}\n\n`;
+  if (prior.trim() && !isReviewer) prompt += `Previous work summary on this issue/PR:\n${prior}\n\n`;
   let body = request;
   if (agent.dispatch?.prompt_source) {
     body = readOr(env.PROMPT_FILE_TEXT);

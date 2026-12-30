@@ -34,6 +34,31 @@ async function dispatchedClientPayload(fetchSpy) {
   return dispatchedRequestBody(fetchSpy).client_payload;
 }
 
+describe('handleTelegram auth gates fail closed', () => {
+  for (const name of ['TG_WEBHOOK_SECRET', 'ALLOWED_TG_USER_ID']) {
+    for (const [label, value] of [['unset', undefined], ['empty', ''], ['whitespace-only', '   ']]) {
+      it(`returns 500 and dispatches nothing when ${name} is ${label}`, async () => {
+        const fetchSpy = vi.spyOn(globalThis, 'fetch');
+        const res = await worker.fetch(
+          telegramRequest({ update: { message: baseMessage() } }),
+          baseTelegramEnv({ [name]: value })
+        );
+        expect(res.status).toBe(500);
+        expect(await res.text()).toBe(`misconfigured: ${name} not set`);
+        expect(fetchSpy).not.toHaveBeenCalled();
+      });
+    }
+  }
+
+  it('rejects a request with no secret header', async () => {
+    const res = await worker.fetch(
+      new Request('https://example.com/telegram', { method: 'POST', body: JSON.stringify({ message: baseMessage() }) }),
+      baseTelegramEnv()
+    );
+    expect(res.status).toBe(401);
+  });
+});
+
 describe('handleTelegram gating', () => {
   it('returns ok without dispatching when there is no message', async () => {
     const fetchSpy = vi.spyOn(globalThis, 'fetch');
@@ -96,6 +121,17 @@ describe('handleTelegram gating', () => {
     );
     expect(res.status).toBe(200);
     expect(await res.text()).toBe('ignored: unauthorized chat_id');
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it('fails closed when ALLOWED_TG_CHAT_ID is set but blank', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch');
+    const res = await worker.fetch(
+      telegramRequest({ update: { message: baseMessage({ chat: { id: 1 } }) } }),
+      baseTelegramEnv({ ALLOWED_TG_CHAT_ID: '  ' })
+    );
+    expect(res.status).toBe(500);
+    expect(await res.text()).toBe('misconfigured: ALLOWED_TG_CHAT_ID not set');
     expect(fetchSpy).not.toHaveBeenCalled();
   });
 

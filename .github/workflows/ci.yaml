@@ -6,6 +6,9 @@ on:
     paths:
       - 'worker/**'
       - 'scripts/**'
+      - '.github/workflows/**'
+      - 'Dockerfile'
+      - 'the-intern/**'
       - 'agentic.yaml'
       - 'package.json'
       - 'package-lock.json'
@@ -13,6 +16,9 @@ on:
     paths:
       - 'worker/**'
       - 'scripts/**'
+      - '.github/workflows/**'
+      - 'Dockerfile'
+      - 'the-intern/**'
       - 'agentic.yaml'
       - 'package.json'
       - 'package-lock.json'
@@ -35,7 +41,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
 
@@ -64,7 +70,7 @@ jobs:
           persist-credentials: false
 
       - name: Set up Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
 
@@ -82,18 +88,104 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24.15.0
 
       - name: Install dependencies
         run: npm install
 
-      - name: Validate agentic.yaml
-        run: node scripts/validate-agentic.js
+      # Validates agentic.yaml, then fails on any stale / hand-edited
+      # generated schedule workflow or any schedule workflow that isn't
+      # generated (fix: npm run generate).
+      - name: Validate agentic.yaml and generated schedule workflows
+        run: npm run generate:check
 
       - name: Run tests
         run: npm test
+
+  # Real-container isolation check (issue #421): inside the same container
+  # image the agent jobs use, run scripts/setup-agent-isolation.sh (which
+  # already fails closed on sudo / writable trusted copy / writable runner
+  # command files) and then probe adversarially as the agent user. This is the
+  # closest CI can get to the production runner layout: a container job with
+  # the workspace and runner command files bind-mounted from the host runner.
+  agent-isolation-check:
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    container:
+      image: ghcr.io/thedeepestspace/the-intern-dev:latest
+      options: --user root
+    env:
+      AGENT_USER: agent
+      TRUSTED_DIR: /opt/the-intern/trusted
+      RUN_DIR: /opt/the-intern/run
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run isolation setup (fails closed on its own checks)
+        run: bash scripts/setup-agent-isolation.sh
+
+      - name: Adversarial probes as the agent user
+        run: |
+          set -e
+          expect_fail() {
+            if su "$AGENT_USER" -s /bin/bash -c "$1" >/dev/null 2>&1; then
+              echo "::error::agent user unexpectedly succeeded: $1"
+              exit 1
+            fi
+          }
+          expect_fail 'sudo -n true'
+          expect_fail "echo pwned >> '$TRUSTED_DIR/scripts/mint-installation-token.js'"
+          expect_fail "mv '$TRUSTED_DIR/scripts' '$TRUSTED_DIR/scripts.bak'"
+          expect_fail "touch '$RUN_DIR/planted'"
+          expect_fail "mv '$GITHUB_WORKSPACE/scripts' '$GITHUB_WORKSPACE/scripts.bak'"
+          expect_fail "echo 'PWNED=1' >> '$GITHUB_ENV'"
+          expect_fail "echo '/pwned' >> '$GITHUB_PATH'"
+          # Sticky /tmp: the agent user cannot replace a root-created file.
+          touch /tmp/isolation-root-file
+          expect_fail 'mv /tmp/isolation-root-file /tmp/isolation-renamed'
+          expect_fail 'rm /tmp/isolation-root-file'
+          [ -f /tmp/isolation-root-file ] || { echo "::error::root file vanished from /tmp"; exit 1; }
+          # Positive control: the agent user can still do its own work.
+          su "$AGENT_USER" -s /bin/bash -c 'touch "$HOME/ok" && mkdir -p /tmp/agent-work && echo data > /tmp/agent-work/f'
+          # And the trusted copy is actually complete enough to run from.
+          node "$TRUSTED_DIR/scripts/install-gh-wrapper.js" "$RUN_DIR/gh" >/dev/null
+          AGENT_USER="$AGENT_USER" bash "$TRUSTED_DIR/scripts/kill-agent-processes.sh"
+          echo "isolation checks passed"
+
+  # The self-contained coordinator binary (issue #377). Stdlib-only Go module
+  # (no go.sum), so the setup-go dependency cache is disabled.
+  the-intern-test:
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: the-intern
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: '1.23'
+          cache: false
+
+      - name: gofmt
+        run: test -z "$(gofmt -l .)"
+
+      - name: Build
+        run: go build ./...
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Test
+        run: go test ./...
 
   scripts-audit:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
@@ -105,7 +197,7 @@ jobs:
           persist-credentials: false
 
       - name: Set up Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24.15.0
 
