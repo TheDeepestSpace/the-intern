@@ -5,7 +5,7 @@
 const path = require('path');
 const { execFileSync } = require('child_process');
 const { readEntries, updateEntries } = require('./manage-pending-retries');
-const { findDue, markFired, removeExhausted } = require('./pending-retries-store');
+const { findDue, markFired, removeExhausted, rebuildDispatch } = require('./pending-retries-store');
 
 const { jobSettings } = require('./lib/job-settings');
 
@@ -81,20 +81,23 @@ function notifyAdmin(text) {
 // single poll tick's writes don't race each other over separate updateEntries
 // calls sharing one fetched `entries` snapshot.
 async function processEntry(entry, token, { owner, repo }, deps) {
-  const { fireDispatch: fireDispatchFn, describeEntry: describeEntryFn } = deps;
+  const { fireDispatch: fireDispatchFn, describeEntry: describeEntryFn, ref } = deps;
   const label = describeEntryFn(entry);
 
   let res;
   let dispatchError = null;
   try {
-    res = await fireDispatchFn(entry.dispatch, token, { owner, repo });
+    // Never replay the stored payload as found: rebuild it from the
+    // allowlist (workflow, event type, inputs) and pin the ref.
+    const dispatch = rebuildDispatch(entry, { ref });
+    res = await fireDispatchFn(dispatch, token, { owner, repo });
   } catch (err) {
     dispatchError = err;
   }
 
-  // An unsupported dispatch type can never succeed on any retry — it's a
-  // malformed entry, not a transient delivery failure.
-  if (dispatchError && /^Unknown dispatch type/.test(dispatchError.message)) {
+  // An unsupported or rejected dispatch can never succeed on any retry —
+  // it's a malformed entry, not a transient delivery failure.
+  if (dispatchError && (dispatchError.invalidDispatch || /^Unknown dispatch type/.test(dispatchError.message))) {
     console.error(`Failed to re-fire ${label}: ${dispatchError.message}`);
     return { label, outcome: 'invalid', error: dispatchError };
   }
@@ -173,12 +176,18 @@ async function main(deps = {}) {
       continue;
     }
 
-    const result = await processEntry(entry, token, { owner, repo }, { fireDispatch: fireDispatchFn, describeEntry: describeEntryFn });
+    const result = await processEntry(entry, token, { owner, repo }, {
+      fireDispatch: fireDispatchFn,
+      describeEntry: describeEntryFn,
+      // Re-fires always run the default branch's workflow, whatever ref the
+      // entry recorded.
+      ref: env.RETRY_DISPATCH_REF || 'main',
+    });
 
     if (result.outcome === 'invalid') {
       await updateEntriesFn((current) => removeExhausted(current, entry.key));
       notifyAdminFn(
-        `🛑 the-intern-bot: ${result.label} has an unsupported dispatch type and can never be re-fired. Removed from the queue — check pending-retries.json.`
+        `🛑 the-intern-bot: ${result.label} has an unsupported dispatch type or payload (${result.error.message}) and can never be re-fired. Removed from the queue — check pending-retries.json.`
       );
       continue;
     }

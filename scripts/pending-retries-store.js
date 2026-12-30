@@ -94,8 +94,91 @@ function removeExhausted(entries, key) {
   return { entries: entries.filter((e) => e.key !== key), entry: entries[idx] };
 }
 
+// ---------------------------------------------------------------- re-fire
+// What the poller may re-fire. pending-retries.json is stored data: the
+// poller never replays an entry's `dispatch` as found. It rebuilds the
+// request from this allowlist instead, so a stored entry cannot choose
+// another workflow, another ref, or extra inputs.
+const RETRY_WORKFLOWS = {
+  'dispatcher.yml': ['agent', 'parameters', 'target_repo', 'pr_number', 'comment_body', 'installation_id', 'dispatch'],
+};
+const RETRY_EVENT_TYPES = new Set([
+  'issue_comment', 'pull_request_review', 'pull_request_review_comment',
+  'ci_failure', 'coderabbit_review', 'merge_conflict', // dispatcher.yml
+  'telegram_message', // telegram-session.yml
+  'agent_commit', // specage.yml
+]);
+const MAX_INPUTS_CHARS = 65535; // GitHub's own workflow_dispatch limit
+const MAX_CLIENT_PAYLOAD_CHARS = 65535;
+
+class InvalidDispatchError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = 'InvalidDispatchError';
+    this.invalidDispatch = true;
+  }
+}
+
+function isPlainObject(v) {
+  return !!v && typeof v === 'object' && !Array.isArray(v);
+}
+
+// Returns a new dispatch object built only from allowlisted parts of
+// `entry.dispatch`; throws InvalidDispatchError for anything else. `ref` is
+// the branch every workflow_dispatch re-fire runs on (the stored ref is
+// ignored).
+function rebuildDispatch(entry, { ref = 'main' } = {}) {
+  const stored = entry && entry.dispatch;
+  if (!isPlainObject(stored)) throw new InvalidDispatchError('Unknown dispatch type: (none)');
+
+  if (stored.type === 'workflow_dispatch') {
+    const allowedInputs = Object.prototype.hasOwnProperty.call(RETRY_WORKFLOWS, stored.workflow) ? RETRY_WORKFLOWS[stored.workflow] : null;
+    if (!allowedInputs) throw new InvalidDispatchError(`Rejected dispatch: workflow "${String(stored.workflow).slice(0, 80)}" is not re-fireable`);
+    if (!/^[A-Za-z0-9._/-]{1,200}$/.test(ref)) throw new InvalidDispatchError('Rejected dispatch: invalid re-fire ref');
+    if (stored.inputs !== undefined && !isPlainObject(stored.inputs)) throw new InvalidDispatchError('Rejected dispatch: inputs must be an object');
+    const inputs = {};
+    for (const name of allowedInputs) {
+      const value = (stored.inputs || {})[name];
+      if (value === undefined || value === null) continue;
+      if (!['string', 'number', 'boolean'].includes(typeof value)) throw new InvalidDispatchError(`Rejected dispatch: input "${name}" is not a scalar`);
+      inputs[name] = String(value);
+    }
+    if (JSON.stringify(inputs).length > MAX_INPUTS_CHARS) throw new InvalidDispatchError('Rejected dispatch: inputs are too large');
+    return { type: 'workflow_dispatch', workflow: stored.workflow, ref, inputs };
+  }
+
+  if (stored.type === 'repository_dispatch') {
+    if (typeof stored.eventType !== 'string' || !RETRY_EVENT_TYPES.has(stored.eventType)) {
+      throw new InvalidDispatchError(`Rejected dispatch: event type "${String(stored.eventType).slice(0, 80)}" is not re-fireable`);
+    }
+    const clientPayload = stored.clientPayload === undefined ? {} : stored.clientPayload;
+    if (!isPlainObject(clientPayload)) throw new InvalidDispatchError('Rejected dispatch: client payload must be an object');
+    // Round-trip through JSON: only plain data survives, as a fresh object.
+    const serialized = JSON.stringify(clientPayload);
+    if (serialized.length > MAX_CLIENT_PAYLOAD_CHARS) throw new InvalidDispatchError('Rejected dispatch: client payload is too large');
+    const rebuilt = JSON.parse(serialized);
+    // A Telegram retry is keyed by chat: it may only go back to that chat.
+    const isTelegram = stored.eventType === 'telegram_message';
+    const telegramKeyed = entry.source === 'telegram' || /^telegram:/.test(String(entry.key || ''));
+    if (isTelegram !== telegramKeyed) throw new InvalidDispatchError('Rejected dispatch: event type does not match the entry source');
+    if (isTelegram) {
+      const chat = String(rebuilt.chat_id ?? '');
+      if (!chat || `telegram:${chat}` !== entry.key || (entry.chatId && String(entry.chatId) !== chat)) {
+        throw new InvalidDispatchError('Rejected dispatch: chat does not match the entry key');
+      }
+    }
+    return { type: 'repository_dispatch', eventType: stored.eventType, clientPayload: rebuilt };
+  }
+
+  throw new InvalidDispatchError(`Unknown dispatch type: ${String(stored.type).slice(0, 80)}`);
+}
+
 module.exports = {
   DEFAULT_MAX_RETRIES,
+  RETRY_WORKFLOWS,
+  RETRY_EVENT_TYPES,
+  InvalidDispatchError,
+  rebuildDispatch,
   upsertStall,
   resolveEntry,
   findDue,

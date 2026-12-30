@@ -162,6 +162,23 @@ devcontainer `postStartCommand`) from the root steps that hold
   repos' `.git`, empties its hooks and replaces
   `.git/config` with a minimal root-owned one, so agent-set `core.fsmonitor`,
   filters, credential helpers or hooks never execute as root.
+- Root steps treat every agent-written file as untrusted, including its
+  type (issue #423). `scripts/lib/agent-file.js` is the only way they read
+  one (session result, `review-findings.json`, `agent-actions.jsonl`,
+  transcripts, Codex `auth.json`, `devcontainer.json`): it opens with
+  `O_NOFOLLOW | O_NONBLOCK`, requires a single-link regular file whose opened
+  descriptor resolves to exactly the requested path (no symlinked parent),
+  and caps the size. Shell steps go through `scripts/read-agent-file.js`
+  instead of `cat`/`jq`/`[ -f ]`. Saved summaries and crawl verdicts are
+  passed through token redaction first.
+- A prior run's workspace backup is agent-authored: the restore step runs
+  after the isolation setup and applies the patches as the agent user
+  (`RESTORE_AS_USER`); `manage-workspace-backup.js` refuses to apply them as
+  root, and does its own fetch/clear in a scratch repository.
+- The usage-limit poller never replays a stored dispatch as found: it
+  rebuilds it from an allowlist of workflows, inputs and event types and
+  pins the ref to the default branch (`rebuildDispatch` in
+  `scripts/pending-retries-store.js`).
 - `scripts/kill-agent-processes.sh` SIGKILLs every agent-user process after
   the agent step (and again in an `always()` backstop step), failing the job
   if anything survives; later secret-holding steps are then skipped.

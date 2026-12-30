@@ -150,6 +150,34 @@ jobs:
           expect_fail 'mv /tmp/isolation-root-file /tmp/isolation-renamed'
           expect_fail 'rm /tmp/isolation-root-file'
           [ -f /tmp/isolation-root-file ] || { echo "::error::root file vanished from /tmp"; exit 1; }
+          # Privileged reads of agent-written files: whatever the agent user
+          # plants where a root step expects a file — a symlink to a root-only
+          # file, a FIFO, a directory, a symlinked parent — root must get
+          # nothing back, and must not block.
+          install -m 0600 /dev/null /root/isolation-secret
+          echo "root-only-secret" > /root/isolation-secret
+          su "$AGENT_USER" -s /bin/bash -c '
+            set -e
+            mkdir -p /tmp/agent-plant/real && cd /tmp/agent-plant
+            ln -s /root/isolation-secret symlink
+            ln -s /proc/self/environ environ
+            mkfifo fifo
+            mkdir directory
+            echo data > real/file && ln -s real linked-parent
+            echo "{\"result\":\"ok\"}" > regular.json
+          '
+          READER="$TRUSTED_DIR/scripts/read-agent-file.js"
+          for planted in symlink environ fifo directory linked-parent/file missing; do
+            if OUT="$(timeout 20 node "$READER" "/tmp/agent-plant/$planted" 2>/dev/null)" || [ -n "$OUT" ]; then
+              echo "::error::root read an unsafe agent-planted file: $planted"
+              exit 1
+            fi
+            if timeout 20 node "$READER" --exists "/tmp/agent-plant/$planted"; then
+              echo "::error::root accepted an unsafe agent-planted file as present: $planted"
+              exit 1
+            fi
+          done
+          [ "$(node "$READER" /tmp/agent-plant/regular.json)" = '{"result":"ok"}' ] || { echo "::error::root could not read a regular agent file"; exit 1; }
           # Positive control: the agent user can still do its own work.
           su "$AGENT_USER" -s /bin/bash -c 'touch "$HOME/ok" && mkdir -p /tmp/agent-work && echo data > /tmp/agent-work/f'
           # And the trusted copy is actually complete enough to run from.

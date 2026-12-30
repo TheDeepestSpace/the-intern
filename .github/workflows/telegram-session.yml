@@ -488,9 +488,14 @@ jobs:
           # its absence here means no send happened at all this run. Deliberately
           # not trying to tell "sent something, but not the final answer" apart
           # from "sent nothing" — any prior send is treated as sufficient.
-          if [ ! -f /tmp/telegram-sent ] && [ -n "$CHAT_ID" ]; then
-            IS_ERROR="$(jq -r 'if .is_error then "true" else "false" end' result.json 2>/dev/null || echo true)"
-            RESULT_TEXT="$(jq -r '.result // empty' result.json 2>/dev/null || true)"
+          # result.json and /tmp/telegram-sent are agent-written: root reads
+          # them only through read-agent-file.js, which accepts nothing but a
+          # plain regular file (no symlink, FIFO or device).
+          if ! node "$TRUSTED_DIR/scripts/read-agent-file.js" --exists /tmp/telegram-sent && [ -n "$CHAT_ID" ]; then
+            RESULT_JSON="$(node "$TRUSTED_DIR/scripts/read-agent-file.js" result.json 2>/dev/null || true)"
+            IS_ERROR="$(printf '%s' "$RESULT_JSON" | jq -r 'if .is_error then "true" else "false" end' 2>/dev/null || echo true)"
+            [ -n "$IS_ERROR" ] || IS_ERROR=true
+            RESULT_TEXT="$(printf '%s' "$RESULT_JSON" | jq -r '.result // empty' 2>/dev/null || true)"
             if [ "$IS_ERROR" = "false" ] && [ -n "$RESULT_TEXT" ]; then
               echo "::warning::No Telegram send detected during the session; sending its final answer as a fallback."
               rm -f /tmp/telegram-sent # may be an agent-planted symlink

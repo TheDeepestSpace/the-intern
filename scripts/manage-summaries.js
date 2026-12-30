@@ -4,8 +4,10 @@ const crypto = require('crypto');
 const { execSync } = require('child_process');
 const path = require('path');
 const { resolveDataRepoRemoteUrl, redactUrl, runWithRetryOnNotFound } = require('./data-repo-remote.js');
+const { readAgentFileIfExists } = require('./lib/agent-file.js');
 
 const SUPPORTED_BACKENDS = new Set(['claude', 'codex']);
+const MAX_RESULT_BYTES = 8 * 1024 * 1024;
 
 // Session/conversation data storage (issue #112): the-intern-data is the sole
 // home for session summaries — the-intern's own orphan branches are no longer
@@ -253,8 +255,28 @@ ${resultText || 'N/A'}
   return builtContent;
 }
 
+// The session result sits in the agent-writable checkout and this runs as
+// root: read it only as a plain regular file (lib/agent-file.js). Anything
+// else is saved as an empty result rather than failing the summary.
+function readSessionResult(resultFile) {
+  try {
+    return readAgentFileIfExists(resultFile, { maxBytes: MAX_RESULT_BYTES }) || '';
+  } catch (err) {
+    console.warn(`::warning::Not saving the session result: ${err.message}`);
+    return '';
+  }
+}
+
+// Summaries are fed back into later prompts and stored outside this run, so
+// known credential values and token-shaped strings are masked first.
+function redactSummaryText(text, env = process.env) {
+  return require('./manage-run-log.js').redactSecrets(text || '', env);
+}
+
 async function saveSummary(targetRepo, issueNumber, promptText, resultText, backend) {
   if (!targetRepo || !issueNumber) return;
+  promptText = redactSummaryText(promptText);
+  resultText = redactSummaryText(resultText);
   if (!/^[1-9]\d*$/.test(String(issueNumber))) {
     console.error(`Refusing to save summary: invalid issue number "${issueNumber}"`);
     process.exitCode = 1;
@@ -302,12 +324,7 @@ if (require.main === module) {
       // runs, regardless of any stdout/stderr redirect the script itself does.
       const promptFile = process.env.CLEAN_PROMPT_FILE;
       const promptText = promptFile && fs.existsSync(promptFile) ? fs.readFileSync(promptFile, 'utf8') : '';
-      const resultFile = process.env.RESULT_FILE;
-      let resultText = '';
-      if (resultFile && fs.existsSync(resultFile)) {
-        resultText = fs.readFileSync(resultFile, 'utf8');
-      }
-      await saveSummary(targetRepo, issueNumber, promptText, resultText, process.env.BACKEND);
+      await saveSummary(targetRepo, issueNumber, promptText, readSessionResult(process.env.RESULT_FILE), process.env.BACKEND);
     }
   })().catch(err => {
     console.error(err);
@@ -315,4 +332,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { fetchBackend, fetchSummary, fetchLatestSummary, resolveBackend, saveSummary };
+module.exports = { fetchBackend, fetchSummary, fetchLatestSummary, resolveBackend, saveSummary, readSessionResult, redactSummaryText };
