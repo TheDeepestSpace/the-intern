@@ -419,10 +419,11 @@ jobs:
         if: needs.detect-image.outputs.workspace_repo != '' && needs.detect-image.outputs.backend == 'codex'
         run: |
           exec >> "$LOG_FILE" 2>&1
-          node "$TRUSTED_DIR/scripts/rotate-codex-auth.js" restore || echo "::warning::Codex auth.json restore failed; codex exec will fail without valid credentials"
-          if [ -d "$CODEX_HOME" ]; then
-            chown -R "$AGENT_USER:$AGENT_USER" "$CODEX_HOME" || echo "::warning::Failed to chown Codex home to the agent user; codex exec will fail to read/write it"
-          fi
+          # Written as the agent user (secret over stdin): the agent owns its
+          # home, so a root write could follow a planted symlink.
+          printf '%s' "$CODEX_AUTH_JSON" | env -i PATH="$PATH" CODEX_HOME="$CODEX_HOME" TRUSTED_DIR="$TRUSTED_DIR" \
+            su "$AGENT_USER" -s /bin/bash -c 'CODEX_AUTH_JSON="$(cat)" node "$TRUSTED_DIR/scripts/rotate-codex-auth.js" restore' \
+            || echo "::warning::Codex auth.json restore failed; codex exec will fail without valid credentials"
         env:
           CODEX_AUTH_JSON: ${{ secrets.CODEX_AUTH_JSON }}
 
@@ -644,7 +645,7 @@ jobs:
           # agent process (re-exporting env vars mid-step doesn't propagate to
           # an already-spawned process or its children).
           if command -v gh >/dev/null 2>&1; then
-            INIT_TOKEN="$GH_TOKEN" env -u GH_TOKEN -u GITHUB_TOKEN su "$AGENT_USER" -c 'echo "$INIT_TOKEN" | gh auth login --with-token && gh auth setup-git'
+            printf '%s\n' "$GH_TOKEN" | env -i PATH="$PATH" su "$AGENT_USER" -c 'gh auth login --with-token && gh auth setup-git'
           fi
 
           # Re-mints a token and rewrites that credential store every ~30min
@@ -692,6 +693,7 @@ jobs:
       # mid-way, no agent-user process may survive into the secret-holding
       # steps below (issue #421). Fails the job if something survives SIGKILL.
       - name: Terminate surviving agent-user processes
+        id: kill_agent
         if: always()
         run: |
           exec >> "$LOG_FILE" 2>&1
@@ -705,7 +707,7 @@ jobs:
       # Fresh token (the agent's may have expired); best-effort, never fails the job.
       - name: Mint token for header sweep
         id: sweep_token
-        if: always() && needs.detect-image.outputs.workspace_repo != '' && needs.detect-image.outputs.access != '[]'
+        if: always() && needs.detect-image.outputs.workspace_repo != '' && needs.detect-image.outputs.access != '[]' && steps.kill_agent.outcome == 'success'
         continue-on-error: true
         run: |
           exec >> "$LOG_FILE" 2>&1
@@ -718,7 +720,7 @@ jobs:
           ACCESS: ${{ needs.detect-image.outputs.access }}
 
       - name: Stamp backend/model header on stragglers
-        if: always() && steps.sweep_token.outputs.token != ''
+        if: always() && steps.sweep_token.outputs.token != '' && steps.kill_agent.outcome == 'success'
         continue-on-error: true
         run: |
           exec >> "$LOG_FILE" 2>&1
@@ -759,7 +761,7 @@ jobs:
       # via libsodium (GitHub's documented approach for the secrets API) so the
       # refreshed token is sealed before it ever leaves the runner.
       - name: Persist refreshed Codex auth.json to secret
-        if: always() && needs.detect-image.outputs.workspace_repo != '' && needs.detect-image.outputs.backend == 'codex'
+        if: always() && needs.detect-image.outputs.workspace_repo != '' && needs.detect-image.outputs.backend == 'codex' && steps.kill_agent.outcome == 'success'
         run: |
           exec >> "$LOG_FILE" 2>&1
           node "$TRUSTED_DIR/scripts/rotate-codex-auth.js" persist
@@ -779,13 +781,16 @@ jobs:
       # log — a crash here used to hide its cause inside $LOG_FILE, the very
       # file it then failed to upload.
       - name: Upload run log
-        if: always()
+        if: always() && steps.kill_agent.outcome == 'success'
         continue-on-error: true
         run: |
           set +e
           : "${LOG_FILE:=/var/log/the-intern-run.log}"
           STDERR_FILE="$(mktemp)"
-          node "$TRUSTED_DIR/scripts/manage-run-log.js" >> "$LOG_FILE" 2> "$STDERR_FILE"
+          # Setup never ran = no target code ran: the workspace copy is safe.
+          LOGGER="$TRUSTED_DIR/scripts/manage-run-log.js"
+          [ -f "$LOGGER" ] || LOGGER="$GITHUB_WORKSPACE/scripts/manage-run-log.js"
+          node "$LOGGER" >> "$LOG_FILE" 2> "$STDERR_FILE"
           CODE=$?
           if [ "$CODE" -ne 0 ]; then
             echo "::warning::manage-run-log.js exited with code $CODE; the run log may not have been saved."

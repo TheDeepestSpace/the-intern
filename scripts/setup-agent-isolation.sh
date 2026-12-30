@@ -23,9 +23,9 @@
 #      (prompt, run scripts, gh shim) so root never writes through a path the
 #      agent user could have pre-created as a symlink;
 #   6. drops group/other write on the runner command files; then
-#   7. fails closed: aborts unless, as $AGENT_USER, `sudo -n true` fails and
-#      none of the trusted copy, the run dir, the workspace, the runner
-#      command files or any ancestor directory of them is writable.
+#   7. fails closed: aborts if $AGENT_USER has any sudo rule, or can write the
+#      trusted copy, the run dir, the workspace, the runner command files, a
+#      PATH directory or any ancestor directory of them.
 set -euo pipefail
 
 AGENT_USER="${AGENT_USER:-agent}"
@@ -117,6 +117,12 @@ fi
 if su "$AGENT_USER" -s /bin/bash -c 'sudo -n true' >/dev/null 2>&1; then
   fail "$AGENT_USER can still run passwordless sudo"
 fi
+# `sudo -n true` misses command-restricted grants (e.g. via a primary group), so
+# also ask, as root, whether the agent user may run anything at all.
+if command -v sudo >/dev/null 2>&1; then
+  grants="$(LC_ALL=C sudo -l -U "$AGENT_USER" 2>&1)" || fail "cannot list sudo rules for $AGENT_USER: $grants"
+  case "$grants" in *"may run the following commands"*) fail "$AGENT_USER still has sudo rules";; esac
+fi
 [ -k /tmp ] || fail "/tmp has no sticky bit; root-created files there could be replaced"
 
 # Every path here, and every ancestor directory of it, must be unwritable by
@@ -124,14 +130,19 @@ fi
 # out from under a later root step.
 declare -A seen=()
 PROBE=()
-add_path() {
+walk_up() {
   local p="$1"
-  if [ -z "$p" ] || [ ! -e "$p" ]; then return 0; fi
   while :; do
     if [ -z "${seen[$p]:-}" ]; then seen[$p]=1; PROBE+=("$p"); fi
     if [ "$p" = "/" ]; then break; fi
     p="$(dirname "$p")"
   done
+}
+# Both the path as written and where its symlinks really lead.
+add_path() {
+  if [ -z "$1" ] || [ ! -e "$1" ]; then return 0; fi
+  walk_up "$1"
+  walk_up "$(readlink -f "$1")"
 }
 add_path "$TRUSTED_DIR"
 add_path "$TRUSTED_DIR/scripts"
@@ -141,6 +152,16 @@ add_path "${GITHUB_WORKSPACE:-}"
 if [ -n "${GITHUB_WORKSPACE:-}" ]; then add_path "$GITHUB_WORKSPACE/scripts"; fi
 add_path "$CMD_DIR"
 for f in ${CMD_FILES[@]+"${CMD_FILES[@]}"}; do add_path "$f"; done
+
+# Later root steps resolve bash, node and git through this PATH. A missing
+# entry counts as its nearest existing ancestor, where it could be created.
+case ":$PATH:" in *::*) fail "PATH has an empty entry";; esac
+IFS=: read -r -a path_dirs <<< "$PATH"
+for d in "${path_dirs[@]}"; do
+  case "$d" in /*) ;; *) fail "PATH has a relative entry: $d";; esac
+  while [ ! -e "$d" ]; do d="$(dirname "$d")"; done
+  add_path "$d"
+done
 
 WRITABLE="$(su "$AGENT_USER" -s /bin/bash -c 'for p in "$@"; do [ -w "$p" ] && echo "$p"; done; true' probe "${PROBE[@]}")"
 if [ -n "$WRITABLE" ]; then

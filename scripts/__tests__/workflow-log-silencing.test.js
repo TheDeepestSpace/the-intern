@@ -124,18 +124,18 @@ describe.each([
 // exit code and (redacted) stderr in the public Actions log — while the log
 // content itself stays out of the public log, artifacts and step summaries.
 describe.each([
-  { file: 'dispatcher.yml', job: 'handle', stepName: 'Upload run log', gate: /\n {8}if: always\(\)\n/ },
-  { file: 'specage.yml', job: 'handle', stepName: 'Upload run log', gate: /\n {8}if: always\(\)\n/ },
-  { file: 'telegram-session.yml', job: 'respond', stepName: 'Upload run log', gate: /\n {8}if: always\(\)\n/ },
-  { file: 'nightly-crawl.yml', job: 'review', stepName: 'Upload run log', gate: /\n {8}if: always\(\)\n/ },
-  { file: 'security-researcher.yml', job: 'research', stepName: 'Upload run log', gate: /\n {8}if: always\(\)\n/ },
-  { file: 'dead-code-hunter.yml', job: 'research', stepName: 'Upload run log', gate: /\n {8}if: always\(\)\n/ },
+  { file: 'dispatcher.yml', job: 'handle', stepName: 'Upload run log', gate: /\n {8}if: always\(\) && steps\.kill_agent\.outcome == 'success'\n/ },
+  { file: 'specage.yml', job: 'handle', stepName: 'Upload run log', gate: /\n {8}if: always\(\) && steps\.kill_agent\.outcome == 'success'\n/ },
+  { file: 'telegram-session.yml', job: 'respond', stepName: 'Upload run log', gate: /\n {8}if: always\(\) && steps\.kill_agent\.outcome == 'success'\n/ },
+  { file: 'nightly-crawl.yml', job: 'review', stepName: 'Upload run log', gate: /\n {8}if: always\(\) && steps\.kill_agent\.outcome == 'success'\n/ },
+  { file: 'security-researcher.yml', job: 'research', stepName: 'Upload run log', gate: /\n {8}if: always\(\) && steps\.kill_agent\.outcome == 'success'\n/ },
+  { file: 'dead-code-hunter.yml', job: 'research', stepName: 'Upload run log', gate: /\n {8}if: always\(\) && steps\.kill_agent\.outcome == 'success'\n/ },
   {
     file: path.join('..', '..', 'scripts', 'templates', 'scheduled-llm-session.yml'),
     label: 'scripts/templates/scheduled-llm-session.yml',
     job: 'research',
     stepName: 'Upload run log',
-    gate: /\n {8}if: always\(\)\n/,
+    gate: /\n {8}if: always\(\) && steps\.kill_agent\.outcome == 'success'\n/,
   },
 ])('$file upload run log step', ({ file, job, stepName, gate }) => {
   const yamlText = fs.readFileSync(path.resolve(WORKFLOWS_DIR, file), 'utf8');
@@ -163,7 +163,7 @@ describe.each([
   });
 
   it('surfaces a non-zero exit code of manage-run-log.js as a public ::warning::', () => {
-    expect(uploadStep.chunk).toMatch(/manage-run-log\.js" ?>> "\$LOG_FILE" 2> "\$STDERR_FILE"|manage-run-log\.js >> "\$LOG_FILE" 2> "\$STDERR_FILE"/);
+    expect(uploadStep.chunk).toMatch(/node "\$LOGGER" >> "\$LOG_FILE" 2> "\$STDERR_FILE"/);
     expect(uploadStep.chunk).toMatch(/CODE=\$\?/);
     expect(uploadStep.chunk).toMatch(/::warning::manage-run-log\.js exited with code \$CODE/);
   });

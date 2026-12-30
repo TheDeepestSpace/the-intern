@@ -6,6 +6,8 @@ on:
     paths:
       - 'worker/**'
       - 'scripts/**'
+      - '.github/workflows/**'
+      - 'Dockerfile'
       - 'the-intern/**'
       - 'agentic.yaml'
       - 'package.json'
@@ -14,6 +16,8 @@ on:
     paths:
       - 'worker/**'
       - 'scripts/**'
+      - '.github/workflows/**'
+      - 'Dockerfile'
       - 'the-intern/**'
       - 'agentic.yaml'
       - 'package.json'

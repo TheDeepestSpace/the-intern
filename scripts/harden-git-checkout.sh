@@ -17,6 +17,12 @@ fail() { echo "::error::harden-git-checkout: $*"; exit 1; }
 gitdir="$dir/.git"
 [ ! -L "$gitdir" ] || fail "$gitdir is a symlink"
 [ -d "$gitdir" ] || fail "$gitdir is not a directory (gitfile indirection is not allowed here)"
+# commondir would make git take config and hooks from another directory.
+[ ! -e "$gitdir/commondir" ] && [ ! -L "$gitdir/commondir" ] || fail "$gitdir/commondir exists"
+
+# git recurses into nested repos (status, add) and obeys THEIR config, so drop
+# their .git entries. Their contents were never part of this repo's backup.
+find "$dir" -mindepth 2 -name .git -prune -exec rm -rf {} +
 
 rm -rf "$gitdir/hooks"
 mkdir -p "$gitdir/hooks"
@@ -39,13 +45,12 @@ if [ -f "$old" ] && [ ! -L "$old" ]; then
     branch_merge="$(git config --file "$old" --get "branch.$head_ref.merge" 2>/dev/null || true)"
   fi
 fi
-case "$origin_url" in
-  https://github.com/*) : ;;
-  *) origin_url="" ;;
-esac
+# Whole-value matches (not grep, which is per line): a newline must never pass.
+[[ "$origin_url" =~ ^https://github\.com/[^[:cntrl:]]*$ ]] || origin_url=""
+ref_re='^[A-Za-z0-9._/-]+$'
 if [ "$branch_remote" != "origin" ] \
-  || ! printf '%s' "$branch_merge" | grep -Eq '^refs/heads/[A-Za-z0-9._/-]+$' \
-  || ! printf '%s' "$head_ref" | grep -Eq '^[A-Za-z0-9._/-]+$'; then
+  || ! [[ "$branch_merge" =~ ^refs/heads/[A-Za-z0-9._/-]+$ ]] \
+  || ! [[ "$head_ref" =~ $ref_re ]]; then
   branch_remote=""
   branch_merge=""
 fi
@@ -57,17 +62,16 @@ rm -f "$old" "$gitdir/config.worktree"
   echo "	filemode = true"
   echo "	bare = false"
   echo "	logallrefupdates = true"
-  if [ -n "$origin_url" ]; then
-    echo "[remote \"origin\"]"
-    echo "	url = $origin_url"
-    echo "	fetch = +refs/heads/*:refs/remotes/origin/*"
-  fi
-  if [ -n "$branch_remote" ]; then
-    echo "[branch \"$head_ref\"]"
-    echo "	remote = $branch_remote"
-    echo "	merge = $branch_merge"
-  fi
 } > "$old"
+# Preserved values go through git's own writer, which quotes and escapes them.
+if [ -n "$origin_url" ]; then
+  git config --file "$old" remote.origin.url "$origin_url"
+  git config --file "$old" remote.origin.fetch '+refs/heads/*:refs/remotes/origin/*'
+fi
+if [ -n "$branch_remote" ]; then
+  git config --file "$old" "branch.$head_ref.remote" "$branch_remote"
+  git config --file "$old" "branch.$head_ref.merge" "$branch_merge"
+fi
 chown root:root "$old"
 chmod 0644 "$old"
 

@@ -146,8 +146,8 @@ devcontainer `postStartCommand`) from the root steps that hold
   (`$GITHUB_ENV` etc.) — the old `dev` user was uid 1001, which owns both on
   hosted runners, so even without sudo it could rename root-owned `scripts/`
   or append to `$GITHUB_ENV`. The step fails closed before any target code
-  runs if the agent user can `sudo -n true` or write any of those paths (or
-  an ancestor directory). Interactive devcontainers keep their sudo; only the
+  runs if the agent user has any sudo rule or can write any of those paths or
+  a `PATH` directory (or an ancestor of one). Interactive devcontainers keep their sudo; only the
   ephemeral agent containers strip it. A `postStartCommand` that needs root
   (e.g. `sudo apt-get`) is deliberately unsupported.
 - Root steps that run after target code execute from a root-owned snapshot
@@ -158,12 +158,13 @@ devcontainer `postStartCommand`) from the root steps that hold
   its sticky bit so root files there can't be swapped for symlinks).
 - Before any root git command touches a checkout the agent could write
   (workspace backup, the Telegram convo commit),
-  `scripts/harden-git-checkout.sh` empties its hooks and replaces
+  `scripts/harden-git-checkout.sh` rejects `.git/commondir`, deletes nested
+  repos' `.git`, empties its hooks and replaces
   `.git/config` with a minimal root-owned one, so agent-set `core.fsmonitor`,
   filters, credential helpers or hooks never execute as root.
 - `scripts/kill-agent-processes.sh` SIGKILLs every agent-user process after
   the agent step (and again in an `always()` backstop step), failing the job
-  if anything survives into the secret-holding steps.
+  if anything survives; later secret-holding steps are then skipped.
 - CI's `agent-isolation-check` job runs the setup inside the real
   `the-intern-dev` container on every push/PR and probes adversarially as the
   agent user.

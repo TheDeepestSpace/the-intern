@@ -418,7 +418,7 @@ jobs:
           # on-disk store instead of a stale env var (gh prefers env vars over
           # stored credentials, which would otherwise shadow every refresh).
           if command -v gh >/dev/null 2>&1; then
-            INIT_TOKEN="$GH_TOKEN" env -u GH_TOKEN -u GITHUB_TOKEN su "$AGENT_USER" -c 'echo "$INIT_TOKEN" | gh auth login --with-token && gh auth setup-git'
+            printf '%s\n' "$GH_TOKEN" | env -i PATH="$PATH" su "$AGENT_USER" -c 'gh auth login --with-token && gh auth setup-git'
           fi
 
           # Seed the agent user's own global git identity — distinct from the
@@ -431,7 +431,7 @@ jobs:
           # to a session improvising one, producing a commit author
           # (missing the required [bot] suffix) GitHub couldn't resolve to
           # the bot's account.
-          su "$AGENT_USER" -c 'git config --global user.name "the-intern-bot[bot]" && git config --global user.email "308992161+the-intern-bot[bot]@users.noreply.github.com"'
+          env -i PATH="$PATH" su "$AGENT_USER" -c 'git config --global user.name "the-intern-bot[bot]" && git config --global user.email "308992161+the-intern-bot[bot]@users.noreply.github.com"'
 
           # Reset the safety-net sentinel send-telegram.js writes on a
           # successful send (issue #201) — the fallback check below only
@@ -493,6 +493,7 @@ jobs:
             RESULT_TEXT="$(jq -r '.result // empty' result.json 2>/dev/null || true)"
             if [ "$IS_ERROR" = "false" ] && [ -n "$RESULT_TEXT" ]; then
               echo "::warning::No Telegram send detected during the session; sending its final answer as a fallback."
+              rm -f /tmp/telegram-sent # may be an agent-planted symlink
               MESSAGE_TEXT="$RESULT_TEXT" node "$TRUSTED_DIR/scripts/send-telegram.js" || echo "::warning::Fallback Telegram send failed."
             fi
           fi
@@ -511,6 +512,7 @@ jobs:
       # mid-way, no agent-user process may survive into the secret-holding
       # steps below (issue #421). Fails the job if something survives SIGKILL.
       - name: Terminate surviving agent-user processes
+        id: kill_agent
         if: always()
         run: |
           exec >> "$LOG_FILE" 2>&1
@@ -523,7 +525,7 @@ jobs:
       # why a mid-run failure can still leave a rotated, single-use refresh token
       # on disk that needs writing back regardless of outcome.
       - name: Persist refreshed Codex auth.json to secret
-        if: always() && needs.parse-trigger.outputs.backend == 'codex'
+        if: always() && needs.parse-trigger.outputs.backend == 'codex' && steps.kill_agent.outcome == 'success'
         run: |
           exec >> "$LOG_FILE" 2>&1
           node "$TRUSTED_DIR/scripts/rotate-codex-auth.js" persist
@@ -576,13 +578,16 @@ jobs:
       # log — a crash here used to hide its cause inside $LOG_FILE, the very
       # file it then failed to upload.
       - name: Upload run log
-        if: always()
+        if: always() && steps.kill_agent.outcome == 'success'
         continue-on-error: true
         run: |
           set +e
           : "${LOG_FILE:=/var/log/the-intern-run.log}"
           STDERR_FILE="$(mktemp)"
-          node "$TRUSTED_DIR/scripts/manage-run-log.js" >> "$LOG_FILE" 2> "$STDERR_FILE"
+          # Setup never ran = no target code ran: the workspace copy is safe.
+          LOGGER="$TRUSTED_DIR/scripts/manage-run-log.js"
+          [ -f "$LOGGER" ] || LOGGER="$GITHUB_WORKSPACE/scripts/manage-run-log.js"
+          node "$LOGGER" >> "$LOG_FILE" 2> "$STDERR_FILE"
           CODE=$?
           if [ "$CODE" -ne 0 ]; then
             echo "::warning::manage-run-log.js exited with code $CODE; the run log may not have been saved."

@@ -11,11 +11,23 @@ if ! uid="$(id -u "$AGENT_USER" 2>/dev/null)"; then
   exit 0
 fi
 
+# True only when every thread is confirmed exited (Z/X). Zombies keep the uid,
+# ignore SIGKILL and may never be reaped by the container's PID 1. A leader can
+# be Z while other threads still run, and an unreadable state counts as alive.
+is_exited() {
+  local t line seen=""
+  for t in "/proc/$1"/task/[0-9]*; do
+    line="$(cat "$t/stat" 2>/dev/null)" || return 1
+    case "${line##*) }" in Z*|X*) seen=1 ;; *) return 1 ;; esac
+  done
+  [ -n "$seen" ]
+}
+
 list_pids() {
   local p
   for p in /proc/[0-9]*; do
     if [ "$(stat -c %u "$p" 2>/dev/null || echo -1)" = "$uid" ]; then
-      echo "${p#/proc/}"
+      is_exited "${p#/proc/}" || echo "${p#/proc/}"
     fi
   done
 }

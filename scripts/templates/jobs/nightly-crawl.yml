@@ -157,9 +157,9 @@ jobs:
             // Root-owned, world-readable/executable (issue #421).
             fs.writeFileSync(runDir + "/run-review.sh", script, { mode: 0o755 });
           '
-          chown -R "$AGENT_USER:$AGENT_USER" /tmp/review
+          chown -R "$AGENT_USER:$AGENT_USER" /tmp/review "$AGENT_HOME/.claude"
 
-          INIT_TOKEN="$GH_TOKEN" env -u GH_TOKEN su "$AGENT_USER" -c 'echo "$INIT_TOKEN" | gh auth login --with-token'
+          printf '%s\n' "$GH_TOKEN" | env -i PATH="$PATH" su "$AGENT_USER" -c 'gh auth login --with-token'
           env -u GH_TOKEN su "$AGENT_USER" -c "$RUN_DIR/run-review.sh"
 
           # Nothing the agent started may outlive its step (issue #421);
@@ -172,6 +172,7 @@ jobs:
       # Backstop for the in-step kill above (issue #421): fails the job if an
       # agent-user process survives SIGKILL into the secret-holding steps below.
       - name: Terminate surviving agent-user processes
+        id: kill_agent
         if: always()
         run: |
           exec >> "$LOG_FILE" 2>&1
@@ -192,13 +193,16 @@ jobs:
       # log — a crash here used to hide its cause inside $LOG_FILE, the very
       # file it then failed to upload.
       - name: Upload run log
-        if: always()
+        if: always() && steps.kill_agent.outcome == 'success'
         continue-on-error: true
         run: |
           set +e
           : "${LOG_FILE:=/var/log/the-intern-run.log}"
           STDERR_FILE="$(mktemp)"
-          node "$TRUSTED_DIR/scripts/manage-run-log.js" >> "$LOG_FILE" 2> "$STDERR_FILE"
+          # Setup never ran = no target code ran: the workspace copy is safe.
+          LOGGER="$TRUSTED_DIR/scripts/manage-run-log.js"
+          [ -f "$LOGGER" ] || LOGGER="$GITHUB_WORKSPACE/scripts/manage-run-log.js"
+          node "$LOGGER" >> "$LOG_FILE" 2> "$STDERR_FILE"
           CODE=$?
           if [ "$CODE" -ne 0 ]; then
             echo "::warning::manage-run-log.js exited with code $CODE; the run log may not have been saved."
