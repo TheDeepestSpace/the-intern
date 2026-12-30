@@ -21,6 +21,7 @@ const AGENT_SOURCES = [
   { file: '.github/workflows/telegram-session.yml', job: 'respond' },
   { file: '.github/workflows/security-researcher.yml', job: 'research' },
   { file: '.github/workflows/dead-code-hunter.yml', job: 'research' },
+  { file: '.github/workflows/optimizer.yml', job: 'research' },
   { file: '.github/workflows/nightly-crawl.yml', job: 'review' },
   { file: 'scripts/templates/scheduled-llm-session.yml', job: 'research' },
   { file: 'scripts/templates/jobs/nightly-crawl.yml', job: 'review' },
@@ -58,6 +59,7 @@ const workspaceInvocations = (text) =>
 // them parseable without changing any of the content under test.
 const parseable = (src) =>
   src
+    .replace(/^__(HEADER|TOKEN)_NOTE__$/gm, '') // expand to comment lines
     .replace(/^ {2}__WORKFLOW_DISPATCH__$/m, '  workflow_dispatch: {}')
     .replace(/__TIMEOUT_MINUTES__/g, '90')
     .replace(/__[A-Z_]+__/g, 'placeholder');
