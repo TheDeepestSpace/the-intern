@@ -40,7 +40,7 @@ function ensureSafeDirectory(dir = process.cwd()) {
   runGit(`config --global --add safe.directory "${dir}"`, { allowFailure: true });
 }
 
-function parseEntries(raw) {
+function parseEntries(raw, { branch = BRANCH_NAME, file = FILE_NAME } = {}) {
   if (!raw) return [];
   let parsed;
   try {
@@ -48,10 +48,10 @@ function parseEntries(raw) {
   } catch (err) {
     // Never fall back to [] here: updateEntries would commit that over the
     // branch and delete every queued retry.
-    throw new Error(`${FILE_NAME} on ${BRANCH_NAME} is not valid JSON: ${err.message}`);
+    throw new Error(`${file} on ${branch} is not valid JSON: ${err.message}`);
   }
   if (!Array.isArray(parsed)) {
-    throw new Error(`${FILE_NAME} on ${BRANCH_NAME} must contain a JSON array.`);
+    throw new Error(`${file} on ${branch} must contain a JSON array.`);
   }
   return parsed;
 }
@@ -67,7 +67,8 @@ async function resolveRemoteUrl() {
   return remoteUrl;
 }
 
-async function readEntries() {
+async function readEntries(store = {}) {
+  const { branch = BRANCH_NAME, file = FILE_NAME } = store;
   ensureSafeDirectory();
   let remoteUrl;
   try {
@@ -80,7 +81,7 @@ async function readEntries() {
   }
 
   try {
-    await runWithRetryOnNotFound(remoteUrl, (url) => runGit(`fetch ${url} ${BRANCH_NAME}:${BRANCH_NAME}`));
+    await runWithRetryOnNotFound(remoteUrl, (url) => runGit(`fetch ${url} ${branch}:${branch}`));
   } catch (err) {
     // "couldn't find remote ref" means the branch legitimately doesn't exist
     // yet (e.g. no retry has ever been queued) — that's an empty queue, not a
@@ -92,9 +93,9 @@ async function readEntries() {
     }
     return [];
   }
-  const raw = runGit(`show ${BRANCH_NAME}:${FILE_NAME}`, { allowFailure: true });
+  const raw = runGit(`show ${branch}:${file}`, { allowFailure: true });
   try {
-    return parseEntries(raw);
+    return parseEntries(raw, { branch, file });
   } catch (err) {
     // The poller must keep running even if the branch is somehow corrupt;
     // updateEntries (which can overwrite the branch) still throws on this.
@@ -115,13 +116,14 @@ async function readEntries() {
 // and switching that checkout onto the orphan pending-retries branch (whose
 // tree holds only pending-retries.json) would delete scripts/ out from under
 // them.
-async function updateEntries(mutate) {
+async function updateEntries(mutate, store = {}) {
+  const { branch = BRANCH_NAME, file = FILE_NAME } = store;
   ensureSafeDirectory();
   let remoteUrl = await resolveRemoteUrl();
   const maxAttempts = 3;
 
   const worktreeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pending-retries-'));
-  const worktreeFile = path.join(worktreeDir, FILE_NAME);
+  const worktreeFile = path.join(worktreeDir, file);
   const gitOpts = { cwd: worktreeDir };
 
   try {
@@ -135,12 +137,12 @@ async function updateEntries(mutate) {
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
       if (attempt > 1) {
         runGit('checkout --detach', { ...gitOpts, allowFailure: true });
-        runGit(`branch -D ${BRANCH_NAME}`, { ...gitOpts, allowFailure: true });
+        runGit(`branch -D ${branch}`, { ...gitOpts, allowFailure: true });
       }
       try {
         await runWithRetryOnNotFound(remoteUrl, (url) => {
           remoteUrl = url;
-          return runGit(`fetch ${url} ${BRANCH_NAME}:${BRANCH_NAME}`, { ...gitOpts, stdio: ['pipe', 'pipe', 'pipe'] });
+          return runGit(`fetch ${url} ${branch}:${branch}`, { ...gitOpts, stdio: ['pipe', 'pipe', 'pipe'] });
         });
       } catch {
         // Tolerated the same as allowFailure: true previously did — the
@@ -149,14 +151,14 @@ async function updateEntries(mutate) {
       }
 
       try {
-        runGit(`checkout ${BRANCH_NAME}`, gitOpts);
+        runGit(`checkout ${branch}`, gitOpts);
       } catch {
-        runGit(`checkout --orphan ${BRANCH_NAME}`, gitOpts);
+        runGit(`checkout --orphan ${branch}`, gitOpts);
         runGit('rm -rf .', { ...gitOpts, allowFailure: true });
       }
 
       const raw = fs.existsSync(worktreeFile) ? fs.readFileSync(worktreeFile, 'utf8') : '';
-      const entries = parseEntries(raw);
+      const entries = parseEntries(raw, { branch, file });
 
       const { entries: nextEntries, ...rest } = mutate(entries);
       result = rest;
@@ -168,19 +170,19 @@ async function updateEntries(mutate) {
       if (JSON.stringify(nextEntries) === JSON.stringify(entries)) return result;
 
       fs.writeFileSync(worktreeFile, `${JSON.stringify(nextEntries, null, 2)}\n`, 'utf8');
-      runGit(`add ${FILE_NAME}`, gitOpts);
+      runGit(`add ${file}`, gitOpts);
       runGit(`commit -m "pending-retries: update ${new Date().toISOString()}"`, gitOpts);
 
       try {
         await runWithRetryOnNotFound(remoteUrl, (url) => {
           remoteUrl = url;
-          return runGit(`push ${url} ${BRANCH_NAME}`, gitOpts);
+          return runGit(`push ${url} ${branch}`, gitOpts);
         });
         return result;
       } catch (err) {
         const isRejected = /non-fast-forward|fetch first/i.test(err.message);
         if (isRejected && attempt < maxAttempts) {
-          console.warn(`Push to ${BRANCH_NAME} was rejected (attempt ${attempt}/${maxAttempts}), retrying: ${err.message}`);
+          console.warn(`Push to ${branch} was rejected (attempt ${attempt}/${maxAttempts}), retrying: ${err.message}`);
           continue;
         }
         throw err;

@@ -412,7 +412,7 @@ function collectWorkspaceState({
 // Best-effort: picks up the newest Claude session transcript (if any) plus
 // codex's own event log (if any). Debugging aid only — restore never reads
 // these back, so a miss here must never fail the backup.
-function collectTranscriptFiles({ homeDir = '/home/dev', codexEventsFile = '/tmp/codex-events.jsonl' } = {}) {
+function collectTranscriptFiles({ homeDir = `/home/${process.env.AGENT_USER || 'dev'}`, codexEventsFile = '/tmp/codex-events.jsonl' } = {}) {
   const files = [];
 
   const projectsDir = path.join(homeDir, '.claude', 'projects');

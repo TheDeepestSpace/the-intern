@@ -41,6 +41,12 @@ describe('summarizeThreads / buildNudgeComment', () => {
     expect(b).toContain('All threads resolved — ready to merge?');
     expect(b).toContain(n.NUDGE_MARKER);
   });
+  it('says CI: none and never suggests merging when no CI ran', () => {
+    const b = n.buildNudgeComment({ number: 7, threads: [], ci: { green: false, none: true, failing: [] }, mergeable: true });
+    expect(b).toContain('CI: none.');
+    expect(b).not.toContain('ready to merge');
+    expect(b).toContain('retrigger CI');
+  });
   it('lists decisions otherwise, never mentions the bot or code blocks', () => {
     const b = n.buildNudgeComment({ number: 7, threads: n.summarizeThreads(nodes), ci: { green: false, failing: ['@the-intern-bot `x`'] }, mergeable: false });
     expect(b).toContain('Owner decision needed:');

@@ -18,6 +18,7 @@ jobs:
     outputs:
       ci_image_name: ${{ steps.names.outputs.ci_image_name }}
       dev_image_name: ${{ steps.names.outputs.dev_image_name }}
+      session_image_name: ${{ steps.names.outputs.session_image_name }}
     steps:
       - name: Set lower case image names
         id: names
@@ -25,6 +26,7 @@ jobs:
           REPO_LOWER=$(echo "${{ github.repository }}" | tr '[:upper:]' '[:lower:]')
           echo "ci_image_name=ghcr.io/${REPO_LOWER}-ci" >> $GITHUB_OUTPUT
           echo "dev_image_name=ghcr.io/${REPO_LOWER}-dev" >> $GITHUB_OUTPUT
+          echo "session_image_name=ghcr.io/${REPO_LOWER}-session" >> $GITHUB_OUTPUT
 
   build_ci_image:
     needs: prep
@@ -51,3 +53,44 @@ jobs:
       dockerfile: ./Dockerfile
       target: dev
     secrets: inherit
+
+  # The dev image plus the-intern executable, serving the persistent session
+  # protocol (the-intern/docs/session-protocol.md) by default.
+  build_session_image:
+    needs: [prep, build_dev_image]
+    if: >
+      github.event_name == 'push' ||
+      github.event_name == 'workflow_dispatch' ||
+      github.event.pull_request.head.repo.full_name == github.repository
+    uses: ./.github/workflows/docker-image.yml
+    with:
+      image-name: ${{ needs.prep.outputs.session_image_name }}
+      dockerfile: ./Dockerfile
+      target: session
+    secrets: inherit
+
+  # Integration tests against the just-published session image: GitHub App
+  # auth with a privileged supervisor and a genuinely unprivileged (sudo-less)
+  # worker, fail-closed installation-token renewal, and the initialize-time
+  # validation that gates `ready` (see test/session-image/run.js).
+  test_session_image:
+    needs: build_session_image
+    if: >
+      github.event_name == 'push' ||
+      github.event_name == 'workflow_dispatch' ||
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@81c6f93d4bc991e510b342a00b419b3bb4efc5c6 # v4.7.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Run session image integration tests
+        run: node test/session-image/run.js --image "${{ needs.build_session_image.outputs.image-primary-tag }}"

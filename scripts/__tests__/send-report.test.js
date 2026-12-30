@@ -16,6 +16,7 @@ describe('postReportComment', () => {
     expect(opts.headers.Authorization).toBe('Bearer t');
     const body = JSON.parse(opts.body).body;
     expect(body.startsWith('@owner ')).toBe(true);
+    expect(body.trimEnd().endsWith('<!-- the-intern -->')).toBe(true);
     expect(body).toContain('### body text');
   });
 

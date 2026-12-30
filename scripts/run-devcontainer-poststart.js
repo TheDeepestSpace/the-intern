@@ -172,18 +172,26 @@ function commandToShellString(spec) {
   return spec.type === 'shell' ? spec.command : spec.args.map(shellQuote).join(' ');
 }
 
-// Runs as the `dev` user (never root) via `su`, matching the same user
+// The unprivileged user target code runs as — the isolated agent user from
+// setup-agent-isolation.sh when AGENT_USER is set (issue #421), legacy `dev`
+// otherwise. Never root: a postStartCommand that needs root (e.g. sudo
+// apt-get) is deliberately unsupported now that the agent user has no sudo.
+function agentUser(env = process.env) {
+  return env.AGENT_USER || 'dev';
+}
+
+// Runs as the agent user (never root) via `su`, matching the same user
 // "Run agent" runs the agent CLI as. Assumes the workspace is already
-// chown'd to dev:dev by the "Ensure dev user and workspace ownership" step
-// that now runs ahead of both this script and "Run agent".
-function runAsDev(spec, { cwd, execFn = execFileSync } = {}) {
+// chown'd to that user by the isolation-setup step that now runs ahead of
+// both this script and "Run agent".
+function runAsDev(spec, { cwd, execFn = execFileSync, user = agentUser() } = {}) {
   const command = commandToShellString(spec);
-  return execFn('su', ['dev', '-c', command], {
+  return execFn('su', [user, '-c', command], {
     cwd,
     stdio: 'inherit',
     env: {
       PATH: process.env.PATH || '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
-      HOME: '/home/dev',
+      HOME: `/home/${user}`,
     },
   });
 }
@@ -252,6 +260,7 @@ module.exports = {
   substituteSpec,
   shellQuote,
   commandToShellString,
+  agentUser,
   run,
 };
 

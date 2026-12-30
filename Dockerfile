@@ -1,5 +1,5 @@
 # CI image (base build and runtime environment)
-FROM docker.io/ubuntu:22.04 AS ci
+FROM docker.io/ubuntu:26.04 AS ci
 ARG DEBIAN_FRONTEND=noninteractive
 
 # Update and install essential tools
@@ -71,9 +71,13 @@ RUN ARCH="$(uname -m)"; \
     install -m 0755 "${GH_DIR}/bin/gh" /usr/local/bin/gh && \
     rm -rf "${GH_DIR}.tar.gz" "${GH_DIR}"
 
-# Prepare temp and workspace directories with wide permissions for GHA runner
+# Prepare temp and workspace directories with wide permissions for GHA runner.
+# /tmp keeps its sticky bit (1777, not a plain recursive 777) so one user
+# cannot replace another user's files there — the agent workflows rely on
+# root-created files in /tmp staying root-controlled (issue #421).
 RUN mkdir -p /__w /github/workspace /tmp && \
-    chmod -R 777 /__w /github /tmp 2>/dev/null || true
+    chmod -R 777 /__w /github 2>/dev/null || true && \
+    chmod 1777 /tmp
 
 # Setup oh-my-zsh for dev user
 USER dev
@@ -88,3 +92,33 @@ RUN cd /tmp && \
     sudo rm ./${DOCKER_OHMYZSH_SCRIPT_NAME}
 
 USER dev
+
+# Session image: the dev image plus the-intern executable, default
+# instructions/config and helper scripts, serving the persistent session
+# protocol by default (the-intern/docs/session-protocol.md). Mount a volume at
+# /state for persistent memory and backend credentials.
+FROM docker.io/golang:1.27.5-bookworm AS the-intern-build
+WORKDIR /src
+COPY the-intern/ ./
+ARG THE_INTERN_VERSION=dev
+RUN CGO_ENABLED=0 go build -trimpath -ldflags "-X main.version=${THE_INTERN_VERSION}" -o /out/the-intern .
+
+FROM dev AS session
+USER root
+# Privilege separation: the container runs as root — the-intern acts as the
+# privileged supervisor (holds APP_PRIVATE_KEY, mints scoped installation
+# tokens, owns the /state layout) and drops to the `intern` worker for every
+# backend process. `intern` is genuinely unprivileged: not in the sudo group
+# (the dev image's sudoers grants %sudo NOPASSWD), and the session refuses to
+# start if the configured worker ever is.
+RUN useradd --create-home --shell /bin/bash intern
+COPY --from=the-intern-build /out/the-intern /usr/local/bin/the-intern
+COPY instructions/ /opt/the-intern/instructions/
+COPY docker/session-config.json /opt/the-intern/session-config.json
+COPY docker/session-entrypoint.sh /usr/local/bin/session-entrypoint.sh
+RUN chmod 0755 /usr/local/bin/session-entrypoint.sh && \
+    chmod -R a+rX /opt/the-intern && \
+    mkdir -p /state
+ENV THE_INTERN_STATE_DIR=/state
+VOLUME ["/state"]
+ENTRYPOINT ["/usr/bin/dumb-init", "--", "/usr/local/bin/session-entrypoint.sh"]

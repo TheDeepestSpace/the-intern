@@ -509,6 +509,16 @@ describe('handleGitHub check_suite handling', () => {
     expect(body.client_payload.raw.check_suite.conclusion).toBe('failure');
   });
 
+  it('ignores a failed check_suite that belongs to the bot\'s own app (the-intern review)', async () => {
+    const fetchSpy = mockCheckSuiteDispatchFlow();
+    const payload = checkSuitePayload();
+    payload.check_suite.app = { slug: 'the-intern-bot' };
+    const res = await worker.fetch(githubRequest({ eventType: 'check_suite', body: payload }), baseGithubEnv());
+    expect(res.status).toBe(200);
+    expect(await res.text()).toMatch(/^ignored: check_suite from the bot/);
+    expect(fetchSpy.mock.calls.find(([input]) => new URL(input.url ?? input).pathname.endsWith('/dispatches'))).toBeUndefined();
+  });
+
   it('ignores a check_suite failure on a PR not authored by the bot', async () => {
     const fetchSpy = mockCheckSuiteDispatchFlow({ pullRequestAuthor: 'someone-else' });
     const res = await worker.fetch(

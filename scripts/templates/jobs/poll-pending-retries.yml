@@ -1,0 +1,68 @@
+name: usage-limit poller
+on:
+  schedule:
+    # Every 15 minutes. The poller only re-fires entries whose retry_after
+    # has actually passed (scripts/poll-pending-retries.js) — this cadence
+    # just bounds how late a resume can be, not how often anything happens.
+    - cron: '__CRON__'
+  __WORKFLOW_DISPATCH__
+
+jobs:
+  poll:
+    runs-on: ubuntu-latest
+    permissions:
+      # pending-retries.json now persists to the-intern-data via a static
+      # DATA_REPO_TOKEN secret (issue #124), not this job's own GITHUB_TOKEN.
+      # actions: write creates the workflow_dispatch re-fire; repository_dispatch
+      # re-fires need contents: write, not actions: write (GitHub App permission
+      # model for POST /repos/{owner}/{repo}/dispatches) — actions: write alone
+      # gets a 403 "Resource not accessible by integration".
+      contents: __PERMISSION_CONTENTS__
+      actions: __PERMISSION_ACTIONS__
+    # Serialized so two overlapping runs (a slow run plus the next schedule
+    # tick) can't both read the same due entry and double-fire it before
+    # either has a chance to push the post-fire lock (see markFired in
+    # scripts/pending-retries-store.js).
+    concurrency:
+      group: __CONCURRENCY__
+      cancel-in-progress: false
+    steps:
+      - name: Checkout agent-infra
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install root dependencies (agentic.yaml parser)
+        run: npm ci --omit=dev --include=prod --no-audit --no-fund
+
+      - name: Re-fire due retries
+        run: node scripts/poll-pending-retries.js
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          TG_ADMIN_CHAT_ID: ${{ secrets.TG_ADMIN_CHAT_ID }}
+          # Lets manage-pending-retries.js authenticate to the-intern-data
+          # (issue #124) — pending-retries.json now lives solely on the-intern-data.
+          DATA_REPO_TOKEN: ${{ secrets.DATA_REPO_TOKEN }}
+
+  notify-failure:
+    needs: poll
+    if: always() && needs.poll.result == 'failure'
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Checkout agent-infra
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Notify maintainer via Telegram
+        run: node scripts/notify-failure.js
+        env:
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          TG_ADMIN_CHAT_ID: ${{ secrets.TG_ADMIN_CHAT_ID }}
+          REPO: ${{ github.repository }}
+          WORKFLOW_NAME: usage-limit poller
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          FAILED_JOBS: poll

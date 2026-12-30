@@ -48,6 +48,7 @@ describe.each([
   { file: 'specage.yml', job: 'handle', label: 'specage.yml handle job' },
   { file: 'telegram-session.yml', job: 'respond', label: 'telegram-session.yml respond job' },
   { file: 'security-researcher.yml', job: 'research', label: 'security-researcher.yml research job' },
+  { file: 'dead-code-hunter.yml', job: 'research', label: 'dead-code-hunter.yml research job' },
 ])('$label', ({ file, job }) => {
   const yamlText = readWorkflow(file);
   const jobBody = extractJobBody(yamlText, job);
@@ -63,12 +64,12 @@ describe.each([
     expect(oneLiners.map(s => s.name)).toEqual([]);
   });
 
-  // The upload step itself is exempt: it intentionally surfaces its own exit
+  // The upload and save-report steps are exempt: it intentionally surfaces its own exit
   // code and redacted stderr in the public log (issue #354) and is covered by
   // its own describe block below.
   it('makes `exec >> "$LOG_FILE" 2>&1` the first line of every run: step, so nothing streams to the public log', () => {
     const missing = runSteps.filter(s => {
-      if (/^Upload run log/.test(s.name)) return false;
+      if (/^(Upload run log|Save report)/.test(s.name)) return false;
       const firstLineMatch = s.chunk.match(/\n {8}run: \|\n *\n?( *)(.+)/) || s.chunk.match(/\n {8}run: \|\n( *)(.+)/);
       const firstLine = firstLineMatch ? firstLineMatch[2] : null;
       return firstLine !== 'exec >> "$LOG_FILE" 2>&1';
@@ -94,7 +95,8 @@ describe.each([
   it('declares LOG_FILE once at job level rather than per-step', () => {
     const jobLevelEnvMatch = yamlText.match(new RegExp(`\\n  ${job}:\\n[\\s\\S]*?\\n {4}env:\\n([\\s\\S]*?)\\n {4}steps:`));
     expect(jobLevelEnvMatch).not.toBeNull();
-    expect(jobLevelEnvMatch[1]).toMatch(/LOG_FILE: \/tmp\/run\.log/);
+    // Root-owned location, deliberately NOT under agent-writable /tmp (issue #421).
+    expect(jobLevelEnvMatch[1]).toMatch(/LOG_FILE: \/var\/log\/the-intern-run\.log/);
   });
 
   // issue #226: the runner auto-echoes a step's resolved `env:` mapping as a
@@ -122,17 +124,18 @@ describe.each([
 // exit code and (redacted) stderr in the public Actions log — while the log
 // content itself stays out of the public log, artifacts and step summaries.
 describe.each([
-  { file: 'dispatcher.yml', job: 'handle', stepName: 'Upload run log', gate: /\n {8}if: always\(\)\n/ },
-  { file: 'specage.yml', job: 'handle', stepName: 'Upload run log', gate: /\n {8}if: always\(\)\n/ },
-  { file: 'telegram-session.yml', job: 'respond', stepName: 'Upload run log', gate: /\n {8}if: always\(\)\n/ },
-  { file: 'nightly-crawl.yml', job: 'review', stepName: 'Upload run log', gate: /\n {8}if: always\(\)\n/ },
-  { file: 'security-researcher.yml', job: 'research', stepName: 'Upload run log', gate: /\n {8}if: always\(\)\n/ },
+  { file: 'dispatcher.yml', job: 'handle', stepName: 'Upload run log', gate: /\n {8}if: always\(\) && steps\.kill_agent\.outcome == 'success'\n/ },
+  { file: 'specage.yml', job: 'handle', stepName: 'Upload run log', gate: /\n {8}if: always\(\) && steps\.kill_agent\.outcome == 'success'\n/ },
+  { file: 'telegram-session.yml', job: 'respond', stepName: 'Upload run log', gate: /\n {8}if: always\(\) && steps\.kill_agent\.outcome == 'success'\n/ },
+  { file: 'nightly-crawl.yml', job: 'review', stepName: 'Upload run log', gate: /\n {8}if: always\(\) && steps\.kill_agent\.outcome == 'success'\n/ },
+  { file: 'security-researcher.yml', job: 'research', stepName: 'Upload run log', gate: /\n {8}if: always\(\) && steps\.kill_agent\.outcome == 'success'\n/ },
+  { file: 'dead-code-hunter.yml', job: 'research', stepName: 'Upload run log', gate: /\n {8}if: always\(\) && steps\.kill_agent\.outcome == 'success'\n/ },
   {
     file: path.join('..', '..', 'scripts', 'templates', 'scheduled-llm-session.yml'),
     label: 'scripts/templates/scheduled-llm-session.yml',
     job: 'research',
     stepName: 'Upload run log',
-    gate: /\n {8}if: always\(\)\n/,
+    gate: /\n {8}if: always\(\) && steps\.kill_agent\.outcome == 'success'\n/,
   },
 ])('$file upload run log step', ({ file, job, stepName, gate }) => {
   const yamlText = fs.readFileSync(path.resolve(WORKFLOWS_DIR, file), 'utf8');
@@ -155,12 +158,12 @@ describe.each([
   // LOG_FILE, keep node's stdout in the private log, and always exit 0.
   it('never fails: disarms errexit, defaults LOG_FILE and ends with exit 0', () => {
     expect(uploadStep.chunk).toMatch(/\n {8}run: \|\n {10}set \+e\n/);
-    expect(uploadStep.chunk).toMatch(/\$\{LOG_FILE:=\/tmp\/run\.log\}/);
+    expect(uploadStep.chunk).toMatch(/\$\{LOG_FILE:=\/var\/log\/the-intern-run\.log\}/);
     expect(uploadStep.chunk).toMatch(/\n {10}exit 0\n/);
   });
 
   it('surfaces a non-zero exit code of manage-run-log.js as a public ::warning::', () => {
-    expect(uploadStep.chunk).toMatch(/manage-run-log\.js" ?>> "\$LOG_FILE" 2> "\$STDERR_FILE"|manage-run-log\.js >> "\$LOG_FILE" 2> "\$STDERR_FILE"/);
+    expect(uploadStep.chunk).toMatch(/node "\$LOGGER" >> "\$LOG_FILE" 2> "\$STDERR_FILE"/);
     expect(uploadStep.chunk).toMatch(/CODE=\$\?/);
     expect(uploadStep.chunk).toMatch(/::warning::manage-run-log\.js exited with code \$CODE/);
   });
