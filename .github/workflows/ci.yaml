@@ -168,12 +168,17 @@ jobs:
           '
           READER="$TRUSTED_DIR/scripts/read-agent-file.js"
           for planted in symlink environ fifo directory linked-parent/file missing; do
-            if OUT="$(timeout 20 node "$READER" "/tmp/agent-plant/$planted" 2>/dev/null)" || [ -n "$OUT" ]; then
-              echo "::error::root read an unsafe agent-planted file: $planted"
+            # Only a clean rejection (exit 1) passes; a timeout (124) or a crash must not.
+            RC=0
+            OUT="$(timeout 20 node "$READER" "/tmp/agent-plant/$planted" 2>/dev/null)" || RC=$?
+            if [ "$RC" -ne 1 ] || [ -n "$OUT" ]; then
+              echo "::error::root read an unsafe agent-planted file: $planted (exit $RC)"
               exit 1
             fi
-            if timeout 20 node "$READER" --exists "/tmp/agent-plant/$planted"; then
-              echo "::error::root accepted an unsafe agent-planted file as present: $planted"
+            RC=0
+            timeout 20 node "$READER" --exists "/tmp/agent-plant/$planted" || RC=$?
+            if [ "$RC" -ne 1 ]; then
+              echo "::error::root accepted an unsafe agent-planted file as present: $planted (exit $RC)"
               exit 1
             fi
           done

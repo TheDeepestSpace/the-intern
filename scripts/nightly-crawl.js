@@ -570,7 +570,7 @@ function recordVerdict(env = process.env, now = Date.now()) {
     const text = typeof data.result === 'string' ? data.result : JSON.stringify(data.result ?? data);
     verdict = store.parseVerdict(text);
     if (data.is_error && verdict.verdict !== 'suspicious') {
-      verdict = { verdict: 'error', reasons: [`agent run reported an error: ${text.slice(0, 300)}`], summary: '' };
+      verdict = { verdict: 'error', reasons: [`agent run reported an error: ${text}`], summary: '' };
     }
   } catch (err) {
     verdict = { verdict: 'error', reasons: [`could not read agent result: ${err.message}`], summary: '' };
