@@ -6,7 +6,7 @@
 //
 // Runs as the job's own (root) user in the background, like
 // refresh-gh-token.js, so the OIDC request credentials and the dashboard run
-// token never reach the dev user. Killed (SIGTERM) when the agent exits, which
+// token never reach the agent user. Killed (SIGTERM) when the agent exits, which
 // triggers one final read + flush.
 //
 // Content policy (owner decision on #415): only tool names, the tool's short
@@ -136,7 +136,7 @@ function createCodexParser({ env = process.env } = {}) {
 // --- Tailing ----------------------------------------------------------------
 
 // Opens without following a final-component symlink and, when `expectedUid` is
-// set, refuses files not owned by that uid: the dev user controls these
+// set, refuses files not owned by that uid: the agent user controls these
 // directories and must not be able to point this root process at root-owned
 // files (hardlinks/symlinks to secrets).
 function openSafe(file, expectedUid) {
@@ -403,14 +403,15 @@ function createMonitor({ source, sinks, queue = createQueue() }) {
 function resolveConfig(env = process.env) {
   const remote = !!(env.DASHBOARD_INGEST_URL && env.DASHBOARD_INGEST_URL.trim());
   const local = env.LIVE_MONITOR_LOCAL === '1';
+  const agentHome = env.AGENT_HOME || '/home/agent';
   return {
     remote,
     local,
     localFile: env.LIVE_MONITOR_LOCAL_FILE || '/var/log/live-monitor.jsonl',
     backend: env.BACKEND === 'codex' ? 'codex' : 'claude',
-    projectsDir: env.LIVE_MONITOR_CLAUDE_PROJECTS_DIR || '/home/dev/.claude/projects',
+    projectsDir: env.LIVE_MONITOR_CLAUDE_PROJECTS_DIR || `${agentHome}/.claude/projects`,
     codexEventsFile: env.LIVE_MONITOR_CODEX_EVENTS_FILE || '/tmp/codex-events.jsonl',
-    devHome: env.LIVE_MONITOR_DEV_HOME || '/home/dev',
+    agentHome,
   };
 }
 
@@ -435,7 +436,7 @@ async function main({ env = process.env, fetchImpl = fetch, log = console.log, p
     return null;
   }
   let expectedUid;
-  try { expectedUid = fs.statSync(config.devHome).uid; } catch { /* no dev home: no uid check */ }
+  try { expectedUid = fs.statSync(config.agentHome).uid; } catch { /* no agent home: no uid check */ }
   const source = createSource({ ...config, expectedUid, env });
   const monitor = createMonitor({ source, sinks });
   monitor.queue.push([{ type: 'status', status: 'started', backend: config.backend }]);

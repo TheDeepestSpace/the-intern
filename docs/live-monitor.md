@@ -8,21 +8,20 @@ itself. This doc is the contract the dashboard ingest is built against.
 ## Runtime
 
 - Started in the background by `dispatcher.yml` → `handle` → "Run agent", as
-  **root** (like `refresh-gh-token.js`). The agent runs as `dev` and never sees
-  the OIDC request vars or the run token. `dev` is removed from the `sudo`
-  group before any target code runs (the job fails closed if `sudo -n` still
-  works; missing `/etc/sudoers` is tolerated), so it cannot read them from root's
-  `/proc`. When the agent run ends, the vars are unset and blanked via `$GITHUB_ENV`,
-  so later root steps (backup, git, node) that touch the agent-controlled workspace
-  never see them. `GITHUB_ENV`/`GITHUB_PATH` are also stripped from `dev`.
+  **root**, from the trusted script copy (like `refresh-gh-token.js`). The agent
+  runs as the sudo-less `$AGENT_USER` (`scripts/setup-agent-isolation.sh`, #421),
+  so it never sees the OIDC request vars or the run token, and cannot read them
+  from root's `/proc`. When the agent run ends, the vars are unset and blanked via
+  `$GITHUB_ENV`, so later root steps don't see them. `GITHUB_ENV`/`GITHUB_PATH`
+  are also stripped from the agent.
 - Killed with SIGTERM when the agent CLI exits. It then reads once more, queues
   `status: finished` and flushes. This is capped at about 10 s.
 - Sources:
-  - Claude: every `*.jsonl` under `/home/dev/.claude/projects/`, including
+  - Claude: every `*.jsonl` under `/home/agent/.claude/projects/`, including
     `<session>/subagents/*.jsonl`. Events from subagents carry `"source": "subagent"`.
   - Codex: `/tmp/codex-events.jsonl` (`codex exec --json`). The dispatcher now
     passes `-c model_reasoning_summary="auto"`, so `reasoning` items show up.
-- Files are opened with `O_NOFOLLOW` and must be owned by the `dev` uid, so the
+- Files are opened with `O_NOFOLLOW` and must be owned by the agent uid, so the
   agent can't point the root reader at root-owned files.
 
 ## Configuration (repo variables)
@@ -108,13 +107,13 @@ and opaque blobs of 40+ chars are masked.
 ## Security notes
 
 - `ACTIONS_ID_TOKEN_REQUEST_URL` and `ACTIONS_ID_TOKEN_REQUEST_TOKEN` are
-  stripped (`env -u`) from every `su dev` in `dispatcher.yml`. The script-level
-  `su dev` calls (`refresh-gh-token.js`, `run-devcontainer-poststart.js`) use an
+  stripped (`env -u`) from every `su` to the agent user in `dispatcher.yml`. The script-level
+  `su` calls (`refresh-gh-token.js`, `run-devcontainer-poststart.js`) use an
   allowlisted env. `scripts/__tests__/live-monitor-wiring.test.js` enforces both.
 - **Spoofing:** the agent can write into its own transcript or Codex event
   file, so it can put arbitrary content into *its own* run's monitor. It cannot
   reach other runs, because the run token is bound to run_id + run_attempt and
-  is never visible to `dev`. Treat monitor text as untrusted and render it as
+  is never visible to the agent. Treat monitor text as untrusted and render it as
   plain text.
 - Anthropic WIF (`scripts/anthropic-wif-token.js`, audience
   `https://api.anthropic.com`): any job in this repo with `id-token: write` can
