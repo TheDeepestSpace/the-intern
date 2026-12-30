@@ -58,6 +58,12 @@ async function mintToken(env = process.env) {
   });
 }
 
+// The agent user whose on-disk gh credential store gets refreshed. 'dev' is
+// the legacy default; the agent workflows pass AGENT_USER (issue #421).
+function agentUser(env = process.env) {
+  return env.AGENT_USER || 'dev';
+}
+
 // `su`'s `-c` argument here is a fixed literal, never built from the token —
 // the token only ever flows through the child's environment, so it can't
 // leak via a `ps` listing of argv. stderr is captured (not ignored) so a
@@ -65,7 +71,7 @@ async function mintToken(env = process.env) {
 function applyToken(token, { env = process.env, exec = execFileSync } = {}) {
   console.log(`::add-mask::${token}`);
   const path = env.PATH || '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin';
-  exec('su', ['dev', '-c', 'echo "$REFRESHED_GH_TOKEN" | gh auth login --with-token'], {
+  exec('su', [agentUser(env), '-c', 'echo "$REFRESHED_GH_TOKEN" | gh auth login --with-token'], {
     // Allowlisted, not spread from `env` — `su` without `-` preserves the
     // caller's environment, so spreading root's env here would hand
     // APP_ID/APP_PRIVATE_KEY straight to the dev user.
@@ -75,13 +81,13 @@ function applyToken(token, { env = process.env, exec = execFileSync } = {}) {
 }
 
 // Proves the on-disk credential store works the way the agent will use it:
-// as dev, with no GH_TOKEN in env, `gh api` must report push permission on
-// the target repo. Throws otherwise.
+// as the agent user, with no GH_TOKEN in env, `gh api` must report push
+// permission on the target repo. Throws otherwise.
 function verifyToken({ env = process.env, exec = execFileSync } = {}) {
   const repo = env.TARGET_REPO;
   if (!repo) return;
   const path = env.PATH || '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin';
-  const out = exec('su', ['dev', '-c', 'gh api "repos/$VERIFY_REPO" --jq .permissions.push'], {
+  const out = exec('su', [agentUser(env), '-c', 'gh api "repos/$VERIFY_REPO" --jq .permissions.push'], {
     env: { PATH: path, VERIFY_REPO: repo },
     stdio: ['ignore', 'pipe', 'pipe'],
     encoding: 'utf8',
@@ -137,7 +143,7 @@ async function runLoop({ intervalMs = DEFAULT_INTERVAL_MS, maxIterations = Infin
   }
 }
 
-module.exports = { mintToken, applyToken, verifyToken, refreshOnce, runLoop };
+module.exports = { mintToken, applyToken, verifyToken, refreshOnce, runLoop, agentUser };
 
 if (require.main === module) {
   runLoop().catch((err) => {

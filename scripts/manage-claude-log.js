@@ -119,7 +119,7 @@ function trimTranscript(text, env = process.env, maxBytes = MAX_FILE_BYTES) {
 }
 
 // Every *.jsonl under ~/.claude/projects/<project>/..., as {rel, path}.
-function collectTranscripts({ homeDir = '/home/dev' } = {}) {
+function collectTranscripts({ homeDir = `/home/${process.env.AGENT_USER || 'dev'}` } = {}) {
   const projectsDir = path.join(homeDir, '.claude', 'projects');
   const files = [];
   let projects;
@@ -143,7 +143,7 @@ function collectTranscripts({ homeDir = '/home/dev' } = {}) {
   return files;
 }
 
-async function saveClaudeLog({ info = {}, env = process.env, now = new Date(), homeDir = '/home/dev' } = {}) {
+async function saveClaudeLog({ info = {}, env = process.env, now = new Date(), homeDir = `/home/${process.env.AGENT_USER || 'dev'}` } = {}) {
   const { redactSecrets, runGit, ensureSafeDirectory, resolveRemoteUrl } = manageRunLog();
   const warn = (msg) => console.warn(`::warning::${redactSecrets(msg, env)}`);
   try {

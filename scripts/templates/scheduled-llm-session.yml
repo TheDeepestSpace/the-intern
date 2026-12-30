@@ -86,11 +86,24 @@ jobs:
       image: ghcr.io/thedeepestspace/the-intern-dev:latest
       options: --user root
     env:
+      # The isolated, sudo-less user the session runs as (issue #421) —
+      # created by scripts/setup-agent-isolation.sh with a uid that owns
+      # neither the workspace nor the runner's command files.
+      AGENT_USER: agent
+      AGENT_HOME: /home/agent
+      # Root-owned snapshot of scripts/ (+ node_modules) taken before the
+      # session runs; every root step after that point executes from it.
+      TRUSTED_DIR: /opt/the-intern/trusted
+      # Root-owned dir for root-written, agent-read run files — never /tmp,
+      # where the agent user could pre-create them as symlinks.
+      RUN_DIR: /opt/the-intern/run
       # Every `run:` step below redirects its own stdout/stderr into this file
       # instead of streaming to the public Actions log (issue #224); the
       # "Upload run log" step at the end of the job is the only
       # thing that ever reads it back out, and to private the-intern-data (#335).
-      LOG_FILE: /tmp/run.log
+      # Root-owned location (not /tmp) so the agent user can't swap it for a
+      # symlink between root appends (issue #421).
+      LOG_FILE: /var/log/the-intern-run.log
     steps:
       - name: Checkout agent-infra
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -162,6 +175,18 @@ jobs:
           fetch-depth: 0
           path: target
 
+      # Creates the isolated agent user, revokes every sudo path, snapshots
+      # scripts/ (+ node_modules) into the root-owned $TRUSTED_DIR and fails
+      # closed if the agent user could still sudo or write runner-controlled
+      # paths (issue #421). Runs before the session — the only untrusted code
+      # in this job — and hands it the target checkout.
+      - name: Set up agent user isolation and workspace ownership
+        working-directory: target
+        run: |
+          exec >> "$LOG_FILE" 2>&1
+          bash "$GITHUB_WORKSPACE/scripts/setup-agent-isolation.sh"
+          chown -R "$AGENT_USER:$AGENT_USER" "$(pwd)"
+
       - name: Run __TITLE__ session (as non-root user)
         working-directory: target
         env:
@@ -186,7 +211,7 @@ jobs:
           # Prompt = the fetched prompt_file + snippets from agentic.yaml, the
           # token's access line, then "New request:" + the request text (the
           # picked repo). Assembled in the trusted root context; it reaches the
-          # agent only through /tmp/prompt.txt.
+          # agent only through the root-owned $RUN_DIR/prompt.txt.
           node -e '
             const fs = require("fs");
             const agent = JSON.parse(fs.readFileSync("../agent.json", "utf8"));
@@ -196,11 +221,12 @@ jobs:
             const access = (agent.access || []).map((a) => `${a.repo} (${a.scope})`).join(", ");
             const accessLine = `Repositories your token can access: ${access}. The token is read-only (it cannot push, comment, or open issues/PRs). Anything else is out of reach by design; do not try to widen it.`;
             const request = fs.readFileSync("../clean_prompt.txt", "utf8").trim();
-            fs.writeFileSync("/tmp/prompt.txt", `${instructions}\n\n${accessLine}\n\nNew request:\n${request}`);
+            // Root-owned $RUN_DIR, not /tmp (issue #421).
+            fs.writeFileSync((process.env.RUN_DIR || "/opt/the-intern/run") + "/prompt.txt", `${instructions}\n\n${accessLine}\n\nNew request:\n${request}`);
           '
 
-          id -u dev >/dev/null 2>&1 || (useradd -m -s /bin/bash dev && echo '%sudo ALL=(ALL) NOPASSWD:ALL' >> /etc/sudoers)
-          chown -R dev:dev "$TARGET_DIR" /home/dev /tmp/prompt.txt
+          # Agent user creation, sudo revocation and workspace ownership
+          # happened in "Set up agent user isolation" above (issue #421).
 
           # {{#SAVE_REPORT}}
           # Run metadata for the saved report (issue #390), taken before the
@@ -212,34 +238,39 @@ jobs:
           # (issue #201) so the check below reflects this run only.
           rm -f /tmp/telegram-sent
 
-          # Authenticate the dev user's gh/git credential store once with the
+          # Authenticate the agent user's gh/git credential store once with the
           # read-only token, then keep it fresh via the background refresher
           # (issue #145) — GH_TOKEN/GITHUB_TOKEN are stripped from the agent's
           # own env below so its gh/git calls read this on-disk store.
           if command -v gh >/dev/null 2>&1; then
-            INIT_TOKEN="$GH_TOKEN" env -u GH_TOKEN -u GITHUB_TOKEN su dev -c 'echo "$INIT_TOKEN" | gh auth login --with-token && gh auth setup-git'
+            printf '%s\n' "$GH_TOKEN" | env -i PATH="$PATH" su "$AGENT_USER" -c 'gh auth login --with-token && gh auth setup-git'
           fi
 
-          # Runs as this step's own (root) user, not as dev, so
-          # APP_ID/APP_PRIVATE_KEY never reach the agent's context.
-          node "$GITHUB_WORKSPACE/scripts/refresh-gh-token.js" &
+          # Runs as this step's own (root) user, not as the agent user, so
+          # APP_ID/APP_PRIVATE_KEY never reach the agent's context. Started
+          # from $TRUSTED_DIR (issue #421): it keeps running while the agent does.
+          node "$TRUSTED_DIR/scripts/refresh-gh-token.js" &
           REFRESHER_PID=$!
           trap 'kill "$REFRESHER_PID" 2>/dev/null || true; wait "$REFRESHER_PID" 2>/dev/null || true' EXIT
 
-          env -u APP_ID -u APP_PRIVATE_KEY -u GH_TOKEN -u GITHUB_TOKEN su dev -c '
-            export HOME="/home/dev"
+          env -u APP_ID -u APP_PRIVATE_KEY -u GH_TOKEN -u GITHUB_TOKEN su "$AGENT_USER" -c '
+            export HOME="$AGENT_HOME"
             export CLAUDE_CODE_OAUTH_TOKEN="$CLAUDE_CODE_OAUTH_TOKEN"
             export TG_BOT_TOKEN="$TG_BOT_TOKEN"
             export CHAT_ID="$CHAT_ID"
             cd "$TARGET_DIR"
             git config --global --add safe.directory "$TARGET_DIR"
-            PROMPT="$(cat /tmp/prompt.txt)"
+            PROMPT="$(cat "$RUN_DIR/prompt.txt")"
             claude -p "$PROMPT" --append-system-prompt "This is a one-shot headless run: no later turn will ever re-invoke you. Any background or async tool result you need must be polled to completion within this same turn, or it and the original request are permanently lost." --disallowedTools "Monitor,ScheduleWakeup,CronCreate,CronList,CronDelete" --output-format json --dangerously-skip-permissions > /tmp/result.json 2>&1 || true
           '
 
           kill "$REFRESHER_PID" 2>/dev/null || true
           wait "$REFRESHER_PID" 2>/dev/null || true
           trap - EXIT
+
+          # Nothing the agent started may outlive its step: the root steps
+          # below carry secrets in their env (issue #421). Fails closed.
+          bash "$TRUSTED_DIR/scripts/kill-agent-processes.sh"
 
           # The Telegram message is this agent's only output channel, so "no
           # send happened" is a failure, not a quiet success. Mirror
@@ -252,12 +283,26 @@ jobs:
           if [ ! -f /tmp/telegram-sent ]; then
             if [ "$IS_ERROR" = "false" ] && [ -n "$RESULT_TEXT" ]; then
               echo "::warning::No Telegram send detected during the session; sending its final answer as a fallback."
-              MESSAGE_TEXT="$RESULT_TEXT" node "$GITHUB_WORKSPACE/scripts/send-telegram.js"
+              rm -f /tmp/telegram-sent # may be an agent-planted symlink
+              MESSAGE_TEXT="$RESULT_TEXT" node "$TRUSTED_DIR/scripts/send-telegram.js"
             else
               echo "::error::__TITLE__ session failed and sent no Telegram report."
               exit 1
             fi
           fi
+
+      # Backstop for the in-step kill above: even when the session step died
+      # mid-way, no agent-user process may survive into the secret-holding
+      # steps below (issue #421). Fails the job if something survives SIGKILL.
+      - name: Terminate surviving agent-user processes
+        id: kill_agent
+        if: always()
+        run: |
+          exec >> "$LOG_FILE" 2>&1
+          KILLER="$TRUSTED_DIR/scripts/kill-agent-processes.sh"
+          [ -f "$KILLER" ] || KILLER="$GITHUB_WORKSPACE/scripts/kill-agent-processes.sh"
+          [ -f "$KILLER" ] || exit 0
+          bash "$KILLER"
 
       # {{#SAVE_REPORT}}
       # Saves the report (the text sent to Telegram, else the session's
@@ -266,15 +311,15 @@ jobs:
       # #390). Best-effort: always exits 0; only its redacted diagnostics
       # reach the public log, the report itself never does.
       - name: Save report
-        if: always()
+        if: always() && steps.kill_agent.outcome == 'success'
         continue-on-error: true
         run: |
           set +e
-          : "${LOG_FILE:=/tmp/run.log}"
+          : "${LOG_FILE:=/var/log/the-intern-run.log}"
           export REPORT_STARTED="$(cat /tmp/session-started 2>/dev/null)"
           export REPORT_COMMIT="$(cat /tmp/session-commit 2>/dev/null)"
           STDERR_FILE="$(mktemp)"
-          node "$GITHUB_WORKSPACE/scripts/save-agent-report.js" >> "$LOG_FILE" 2> "$STDERR_FILE"
+          node "$TRUSTED_DIR/scripts/save-agent-report.js" >> "$LOG_FILE" 2> "$STDERR_FILE"
           CODE=$?
           if [ "$CODE" -ne 0 ]; then
             echo "::warning::save-agent-report.js exited with code $CODE; the report may not have been saved."
@@ -300,13 +345,16 @@ jobs:
       # log — a crash here used to hide its cause inside $LOG_FILE, the very
       # file it then failed to upload.
       - name: Upload run log
-        if: always()
+        if: always() && steps.kill_agent.outcome == 'success'
         continue-on-error: true
         run: |
           set +e
-          : "${LOG_FILE:=/tmp/run.log}"
+          : "${LOG_FILE:=/var/log/the-intern-run.log}"
           STDERR_FILE="$(mktemp)"
-          node "$GITHUB_WORKSPACE/scripts/manage-run-log.js" >> "$LOG_FILE" 2> "$STDERR_FILE"
+          # Setup never ran = no target code ran: the workspace copy is safe.
+          LOGGER="$TRUSTED_DIR/scripts/manage-run-log.js"
+          [ -f "$LOGGER" ] || LOGGER="$GITHUB_WORKSPACE/scripts/manage-run-log.js"
+          node "$LOGGER" >> "$LOG_FILE" 2> "$STDERR_FILE"
           CODE=$?
           if [ "$CODE" -ne 0 ]; then
             echo "::warning::manage-run-log.js exited with code $CODE; the run log may not have been saved."
