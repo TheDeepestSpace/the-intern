@@ -539,6 +539,12 @@ function validateAgent(name, agent, spec, errors) {
     if (typeof agent[k] !== 'string') errors.push(`${where}.${k}: must be a string`);
     else checkVars(agent[k].split('|')[0], ctx, [], `${where}.${k}`, errors);
   }
+  // Scheduled sessions run the claude CLI with this value as is, so a
+  // misspelled pin would only fail at run time.
+  if (kind === 'schedule' && !isJob && typeof agent.model === 'string'
+      && !/^(default|opus|sonnet|haiku|fable|claude-[a-z0-9-]+)$/.test(agent.model)) {
+    errors.push(`${where}.model: '${agent.model}' is not a Claude model id (claude-*) or alias`);
+  }
   if (agent.timeout !== undefined && parseDuration(agent.timeout) === null) errors.push(`${where}.timeout: like 30s|60m|2h`);
   if (agent.limits !== undefined) validateLimits(agent.limits, `${where}.limits`, errors);
 

@@ -67,6 +67,7 @@ describe('optimizer (write-scoped scheduled session)', () => {
   it('is tbgwaf-only, every 2 days', () => {
     expect(spec.agents.optimizer.trigger.schedule.projects).toEqual(['tbgwaf']);
     expect(spec.agents.optimizer.trigger.schedule.cron).toBe('15 3 */2 * *');
+    expect(spec.agents.optimizer.model).toBe('claude-opus-5-5');
   });
 });
 

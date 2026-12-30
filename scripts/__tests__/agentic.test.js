@@ -168,6 +168,9 @@ describe('validation', () => {
     secrets: [TG_BOT_TOKEN]
 `;
     expect(errs(ok)).toEqual([]);
+    // A pinned model must be a spelling the claude CLI recognizes.
+    expect(errs(`${ok}    model: claude-opus-5-5\n`)).toEqual([]);
+    expect(errs(`${ok}    model: opus-5-5\n`).join()).toMatch(/not a Claude model id/);
     // Default-deny: every pickable project must be a declared alias.
     expect(errs(ok.replace('[proj, data]', '[proj, ghost]')).join()).toMatch(/undefined repo alias 'ghost'/);
     expect(errs(ok.replace('[proj, data]', '[]')).join()).toMatch(/projects: non-empty list/);
