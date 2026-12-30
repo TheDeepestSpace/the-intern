@@ -11,9 +11,11 @@ itself. This doc is the contract the dashboard ingest is built against.
   **root**, from the trusted script copy (like `refresh-gh-token.js`). The agent
   runs as the sudo-less `$AGENT_USER` (`scripts/setup-agent-isolation.sh`, #421),
   so it never sees the OIDC request vars or the run token, and cannot read them
-  from root's `/proc`. When the agent run ends, the vars are unset and blanked via
-  `$GITHUB_ENV`, so later root steps don't see them. `GITHUB_ENV`/`GITHUB_PATH`
-  are also stripped from the agent.
+  from root's `/proc`. The runner injects the vars into every script step
+  (`$GITHUB_ENV` cannot override them), so each step after the agent run `unset`s
+  them first. That keeps them out of child processes' env, but is not a boundary
+  against code running as root. `GITHUB_ENV`/`GITHUB_PATH` are also stripped from
+  the agent.
 - Killed with SIGTERM when the agent CLI exits. It then reads once more, queues
   `status: finished` and flushes. This is capped at about 10 s.
 - Sources:
@@ -28,7 +30,7 @@ itself. This doc is the contract the dashboard ingest is built against.
 
 | Variable | Meaning |
 |---|---|
-| `DASHBOARD_INGEST_URL` | Base URL, e.g. `https://dash.example`. **Unset = no-op.** |
+| `DASHBOARD_INGEST_URL` | Base URL, e.g. `https://dash.example`. Must be `https`. **Unset = no-op.** |
 | `DASHBOARD_OIDC_AUDIENCE` | OIDC `aud`. Defaults to the origin of `DASHBOARD_INGEST_URL`. |
 | `LIVE_MONITOR_LOCAL` | `1` = also append events as JSONL to `/var/log/live-monitor.jsonl` (root-owned), for testing without the dashboard. |
 

@@ -19,6 +19,7 @@
 // dropped or disabled; this process never fails the job or blocks the agent.
 const fs = require('fs');
 const path = require('path');
+const { StringDecoder } = require('string_decoder');
 const { redactSecrets } = require('./manage-run-log.js');
 
 const SUMMARY_MAX = 200;
@@ -39,7 +40,7 @@ const MAX_LINE_BYTES = 1024 * 1024;
 // useful in a one-line activity summary anyway.
 const EXTRA_PATTERNS = [
   // Quoted values run to the closing quote (any content, incl. spaces); unquoted stop at whitespace.
-  [/\b([A-Za-z0-9_]*(?:token|secret|password|passwd|api[_-]?key|private[_-]?key|credentials?))(["']?\s*[:=]\s*)(?:"(?:[^"\\]|\\.)*"|'[^']*'|[^\s"',;]{6,})/gi, '$1$2***'],
+  [/\b([A-Za-z0-9_]*(?:token|secret|password|passwd|api[_-]?key|private[_-]?key|credentials?))(["']?\s*[:=]\s*)(?:"(?:[^"\\]|\\.)*"|'[^']*'|[^\s"',;]+)/gi, '$1$2***'],
   [/\bhttps?:\/\/[^\s/:@]+:[^\s/@]+@/gi, 'https://***@'],
   // No `/` in the class so long file paths stay readable.
   [/\b[A-Za-z0-9+_-]{40,}={0,2}/g, '***'],
@@ -160,21 +161,21 @@ function openSafe(file, expectedUid) {
 }
 
 function createTailer({ expectedUid } = {}) {
-  const state = new Map(); // file -> { offset, partial, skipping }
+  const state = new Map(); // file -> { offset, partial, skipping, decoder }
   return function readNewLines(file) {
-    const s = state.get(file) || { offset: 0, partial: '', skipping: false };
+    const s = state.get(file) || { offset: 0, partial: '', skipping: false, decoder: new StringDecoder('utf8') };
     state.set(file, s);
     const h = openSafe(file, expectedUid);
     if (!h) return [];
     const lines = [];
     try {
-      if (h.size < s.offset) { s.offset = 0; s.partial = ''; s.skipping = false; } // truncated
+      if (h.size < s.offset) { s.offset = 0; s.partial = ''; s.skipping = false; s.decoder = new StringDecoder('utf8'); } // truncated
       const len = Math.min(h.size - s.offset, MAX_READ_BYTES);
       if (len <= 0) return [];
       const buf = Buffer.alloc(len);
       const n = fs.readSync(h.fd, buf, 0, len, s.offset);
       s.offset += n;
-      const parts = (s.partial + buf.subarray(0, n).toString('utf8')).split('\n');
+      const parts = (s.partial + s.decoder.write(buf.subarray(0, n))).split('\n');
       s.partial = parts.pop();
       for (const p of parts) {
         if (s.skipping) { s.skipping = false; continue; }
@@ -289,7 +290,10 @@ async function fetchOidcToken(env, audience, fetchImpl) {
 // MAX_CONSECUTIVE_FAILURES batch failures in a row, disable the sink.
 function createHttpSink({ env = process.env, fetchImpl = fetch, log = console.log } = {}) {
   const base = String(env.DASHBOARD_INGEST_URL).replace(/\/+$/, '');
-  const audience = env.DASHBOARD_OIDC_AUDIENCE || new URL(base).origin;
+  const url = new URL(base);
+  // Both the OIDC JWT and the run token travel to this URL.
+  if (url.protocol !== 'https:') throw new Error('DASHBOARD_INGEST_URL must use https');
+  const audience = env.DASHBOARD_OIDC_AUDIENCE || url.origin;
   const runId = String(env.GITHUB_RUN_ID || '');
   const runAttempt = String(env.GITHUB_RUN_ATTEMPT || '1');
   let token = null;

@@ -307,3 +307,34 @@ describe('no-op path', () => {
     expect(buildSinks(cfg)).toHaveLength(1);
   });
 });
+
+describe('review hardening', () => {
+  it('masks short unquoted secrets and short Authorization credentials', () => {
+    expect(redact('password=admin', {})).toBe('password=***');
+    expect(redact('Authorization: Basic dXNlcjpwYXNz', {})).toBe('Authorization: Basic ***');
+    expect(redact('Authorization: Bearer abc', {})).toBe('Authorization: Bearer ***');
+    expect(redact('Basic usage notes', {})).toBe('Basic usage notes');
+  });
+
+  it('keeps a UTF-8 character split across reads, and resets on truncation', () => {
+    const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'lm-utf8-')), 't.jsonl');
+    const bytes = Buffer.from('café\n');
+    const read = createTailer();
+    fs.writeFileSync(file, bytes.subarray(0, 4));
+    expect(read(file)).toEqual([]);
+    fs.appendFileSync(file, bytes.subarray(4));
+    expect(read(file)).toEqual(['café']);
+    fs.appendFileSync(file, bytes.subarray(0, 4));
+    expect(read(file)).toEqual([]);
+    fs.writeFileSync(file, 'ok\n');
+    expect(read(file)).toEqual(['ok']);
+  });
+
+  it('rejects a non-https ingest URL before any request', () => {
+    const fetchImpl = vi.fn();
+    const env = { DASHBOARD_INGEST_URL: 'http://dash.example' };
+    expect(() => createHttpSink({ env, fetchImpl })).toThrow('https');
+    expect(buildSinks(resolveConfig(env), { env, fetchImpl, log: () => {} })).toEqual([]);
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+});

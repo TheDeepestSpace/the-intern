@@ -57,6 +57,9 @@ const TOKEN_PATTERNS = [
   /\bbot\d{6,}:[A-Za-z0-9_-]{30,}/g,
   /\b\d{6,}:[A-Za-z0-9_-]{35}\b/g,
   /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g,
+  // Any length in an Authorization header; bare mentions need 16+ chars so
+  // prose like "Basic usage" survives.
+  /\b(Authorization["']?\s*[:=]\s*["']?(?:Bearer|Basic|token))\s+[A-Za-z0-9._~+\/=-]+/gi,
   /\b(Bearer|Basic|token)\s+[A-Za-z0-9._~+\/=-]{16,}/gi,
 ];
 const SECRET_ENV_NAME = /(TOKEN|SECRET|PASSWORD|PASSWD|PRIVATE_KEY|API_KEY|_KEY$|CREDENTIAL|AUTH)/i;

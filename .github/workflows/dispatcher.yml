@@ -847,14 +847,10 @@ jobs:
           node "$TRUSTED_DIR/scripts/live-monitor.js" &
           MONITOR_PID=$!
           stop_bg() {
-            # The OIDC request vars are injected into every step of this job and
-            # only the monitor above needs them. Once the agent run is over, the
-            # later root steps run git/node against a workspace the agent
-            # controlled, so blank the vars here and for every subsequent step.
+            # Only the monitor above needs the OIDC request vars. The runner
+            # injects them into every script step, so each later step in this
+            # job unsets them again (GITHUB_ENV cannot override them).
             unset ACTIONS_ID_TOKEN_REQUEST_URL ACTIONS_ID_TOKEN_REQUEST_TOKEN
-            if [ -n "$GITHUB_ENV" ]; then
-              printf 'ACTIONS_ID_TOKEN_REQUEST_URL=\nACTIONS_ID_TOKEN_REQUEST_TOKEN=\n' >> "$GITHUB_ENV" 2>/dev/null || true
-            fi
             [ -n "$REFRESHER_PID" ] && { kill "$REFRESHER_PID" 2>/dev/null || true; wait "$REFRESHER_PID" 2>/dev/null || true; }
             [ -n "$MONITOR_PID" ] && { kill "$MONITOR_PID" 2>/dev/null || true; wait "$MONITOR_PID" 2>/dev/null || true; }
             REFRESHER_PID= MONITOR_PID=
@@ -895,6 +891,7 @@ jobs:
         if: always()
         run: |
           exec >> "$LOG_FILE" 2>&1
+          unset ACTIONS_ID_TOKEN_REQUEST_URL ACTIONS_ID_TOKEN_REQUEST_TOKEN
           KILLER="$TRUSTED_DIR/scripts/kill-agent-processes.sh"
           [ -f "$KILLER" ] || KILLER="$GITHUB_WORKSPACE/scripts/kill-agent-processes.sh"
           [ -f "$KILLER" ] || exit 0
@@ -908,6 +905,7 @@ jobs:
         continue-on-error: true
         run: |
           exec >> "$LOG_FILE" 2>&1
+          unset ACTIONS_ID_TOKEN_REQUEST_URL ACTIONS_ID_TOKEN_REQUEST_TOKEN
           node "$TRUSTED_DIR/scripts/mint-installation-token.js"
         env:
           APP_ID: ${{ secrets.APP_ID }}
@@ -925,6 +923,7 @@ jobs:
         continue-on-error: true
         run: |
           exec >> "$LOG_FILE" 2>&1
+          unset ACTIONS_ID_TOKEN_REQUEST_URL ACTIONS_ID_TOKEN_REQUEST_TOKEN
           node "$TRUSTED_DIR/scripts/trigger-pr-review.js"
         env:
           APP_ID: ${{ secrets.APP_ID }}
@@ -947,6 +946,7 @@ jobs:
         if: always() && needs.detect-image.outputs.is_review == 'true' && steps.review_token.outputs.token != '' && steps.kill_agent.outcome == 'success'
         run: |
           exec >> "$LOG_FILE" 2>&1
+          unset ACTIONS_ID_TOKEN_REQUEST_URL ACTIONS_ID_TOKEN_REQUEST_TOKEN
           node "$TRUSTED_DIR/scripts/post-review.js"
         env:
           GH_TOKEN: ${{ steps.review_token.outputs.token }}
@@ -968,6 +968,7 @@ jobs:
         continue-on-error: true
         run: |
           exec >> "$LOG_FILE" 2>&1
+          unset ACTIONS_ID_TOKEN_REQUEST_URL ACTIONS_ID_TOKEN_REQUEST_TOKEN
           node "$TRUSTED_DIR/scripts/mint-installation-token.js"
         env:
           APP_ID: ${{ secrets.APP_ID }}
@@ -981,6 +982,7 @@ jobs:
         continue-on-error: true
         run: |
           exec >> "$LOG_FILE" 2>&1
+          unset ACTIONS_ID_TOKEN_REQUEST_URL ACTIONS_ID_TOKEN_REQUEST_TOKEN
           [ -f "$RUN_DIR/sweep-since.txt" ] || exit 0
           SWEEP_SINCE="$(cat "$RUN_DIR/sweep-since.txt")" node "$TRUSTED_DIR/scripts/sweep-comment-headers.js"
         env:
@@ -999,6 +1001,7 @@ jobs:
         if: needs.detect-image.outputs.target_repo != '' && needs.detect-image.outputs.actions_count != '0'
         run: |
           exec >> "$LOG_FILE" 2>&1
+          unset ACTIONS_ID_TOKEN_REQUEST_URL ACTIONS_ID_TOKEN_REQUEST_TOKEN
           node "$TRUSTED_DIR/scripts/execute-actions.js"
         env:
           APP_ID: ${{ secrets.APP_ID }}
@@ -1031,6 +1034,7 @@ jobs:
         working-directory: target
         run: |
           exec >> "$LOG_FILE" 2>&1
+          unset ACTIONS_ID_TOKEN_REQUEST_URL ACTIONS_ID_TOKEN_REQUEST_TOKEN
           # The agent owned this checkout: neutralize its .git/config and
           # hooks before any root git command runs in it (issue #421).
           bash "$TRUSTED_DIR/scripts/harden-git-checkout.sh" "$(pwd)"
@@ -1047,6 +1051,7 @@ jobs:
         continue-on-error: true
         run: |
           exec >> "$LOG_FILE" 2>&1
+          unset ACTIONS_ID_TOKEN_REQUEST_URL ACTIONS_ID_TOKEN_REQUEST_TOKEN
           node "$TRUSTED_DIR/scripts/notify-failure.js"
         env:
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
@@ -1074,6 +1079,7 @@ jobs:
         if: always() && needs.detect-image.outputs.target_repo != '' && needs.detect-image.outputs.backend == 'codex' && steps.kill_agent.outcome == 'success'
         run: |
           exec >> "$LOG_FILE" 2>&1
+          unset ACTIONS_ID_TOKEN_REQUEST_URL ACTIONS_ID_TOKEN_REQUEST_TOKEN
           node "$TRUSTED_DIR/scripts/rotate-codex-auth.js" persist
         env:
           APP_ID: ${{ secrets.APP_ID }}
@@ -1085,6 +1091,7 @@ jobs:
         if: needs.detect-image.outputs.target_repo != '' && needs.detect-image.outputs.issue_number != '' && needs.detect-image.outputs.is_review != 'true'
         run: |
           exec >> "$LOG_FILE" 2>&1
+          unset ACTIONS_ID_TOKEN_REQUEST_URL ACTIONS_ID_TOKEN_REQUEST_TOKEN
           node "$TRUSTED_DIR/scripts/manage-summaries.js" save
         env:
           TARGET_REPO: ${{ needs.detect-image.outputs.target_repo }}
@@ -1103,6 +1110,7 @@ jobs:
         continue-on-error: true
         run: |
           exec >> "$LOG_FILE" 2>&1
+          unset ACTIONS_ID_TOKEN_REQUEST_URL ACTIONS_ID_TOKEN_REQUEST_TOKEN
           node "$TRUSTED_DIR/scripts/manage-usage-stats.js" || true
         env:
           USAGE_BACKEND: ${{ needs.detect-image.outputs.backend }}
@@ -1117,6 +1125,7 @@ jobs:
         continue-on-error: true
         run: |
           exec >> "$LOG_FILE" 2>&1
+          unset ACTIONS_ID_TOKEN_REQUEST_URL ACTIONS_ID_TOKEN_REQUEST_TOKEN
           node "$TRUSTED_DIR/scripts/manage-run-status.js" end || true
         env:
           RUN_STATUS_TARGET: ${{ needs.detect-image.outputs.target_repo }}
@@ -1144,6 +1153,7 @@ jobs:
         continue-on-error: true
         run: |
           set +e
+          unset ACTIONS_ID_TOKEN_REQUEST_URL ACTIONS_ID_TOKEN_REQUEST_TOKEN
           : "${LOG_FILE:=/var/log/the-intern-run.log}"
           STDERR_FILE="$(mktemp)"
           # Setup never ran = no target code ran: the workspace copy is safe.
