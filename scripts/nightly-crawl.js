@@ -711,6 +711,12 @@ async function act(env = process.env, deps = {}) {
     ciNeverStarted: (planOut.ciRetriggers || []).filter((c) => c.action === 'never-started'),
     noCiExpected: (planOut.ciRetriggers || []).filter((c) => c.action === 'no-ci-expected'),
   };
+  // Counts from the cleanup-runs job (issue #425); absent if that job died.
+  try {
+    events.runCleanup = JSON.parse(fs.readFileSync(env.RUN_CLEANUP_FILE || 'run-cleanup.json', 'utf8'));
+  } catch {
+    events.runCleanup = null;
+  }
   const mutations = [];
   const mergeMethods = new Map();
   let working = state;

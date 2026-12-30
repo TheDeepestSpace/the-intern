@@ -481,8 +481,9 @@ agents:
     timeout: 30m   # the per-PR review job; plan/act are short
     concurrency: nightly-crawl   # plan and act write shared state; never overlap
     secrets: [APP_ID, APP_PRIVATE_KEY, DATA_REPO_TOKEN, CLAUDE_CODE_OAUTH_TOKEN, TG_BOT_TOKEN, TG_ADMIN_CHAT_ID]
-    permissions: { contents: write, issues: write }
+    permissions: { contents: write, issues: write, actions: write }   # actions: the cleanup-runs job only
     settings:
+      agent_run_min_age_minutes: 60   # completed agent runs older than this are deleted each night (issue #425)
       max_reviews: 20            # review agents per night; the rest wait (env MAX_REVIEWS overrides)
       mergeable_poll_attempts: 4
       mergeable_poll_delay_ms: 1500

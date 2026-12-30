@@ -126,7 +126,7 @@ describe('schema: schedule inputs / id-token', () => {
     expect(e.join('\n')).toMatch(/inputs\.dry_run\.type/);
   });
   it('rejects id-token on a non-job agent', () => {
-    const e = errorsFor("permissions: { contents: write, issues: write }\n    settings:\n      max_reviews", "permissions: { contents: write, issues: write, bogus: read }\n    settings:\n      max_reviews");
+    const e = errorsFor("permissions: { contents: write, issues: write, actions: write }", "permissions: { contents: write, issues: write, bogus: read }");
     expect(e.join('\n')).toMatch(/permissions\.bogus/);
   });
 });

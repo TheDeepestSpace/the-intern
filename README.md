@@ -305,14 +305,50 @@ installation set the worker serves webhooks for. Three phases, all driven by
    "CI green" means every check run on the head commit completed without
    failure and the combined status isn't failing; a commit with no checks at
    all is *not* green.
-3. **Report** — a log of everything merged (repo, PR, package, from → to,
+3. **Agent-run cleanup** (`cleanup-runs` job, `scripts/cleanup-agent-runs.js`)
+   — deletes whole workflow runs (logs, job names, artifacts) of the agent
+   workflows once they are completed and older than
+   `agent_run_min_age_minutes` (agentic.yaml, default 60), so an agent run
+   lives about a day at most. See [Agent run retention](#agent-run-retention).
+4. **Report** — a log of everything merged (repo, PR, package, from → to,
    security/regular, verdict summary) plus anything flagged, confirmed, or
-   dispatched. Nothing is sent on a no-op night.
+   dispatched, and the agent-run deletion counts. Nothing is sent on a no-op
+   night (routine deletions alone don't count; failed ones do).
 
 State (verdicts keyed by diff hash, confirmation timestamps, conflict
 dedupe) persists on the `state/nightly-crawl` branch of the-intern-data via
 `scripts/manage-nightly-crawl-state.js`, so the 2-day clock survives
 between runs. Verdicts and the plan are also kept as run artifacts.
+
+### Agent run retention
+
+This repo is public and its agent workflows work on private repos, so their
+runs must not stay around. The nightly crawl deletes them (issue #425); every
+other workflow keeps the repo's normal Actions retention.
+
+| Workflow | Runs deleted nightly | Why |
+| --- | --- | --- |
+| `dispatcher.yml`, `specage.yml`, `telegram-session.yml` | yes | agent sessions on served repos |
+| `security-researcher.yml`, `dead-code-hunter.yml` | yes | scheduled LLM sessions on (private) projects |
+| `nightly-crawl.yml` | yes (never the run in progress) | review agents; job names carry repo and PR titles |
+| `repo-schedules.yml`, `usage-limit-poller.yml`, `cleanup-data-branches.yml` | yes | log private `owner/repo#N` / job keys |
+| `ci.yaml`, `docker-build.yml`, `docker-image.yml`, `pr-review-gate.yml`, `trigger-coderabbit-for-bot-prs.yml` | never | CI, image builds, PR checks |
+| `deploy-worker.yml`, `update-model-list.yml` | never | no private content |
+
+- The lists live in `scripts/cleanup-agent-runs.js` (`CLEAN_WORKFLOWS` /
+  `KEEP_WORKFLOWS`); a test fails until a new workflow file is put in one.
+- Only `completed` runs that finished at least `agent_run_min_age_minutes`
+  ago (default 60 = 1 hour) are deleted; with the nightly schedule an agent
+  run is gone within about 25 hours. Queued, in-progress and waiting runs are
+  skipped.
+- The job is the only one with `actions: write`, holds no other secret, runs
+  no agent code, and logs counts only. `dry_run` counts without deleting.
+- Deleting a run deletes its artifacts too, so the crawl's own plan, verdict
+  and report artifacts last one day (the report itself is the issue comment).
+- **Repo setting:** with this in place, set Settings → Actions → General →
+  "Artifact and log retention" back to a normal value (e.g. 7 days). A 1-day
+  repo-wide retention also deletes CI runs on PRs, which makes the crawl
+  report "CI never started after retrigger".
 
 ### Secrets and variables
 
