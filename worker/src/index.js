@@ -107,7 +107,55 @@ export default {
     }
     return handleGitHub(request, env);
   },
+
+  // Cron Trigger (wrangler.toml [triggers]): GitHub's own cron for
+  // repo-schedules.yml runs hours apart, so the worker fires it hourly too.
+  async scheduled(controller, env, ctx) {
+    await triggerRepoSchedules(env);
+  },
 };
+
+// Fires workflow_dispatch on repo-schedules.yml (main) with an App
+// installation token. The workflow's GitHub cron stays as a backup; duplicate
+// ticks are safe (concurrency group + recorded lastFire). Failures are logged
+// and rethrown so the Cron Event shows as failed in the Cloudflare dashboard.
+const REPO_SCHEDULES_WORKFLOW = 'repo-schedules.yml';
+
+async function triggerRepoSchedules(env) {
+  const owner = env.AGENT_INFRA_OWNER || 'TheDeepestSpace';
+  const repo = env.AGENT_INFRA_REPO || 'the-intern';
+  try {
+    let installationId = env.AGENT_INFRA_INSTALLATION_ID;
+    if (!installationId) {
+      const appJwt = mintAppJwt(env.APP_ID, normalizeKey(getPrivateKey(env)));
+      installationId = await getInstallationIdForRepo(appJwt, `${owner}/${repo}`);
+    }
+    if (!installationId) throw new Error(`app not installed on ${owner}/${repo}`);
+    const token = await getInstallationToken(env, installationId);
+    const res = await fetch(
+      `https://api.github.com/repos/${owner}/${repo}/actions/workflows/${REPO_SCHEDULES_WORKFLOW}/dispatches`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          Accept: 'application/vnd.github+json',
+          'User-Agent': 'the-intern-bot-relay',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ ref: 'main' }),
+      }
+    );
+    if (!res.ok) {
+      const errBody = (await res.text()).slice(0, 500);
+      throw new Error(`dispatch failed (${res.status}): ${errBody}`);
+    }
+    console.log(`repo-schedules tick dispatched (${res.status})`);
+    return res.status;
+  } catch (err) {
+    console.error(`repo-schedules tick failed: ${err.message}`);
+    throw err;
+  }
+}
 
 // Splits a comma-separated env value, trimming and dropping blanks, so a
 // value like " , " counts as empty.

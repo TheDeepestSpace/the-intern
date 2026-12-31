@@ -60,6 +60,16 @@ describe('planTick', () => {
     const b = planTick({ repos: [repo(file(JOB))], state: a.state, now: now + 600000 });
     expect(b.dispatches).toHaveLength(0);
   });
+  it('duplicate ticks in one slot (worker cron + GitHub cron) fire once', () => {
+    // Worker tick at 03:02, then GitHub's (late) cron tick for the same hour.
+    const a = planTick({ repos: [repo(file(JOB))], now: T('2026-01-02T03:02:00Z') });
+    expect(a.dispatches).toHaveLength(1);
+    const b = planTick({ repos: [repo(file(JOB))], state: a.state, now: T('2026-01-02T03:07:00Z') });
+    expect(b.dispatches).toHaveLength(0);
+    const c = planTick({ repos: [repo(file(JOB))], state: b.state, now: T('2026-01-02T05:40:00Z') });
+    expect(c.dispatches).toHaveLength(0);
+    expect(c.state['o/r#daily']).toEqual(a.state['o/r#daily']);
+  });
   it('fires again at the next cron time', () => {
     const a = planTick({ repos: [repo(file(JOB))], now });
     const b = planTick({ repos: [repo(file(JOB))], state: a.state, now: now + 86400000 });
