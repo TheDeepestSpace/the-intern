@@ -58,7 +58,9 @@ report to that orphan branch of the-intern-data, one file per run, see
 `scripts/save-agent-report.js`). Because nobody watches a cron run, its reach
 is locked down harder than event-triggered agents: `access` may never use
 `'*'`, only declared `repos:` aliases or `$trigger.schedule.project`, and that
-pick is always `scope: read` (the validator rejects anything wider).
+pick is `scope: read` (the validator rejects anything wider) unless the
+agent's `projects` lists exactly one repo, which may opt into `read/write`
+(`optimizer`); the generator then mints a contents + pull-requests write token.
 
 `trigger.schedule.projects` lists the `repos:` aliases the run picks its target
 from — statelessly: a hash of the date indexes the list, so re-runs on the same
@@ -83,6 +85,11 @@ shape: one stateless date-hash pick from the-intern/specage/tbgwaf, read-only
 token, and a Telegram-only report of verified unused code
 (`instructions/dead-code-hunter.md`). Onboarding another project = adding its alias to `repos:`
 and to the agent's `projects` list (the app must be installed on it).
+
+`optimizer` (`optimizer.yml`, every 2 days at 03:15 UTC) is the exception to
+read-only: a performance engineer for tbgwaf only that lands ONE measured
+`perf:` PR per run (or none), skips while its previous PR is open, and logs
+past work in tbgwaf's `.the-intern/optimized.md` (`instructions/optimizer.md`).
 
 ### Generated schedule workflows
 
@@ -133,6 +140,63 @@ list by `scripts/refresh-gh-token.js`):
 - A branch capture used as a repo must be a declared alias (onboarding a
   project = adding it to `repos:`); owners outside `repos:`/`allowed_owners`
   are refused. Any unresolvable entry fails the run — never a partial scope.
+
+### Agent-user isolation
+
+Every agent-running job isolates the agent CLI and all target code (e.g.
+devcontainer `postStartCommand`) from the root steps that hold
+`APP_PRIVATE_KEY`/`DATA_REPO_TOKEN`/`TG_BOT_TOKEN`
+(`scripts/setup-agent-isolation.sh`, issue #421):
+
+- They run as `agent`, a user with no sudo/admin/wheel membership and a uid
+  that owns neither `$GITHUB_WORKSPACE` nor the runner's command files
+  (`$GITHUB_ENV` etc.) — the old `dev` user was uid 1001, which owns both on
+  hosted runners, so even without sudo it could rename root-owned `scripts/`
+  or append to `$GITHUB_ENV`. The step fails closed before any target code
+  runs if the agent user has any sudo rule or can write any of those paths or
+  a `PATH` directory (or an ancestor of one). Interactive devcontainers keep their sudo; only the
+  ephemeral agent containers strip it. A `postStartCommand` that needs root
+  (e.g. `sudo apt-get`) is deliberately unsupported.
+- Root steps that run after target code execute from a root-owned snapshot
+  of `scripts/` in `/opt/the-intern/trusted` (so does the long-running
+  `refresh-gh-token.js`), and root-written agent-read files (the prompt, run
+  scripts, the gh shim) live in root-owned `/opt/the-intern/run`, never /tmp.
+  The run log lives at `/var/log/the-intern-run.log` (root-owned; /tmp keeps
+  its sticky bit so root files there can't be swapped for symlinks).
+- Before any root git command touches a checkout the agent could write
+  (workspace backup, the Telegram convo commit),
+  `scripts/harden-git-checkout.sh` rejects `.git/commondir`, deletes nested
+  repos' `.git`, empties its hooks and replaces
+  `.git/config` with a minimal root-owned one, so agent-set `core.fsmonitor`,
+  filters, credential helpers or hooks never execute as root.
+- Root steps treat every agent-written file as untrusted, including its
+  type (issue #423). `scripts/lib/agent-file.js` is the only way they read
+  one (session result, `review-findings.json`, `agent-actions.jsonl`,
+  transcripts, Codex `auth.json`, `devcontainer.json`): it opens with
+  `O_NOFOLLOW | O_NONBLOCK`, requires a single-link regular file whose opened
+  descriptor resolves to exactly the requested path (no symlinked parent),
+  and caps the size. Shell steps go through `scripts/read-agent-file.js`
+  instead of `cat`/`jq`/`[ -f ]`. Saved summaries and crawl verdicts are
+  passed through token redaction first.
+- A prior run's workspace backup is agent-authored: the restore step runs
+  after the isolation setup and applies the patches as the agent user
+  (`RESTORE_AS_USER`); `manage-workspace-backup.js` refuses to apply them as
+  root, and does its own fetch/clear in a scratch repository.
+- The usage-limit poller never replays a stored dispatch as found: it
+  rebuilds it from an allowlist of workflows, inputs and event types and
+  pins the ref to the default branch (`rebuildDispatch` in
+  `scripts/pending-retries-store.js`).
+- `scripts/kill-agent-processes.sh` SIGKILLs every agent-user process after
+  the agent step (and again in an `always()` backstop step), failing the job
+  if anything survives; later secret-holding steps are then skipped.
+- CI's `agent-isolation-check` job runs the setup inside the real
+  `the-intern-dev` container on every push/PR and probes adversarially as the
+  agent user.
+
+Remaining exposure (by design, see issue #421's out-of-scope note): the job
+that runs the agent still holds the App key in root step env while the agent
+runs; moving the agent into a job that never holds the key is the stronger
+long-term design.
 
 ### Prompts
 

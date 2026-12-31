@@ -6,6 +6,8 @@ on:
     paths:
       - 'worker/**'
       - 'scripts/**'
+      - '.github/workflows/**'
+      - 'Dockerfile'
       - 'the-intern/**'
       - 'agentic.yaml'
       - 'package.json'
@@ -14,6 +16,8 @@ on:
     paths:
       - 'worker/**'
       - 'scripts/**'
+      - '.github/workflows/**'
+      - 'Dockerfile'
       - 'the-intern/**'
       - 'agentic.yaml'
       - 'package.json'
@@ -37,7 +41,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
 
@@ -66,7 +70,7 @@ jobs:
           persist-credentials: false
 
       - name: Set up Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
 
@@ -84,7 +88,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24.15.0
 
@@ -99,6 +103,92 @@ jobs:
 
       - name: Run tests
         run: npm test
+
+  # Real-container isolation check (issue #421): inside the same container
+  # image the agent jobs use, run scripts/setup-agent-isolation.sh (which
+  # already fails closed on sudo / writable trusted copy / writable runner
+  # command files) and then probe adversarially as the agent user. This is the
+  # closest CI can get to the production runner layout: a container job with
+  # the workspace and runner command files bind-mounted from the host runner.
+  agent-isolation-check:
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    container:
+      image: ghcr.io/thedeepestspace/the-intern-dev:latest
+      options: --user root
+    env:
+      AGENT_USER: agent
+      TRUSTED_DIR: /opt/the-intern/trusted
+      RUN_DIR: /opt/the-intern/run
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run isolation setup (fails closed on its own checks)
+        run: bash scripts/setup-agent-isolation.sh
+
+      - name: Adversarial probes as the agent user
+        run: |
+          set -e
+          expect_fail() {
+            if su "$AGENT_USER" -s /bin/bash -c "$1" >/dev/null 2>&1; then
+              echo "::error::agent user unexpectedly succeeded: $1"
+              exit 1
+            fi
+          }
+          expect_fail 'sudo -n true'
+          expect_fail "echo pwned >> '$TRUSTED_DIR/scripts/mint-installation-token.js'"
+          expect_fail "mv '$TRUSTED_DIR/scripts' '$TRUSTED_DIR/scripts.bak'"
+          expect_fail "touch '$RUN_DIR/planted'"
+          expect_fail "mv '$GITHUB_WORKSPACE/scripts' '$GITHUB_WORKSPACE/scripts.bak'"
+          expect_fail "echo 'PWNED=1' >> '$GITHUB_ENV'"
+          expect_fail "echo '/pwned' >> '$GITHUB_PATH'"
+          # Sticky /tmp: the agent user cannot replace a root-created file.
+          touch /tmp/isolation-root-file
+          expect_fail 'mv /tmp/isolation-root-file /tmp/isolation-renamed'
+          expect_fail 'rm /tmp/isolation-root-file'
+          [ -f /tmp/isolation-root-file ] || { echo "::error::root file vanished from /tmp"; exit 1; }
+          # Privileged reads of agent-written files: whatever the agent user
+          # plants where a root step expects a file — a symlink to a root-only
+          # file, a FIFO, a directory, a symlinked parent — root must get
+          # nothing back, and must not block.
+          install -m 0600 /dev/null /root/isolation-secret
+          echo "root-only-secret" > /root/isolation-secret
+          su "$AGENT_USER" -s /bin/bash -c '
+            set -e
+            mkdir -p /tmp/agent-plant/real && cd /tmp/agent-plant
+            ln -s /root/isolation-secret symlink
+            ln -s /proc/self/environ environ
+            mkfifo fifo
+            mkdir directory
+            echo data > real/file && ln -s real linked-parent
+            echo "{\"result\":\"ok\"}" > regular.json
+          '
+          READER="$TRUSTED_DIR/scripts/read-agent-file.js"
+          for planted in symlink environ fifo directory linked-parent/file missing; do
+            # Only a clean rejection (exit 1) passes; a timeout (124) or a crash must not.
+            RC=0
+            OUT="$(timeout 20 node "$READER" "/tmp/agent-plant/$planted" 2>/dev/null)" || RC=$?
+            if [ "$RC" -ne 1 ] || [ -n "$OUT" ]; then
+              echo "::error::root read an unsafe agent-planted file: $planted (exit $RC)"
+              exit 1
+            fi
+            RC=0
+            timeout 20 node "$READER" --exists "/tmp/agent-plant/$planted" || RC=$?
+            if [ "$RC" -ne 1 ]; then
+              echo "::error::root accepted an unsafe agent-planted file as present: $planted (exit $RC)"
+              exit 1
+            fi
+          done
+          [ "$(node "$READER" /tmp/agent-plant/regular.json)" = '{"result":"ok"}' ] || { echo "::error::root could not read a regular agent file"; exit 1; }
+          # Positive control: the agent user can still do its own work.
+          su "$AGENT_USER" -s /bin/bash -c 'touch "$HOME/ok" && mkdir -p /tmp/agent-work && echo data > /tmp/agent-work/f'
+          # And the trusted copy is actually complete enough to run from.
+          node "$TRUSTED_DIR/scripts/install-gh-wrapper.js" "$RUN_DIR/gh" >/dev/null
+          AGENT_USER="$AGENT_USER" bash "$TRUSTED_DIR/scripts/kill-agent-processes.sh"
+          echo "isolation checks passed"
 
   # The self-contained coordinator binary (issue #377). Stdlib-only Go module
   # (no go.sum), so the setup-go dependency cache is disabled.
@@ -140,7 +230,7 @@ jobs:
           persist-credentials: false
 
       - name: Set up Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24.15.0
 

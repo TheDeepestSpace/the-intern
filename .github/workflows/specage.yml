@@ -158,7 +158,7 @@ jobs:
 
       - name: Login to GHCR to pull base image
         if: steps.fallback_check.outputs.is_fallback != 'true'
-        uses: docker/login-action@81c6f93d4bc991e510b342a00b419b3bb4efc5c6 # v4.7.0
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: x-access-token
@@ -196,7 +196,7 @@ jobs:
 
       - name: Login to GHCR to check overlay image
         if: steps.fallback_check.outputs.is_fallback != 'true'
-        uses: docker/login-action@81c6f93d4bc991e510b342a00b419b3bb4efc5c6 # v4.7.0
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -259,12 +259,26 @@ jobs:
       image: ${{ needs.ensure-agent-overlay.outputs.image }}
       options: --user root
     env:
-      CODEX_HOME: /home/dev/.codex
+      # The isolated, sudo-less user the agent CLI and all target code run as
+      # (issue #421) — created by scripts/setup-agent-isolation.sh with a uid
+      # that owns neither the workspace nor the runner's command files.
+      AGENT_USER: agent
+      AGENT_HOME: /home/agent
+      CODEX_HOME: /home/agent/.codex
+      # Root-owned snapshot of scripts/ (+ node_modules) taken before any
+      # target code runs; every root step after that point executes from it.
+      TRUSTED_DIR: /opt/the-intern/trusted
+      # Root-owned dir for root-written, agent-read run files (prompt, run
+      # scripts, gh shim) — never under /tmp, where the agent user could
+      # pre-create them as symlinks for root to write through.
+      RUN_DIR: /opt/the-intern/run
       # Every `run:` step below redirects its own stdout/stderr into this file
       # instead of streaming to the public Actions log (issue #224); the
       # "Upload run log" step at the end of the job is the only
       # thing that ever reads it back out (to private the-intern-data, #335).
-      LOG_FILE: /tmp/run.log
+      # Root-owned location (not /tmp) so the agent user can't swap it for a
+      # symlink between root appends (issue #421).
+      LOG_FILE: /var/log/the-intern-run.log
     steps:
       - name: Checkout agent-infra
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -335,25 +349,26 @@ jobs:
           exec >> "$LOG_FILE" 2>&1
           npm ci --omit=dev --include=prod --no-audit --no-fund
 
-      # Factored out of "Run agent" (which used to do this inline, right before its
-      # own su-to-dev calls) so this same dev:dev ownership can also be relied on by
-      # the devcontainer postStartCommand step below (issue #207) — without either
-      # step duplicating a slightly-different copy of this logic.
-      - name: Ensure dev user and workspace ownership
+      # Creates the isolated agent user, revokes every sudo path, snapshots
+      # scripts/ into the root-owned $TRUSTED_DIR and fails closed if the
+      # agent user could still sudo or write runner-controlled paths (issue
+      # #421; supersedes the old dev-user setup, whose uid 1001 owned the
+      # workspace and whose sudoers fallback re-granted passwordless sudo). Must run
+      # before ANY target code (the postStartCommand step below is the first).
+      - name: Set up agent user isolation and workspace ownership
         if: needs.detect-image.outputs.workspace_repo != ''
         working-directory: target
         run: |
           exec >> "$LOG_FILE" 2>&1
           TARGET_DIR="$(pwd)"
-          # Ensure dev user exists and owns the workspace so it has write access
-          id -u dev >/dev/null 2>&1 || (useradd -m -s /bin/bash dev && echo '%sudo ALL=(ALL) NOPASSWD:ALL' >> /etc/sudoers)
+          bash "$GITHUB_WORKSPACE/scripts/setup-agent-isolation.sh"
 
-          if ! chown -R dev:dev "$TARGET_DIR" /tmp /home/dev; then
-            echo "::error::chown failed to grant the dev user write access to workspace directories"
+          if ! chown -R "$AGENT_USER:$AGENT_USER" "$TARGET_DIR"; then
+            echo "::error::chown failed to grant the agent user write access to the target checkout"
             exit 1
           fi
-          if ! su dev -c "test -w '$TARGET_DIR/.git'"; then
-            echo "::error::dev user still lacks write access to $TARGET_DIR/.git after chown; aborting before git config"
+          if ! su "$AGENT_USER" -c "test -w '$TARGET_DIR/.git'"; then
+            echo "::error::agent user still lacks write access to $TARGET_DIR/.git after chown; aborting before git config"
             ls -la "$TARGET_DIR/.git" 2>&1 || true
             exit 1
           fi
@@ -368,6 +383,9 @@ jobs:
       # continue-on-error is a second line of defense for that same case, since a
       # step killed by its own timeout-minutes can't be trusted to exit cleanly on
       # its own.
+      # Runs as the sudo-less agent user ($AGENT_USER): a postStartCommand
+      # that needs root (e.g. sudo apt-get) is deliberately unsupported now —
+      # it would be arbitrary target-repo code running as root (issue #421).
       - name: Run devcontainer postStartCommand
         if: needs.detect-image.outputs.workspace_repo != ''
         working-directory: target
@@ -375,7 +393,7 @@ jobs:
         continue-on-error: true
         run: |
           exec >> "$LOG_FILE" 2>&1
-          TARGET_DIR="$(pwd)" node "$GITHUB_WORKSPACE/scripts/run-devcontainer-poststart.js"
+          TARGET_DIR="$(pwd)" node "$TRUSTED_DIR/scripts/run-devcontainer-poststart.js"
 
       # Personal-account Codex login (~/.codex/auth.json) is the only supported auth
       # path for backend=codex — no API-key fallback. Restores the last-known-good
@@ -386,25 +404,26 @@ jobs:
       #
       # Deliberately placed after "Run devcontainer postStartCommand", not before
       # (PR #208 review): postStartCommand runs arbitrary target-repo code as the
-      # dev user, and the earlier "Ensure dev user and workspace ownership" chown
-      # already made /home/dev (and everything under it) dev-owned before that step
-      # ran. Restoring auth.json only now — after postStartCommand has already run —
-      # means there's nothing under dev's ownership for it to read; the chown here
-      # grants dev ownership of $CODEX_HOME (created fresh by this restore step,
-      # running as root — codex exec needs to write into it too, e.g. session/state
-      # files, not just read auth.json), immediately before "Run agent" (the only
-      # step that needs it) rather than for postStartCommand's entire runtime.
+      # agent user. Restoring auth.json only now — after postStartCommand has
+      # already run — means there's nothing under the agent user's ownership for
+      # it to read; the chown here grants the agent user ownership of $CODEX_HOME
+      # (created fresh by this restore step, running as root — codex exec needs
+      # to write into it too, e.g. session/state files, not just read auth.json),
+      # immediately before "Run agent" (the only step that needs it) rather than
+      # for postStartCommand's entire runtime.
       # Restore/chown failures are logged but non-fatal so the job still reaches
       # "Run agent" (which then fails cleanly on missing credentials) instead of
       # aborting silently and skipping the failure-notification flow below.
+      # Runs from $TRUSTED_DIR: target code has already run by this point.
       - name: Restore Codex auth.json from secret
         if: needs.detect-image.outputs.workspace_repo != '' && needs.detect-image.outputs.backend == 'codex'
         run: |
           exec >> "$LOG_FILE" 2>&1
-          node scripts/rotate-codex-auth.js restore || echo "::warning::Codex auth.json restore failed; codex exec will fail without valid credentials"
-          if [ -d "$CODEX_HOME" ]; then
-            chown -R dev:dev "$CODEX_HOME" || echo "::warning::Failed to chown Codex home to dev; codex exec will fail to read/write it"
-          fi
+          # Written as the agent user (secret over stdin): the agent owns its
+          # home, so a root write could follow a planted symlink.
+          printf '%s' "$CODEX_AUTH_JSON" | env -i PATH="$PATH" CODEX_HOME="$CODEX_HOME" TRUSTED_DIR="$TRUSTED_DIR" \
+            su "$AGENT_USER" -s /bin/bash -c 'CODEX_AUTH_JSON="$(cat)" node "$TRUSTED_DIR/scripts/rotate-codex-auth.js" restore' \
+            || echo "::warning::Codex auth.json restore failed; codex exec will fail without valid credentials"
         env:
           CODEX_AUTH_JSON: ${{ secrets.CODEX_AUTH_JSON }}
 
@@ -449,14 +468,15 @@ jobs:
           # from agentic.yaml, then the runtime-assembled parts (access list,
           # declared actions, shared-style.md) and "New request:" + the facts
           # of the push (repo, branch, commit, message). See assemble-prompt.js.
+          # Written into root-owned $RUN_DIR, from the trusted copy (issue #421).
           rm -f "$AGENT_ACTIONS_FILE"
           AGENT_FILE=../agent.json \
           CLEAN_PROMPT_FILE=../clean_prompt.txt \
           PROMPT_FILE_TEXT=../prompt_file.txt \
           STYLE_FILE=../instructions/shared-style.md \
           SCRIPTS_DIR="$GITHUB_WORKSPACE/scripts" \
-          OUT_FILE=/tmp/prompt.txt MODEL_OUT_FILE=/tmp/model.txt \
-            node "$GITHUB_WORKSPACE/scripts/assemble-prompt.js"
+          OUT_FILE="$RUN_DIR/prompt.txt" MODEL_OUT_FILE="$RUN_DIR/model.txt" \
+            node "$TRUSTED_DIR/scripts/assemble-prompt.js"
 
           # Extraction logic written to its own file (not inlined via jq, which isn't guaranteed to
           # be present in every target image) so result.json parsing has no external dependency.
@@ -465,6 +485,7 @@ jobs:
           # still writes session_result.txt into target/ (cwd).
           node -e '
             const fs = require("fs");
+            const runDir = process.env.RUN_DIR || "/opt/the-intern/run";
             const lines = [
               "const fs = require(\"fs\");",
               "let output = \"\";",
@@ -478,7 +499,7 @@ jobs:
               "}",
               "fs.writeFileSync(\"session_result.txt\", output);",
             ];
-            fs.writeFileSync("/tmp/extract-result.js", lines.join("\n"));
+            fs.writeFileSync(runDir + "/extract-result.js", lines.join("\n"));
           '
 
           # codex exec has no --output-format json like claude; instead it streams
@@ -489,6 +510,7 @@ jobs:
           # failure-detection step below work unmodified for either backend.
           node -e '
             const fs = require("fs");
+            const runDir = process.env.RUN_DIR || "/opt/the-intern/run";
             const lines = [
               "const fs = require(\"fs\");",
               "const exitCode = process.argv[2];",
@@ -497,12 +519,12 @@ jobs:
               "const isError = exitCode !== \"0\" || !finalMessage.trim();",
               "fs.writeFileSync(\"/tmp/result.json\", JSON.stringify({ result: finalMessage, is_error: isError }, null, 2));",
             ];
-            fs.writeFileSync("/tmp/normalize-codex-result.js", lines.join("\n"));
+            fs.writeFileSync(runDir + "/normalize-codex-result.js", lines.join("\n"));
           '
 
-          # dev user creation + chown already happened in "Ensure dev user and
-          # workspace ownership" above, shared with the devcontainer postStartCommand
-          # step (issue #207).
+          # Agent user creation + chown already happened in "Set up agent user
+          # isolation and workspace ownership" above, shared with the
+          # devcontainer postStartCommand step (issue #207).
 
           # Written to a file (rather than inlined into `su -c '...'`) to avoid fragile nested-quote
           # escaping — a previous inline version silently truncated the script at the jq filter's
@@ -510,7 +532,7 @@ jobs:
           #
           # Backend invocation differs (claude vs codex), but both are run with their
           # sandboxing/approval prompts fully disabled — the isolation here comes from
-          # the ephemeral container and non-root dev user, not from the CLI's own
+          # the ephemeral container and non-root agent user, not from the CLI's own
           # permission system, same trust model on both backends.
           node -e '
             const fs = require("fs");
@@ -538,7 +560,7 @@ jobs:
               }
               if (modelResult.valid) {
                 claudeModelFlag = " " + modelResult.flag;
-                modelSetupLine = "MODEL=\"$(cat /tmp/model.txt)\"";
+                modelSetupLine = "MODEL=\"$(cat " + (process.env.RUN_DIR || "/opt/the-intern/run") + "/model.txt)\"";
               }
             } else {
               const modelResult = buildCodexModelFlag(process.env.MODEL);
@@ -547,7 +569,7 @@ jobs:
               }
               if (modelResult.valid) {
                 codexModelFlag = modelResult.flag;
-                modelSetupLine = "MODEL=\"$(cat /tmp/model.txt)\"";
+                modelSetupLine = "MODEL=\"$(cat " + (process.env.RUN_DIR || "/opt/the-intern/run") + "/model.txt)\"";
               }
             }
 
@@ -558,12 +580,14 @@ jobs:
             // this change).
             const codexModelFlags = `${codexModelFlag || "-c model=\\\"gpt-5.6-sol\\\""} -c model_reasoning_effort=\\\"xhigh\\\"`;
 
+            const runDir = process.env.RUN_DIR || "/opt/the-intern/run";
+            const agentHome = process.env.AGENT_HOME || "/home/agent";
             const runLines = backend === "codex"
               ? [
                   `codex exec --dangerously-bypass-approvals-and-sandbox ${codexModelFlags} --json --output-last-message /tmp/codex-final.txt \"$PROMPT\" > /tmp/codex-events.jsonl 2>&1`,
                   "CODEX_EXIT=$?",
                   "set -e",
-                  "node /tmp/normalize-codex-result.js \"$CODEX_EXIT\" || true",
+                  `node ${runDir}/normalize-codex-result.js \"$CODEX_EXIT\" || true`,
                 ]
               : [
                   `claude -p \"$PROMPT\" --append-system-prompt \"This is a one-shot headless run: no later turn will ever re-invoke you. Any background or async tool result you need must be polled to completion within this same turn, or it and the original request are permanently lost.\" --disallowedTools \"Monitor,ScheduleWakeup,CronCreate,CronList,CronDelete\" --output-format json --dangerously-skip-permissions${claudeModelFlag} > /tmp/result.json 2>&1`,
@@ -579,7 +603,7 @@ jobs:
             const script = [
               "#!/bin/bash",
               "set -e",
-              "export HOME=\"/home/dev\"",
+              `export HOME=\"${agentHome}\"`,
               "export AGENT_ACTIONS_FILE=\"" + (process.env.AGENT_ACTIONS_FILE || "/tmp/agent-actions.jsonl") + "\"",
               "cd \"$TARGET_DIR\"",
               "git config --global --add safe.directory \"$TARGET_DIR\"",
@@ -598,19 +622,20 @@ jobs:
               "git for-each-ref --format=\"%(objectname) %(refname)\" > /tmp/stop_hook_baseline_refs.txt 2>/dev/null || true",
               "date -u +%Y-%m-%dT%H:%M:%SZ > /tmp/stop_hook_session_start.txt 2>/dev/null || true",
               // gh shim (scripts/gh-wrapper.js) stamps the backend/model header on agent comments.
-              "export PATH=/tmp/the-intern-gh/bin:$PATH",
-              "PROMPT=\"$(cat /tmp/prompt.txt)\"",
+              `export PATH=${runDir}/gh/bin:$PATH`,
+              `PROMPT=\"$(cat ${runDir}/prompt.txt)\"`,
               ...(modelSetupLine ? [modelSetupLine] : []),
               "set +e",
               ...runLines,
-              "node /tmp/extract-result.js || true",
+              `node ${runDir}/extract-result.js || true`,
               "",
             ].join("\n");
-            fs.writeFileSync("/tmp/run_as_dev.sh", script, { mode: 0o755 });
+            // Root-owned, world-readable/executable — the agent user runs it
+            // but must not be able to rewrite it (issue #421).
+            fs.writeFileSync(runDir + "/run-agent.sh", script, { mode: 0o755 });
           '
-          chown dev:dev /tmp/run_as_dev.sh /tmp/extract-result.js /tmp/normalize-codex-result.js
 
-          # Authenticate the dev user's gh/git credential store once with the
+          # Authenticate the agent user's gh/git credential store once with the
           # token minted above (issue #145) — separate from GH_TOKEN/GITHUB_TOKEN,
           # which the su call below now strips before the agent CLI runs. `gh`
           # and git (via `gh auth setup-git`'s credential helper) both re-read
@@ -620,18 +645,20 @@ jobs:
           # agent process (re-exporting env vars mid-step doesn't propagate to
           # an already-spawned process or its children).
           if command -v gh >/dev/null 2>&1; then
-            INIT_TOKEN="$GH_TOKEN" env -u GH_TOKEN -u GITHUB_TOKEN su dev -c 'echo "$INIT_TOKEN" | gh auth login --with-token && gh auth setup-git'
+            printf '%s\n' "$GH_TOKEN" | env -i PATH="$PATH" su "$AGENT_USER" -c 'gh auth login --with-token && gh auth setup-git'
           fi
 
           # Re-mints a token and rewrites that credential store every ~30min
           # for the duration of the agent run below. Runs as this step's own
-          # (root) user, not as dev, so APP_ID/APP_PRIVATE_KEY never reach the
-          # dev user — the same untrusted context the agent CLI runs in.
+          # (root) user, not as the agent user, so APP_ID/APP_PRIVATE_KEY never
+          # reach the agent — the same untrusted context the agent CLI runs in.
+          # Started from $TRUSTED_DIR (issue #421): it keeps running while the
+          # agent does, so it must never load code from an agent-writable path.
           # Killed by PID as soon as the agent process exits, before any
           # always() cleanup steps.
-          REFRESH_LOG_FILE=/var/log/gh-token-refresh.log node "$GITHUB_WORKSPACE/scripts/refresh-gh-token.js" &
+          REFRESH_LOG_FILE=/var/log/gh-token-refresh.log node "$TRUSTED_DIR/scripts/refresh-gh-token.js" &
           REFRESHER_PID=$!
-          # su dev -c below runs under this step's default set -e, so a
+          # su "$AGENT_USER" -c below runs under this step's default set -e, so a
           # non-zero exit (e.g. the agent CLI failing) would skip straight
           # past the kill/wait further down and leak the refresher process.
           trap 'kill "$REFRESHER_PID" 2>/dev/null || true; wait "$REFRESHER_PID" 2>/dev/null || true' EXIT
@@ -640,14 +667,18 @@ jobs:
           # backend/model header; the "Stamp headers" step below sweeps up the rest.
           export THE_INTERN_REAL_GH="$(command -v gh || true)"
           export THE_INTERN_BACKEND="$BACKEND" THE_INTERN_MODEL="$MODEL"
-          date -u +%Y-%m-%dT%H:%M:%SZ > /tmp/the-intern-sweep-since.txt
-          node "$GITHUB_WORKSPACE/scripts/install-gh-wrapper.js" >/dev/null
+          date -u +%Y-%m-%dT%H:%M:%SZ > "$RUN_DIR/sweep-since.txt"
+          node "$TRUSTED_DIR/scripts/install-gh-wrapper.js" "$RUN_DIR/gh" >/dev/null
 
-          env -u TG_BOT_TOKEN -u TG_ADMIN_CHAT_ID -u DATA_REPO_TOKEN -u APP_ID -u APP_PRIVATE_KEY -u GH_TOKEN -u GITHUB_TOKEN su dev -c /tmp/run_as_dev.sh
+          env -u TG_BOT_TOKEN -u TG_ADMIN_CHAT_ID -u DATA_REPO_TOKEN -u APP_ID -u APP_PRIVATE_KEY -u GH_TOKEN -u GITHUB_TOKEN su "$AGENT_USER" -c "$RUN_DIR/run-agent.sh"
 
           kill "$REFRESHER_PID" 2>/dev/null || true
           wait "$REFRESHER_PID" 2>/dev/null || true
           trap - EXIT
+
+          # Nothing the agent started may outlive its step: the root steps
+          # below carry secrets in their env (issue #421). Fails closed.
+          bash "$TRUSTED_DIR/scripts/kill-agent-processes.sh"
 
           # the agent's own gh calls are how it normally reports back; if the session
           # crashed or produced nothing usable, that never happens, so detect that
@@ -656,18 +687,31 @@ jobs:
           # the pending-retries branch instead of the generic failure notification,
           # and separately clears any queued retry (with a "resumed" ping) when this
           # run succeeded.
-          RESULT_FILE=/tmp/result.json node "$GITHUB_WORKSPACE/scripts/handle-agent-outcome.js"
+          RESULT_FILE=/tmp/result.json node "$TRUSTED_DIR/scripts/handle-agent-outcome.js"
+
+      # Backstop for the in-step kill above: even when "Run agent" died
+      # mid-way, no agent-user process may survive into the secret-holding
+      # steps below (issue #421). Fails the job if something survives SIGKILL.
+      - name: Terminate surviving agent-user processes
+        id: kill_agent
+        if: always()
+        run: |
+          exec >> "$LOG_FILE" 2>&1
+          KILLER="$TRUSTED_DIR/scripts/kill-agent-processes.sh"
+          [ -f "$KILLER" ] || KILLER="$GITHUB_WORKSPACE/scripts/kill-agent-processes.sh"
+          [ -f "$KILLER" ] || exit 0
+          bash "$KILLER"
 
       # Backstop for the gh shim: stamps the backend/model header onto any
       # App-authored comment from this run that bypassed it (curl, MCP tools).
       # Fresh token (the agent's may have expired); best-effort, never fails the job.
       - name: Mint token for header sweep
         id: sweep_token
-        if: always() && needs.detect-image.outputs.workspace_repo != '' && needs.detect-image.outputs.access != '[]'
+        if: always() && needs.detect-image.outputs.workspace_repo != '' && needs.detect-image.outputs.access != '[]' && steps.kill_agent.outcome == 'success'
         continue-on-error: true
         run: |
           exec >> "$LOG_FILE" 2>&1
-          node scripts/mint-installation-token.js
+          node "$TRUSTED_DIR/scripts/mint-installation-token.js"
         env:
           APP_ID: ${{ secrets.APP_ID }}
           APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
@@ -676,12 +720,12 @@ jobs:
           ACCESS: ${{ needs.detect-image.outputs.access }}
 
       - name: Stamp backend/model header on stragglers
-        if: always() && steps.sweep_token.outputs.token != ''
+        if: always() && steps.sweep_token.outputs.token != '' && steps.kill_agent.outcome == 'success'
         continue-on-error: true
         run: |
           exec >> "$LOG_FILE" 2>&1
-          [ -f /tmp/the-intern-sweep-since.txt ] || exit 0
-          SWEEP_SINCE="$(cat /tmp/the-intern-sweep-since.txt)" node scripts/sweep-comment-headers.js
+          [ -f "$RUN_DIR/sweep-since.txt" ] || exit 0
+          SWEEP_SINCE="$(cat "$RUN_DIR/sweep-since.txt")" node "$TRUSTED_DIR/scripts/sweep-comment-headers.js"
         env:
           GH_TOKEN: ${{ steps.sweep_token.outputs.token }}
           TARGET_REPO: ${{ needs.detect-image.outputs.workspace_repo }}
@@ -695,7 +739,7 @@ jobs:
         if: needs.detect-image.outputs.workspace_repo != '' && needs.detect-image.outputs.actions_count != '0'
         run: |
           exec >> "$LOG_FILE" 2>&1
-          node scripts/execute-actions.js
+          node "$TRUSTED_DIR/scripts/execute-actions.js"
         env:
           APP_ID: ${{ secrets.APP_ID }}
           APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
@@ -717,10 +761,10 @@ jobs:
       # via libsodium (GitHub's documented approach for the secrets API) so the
       # refreshed token is sealed before it ever leaves the runner.
       - name: Persist refreshed Codex auth.json to secret
-        if: always() && needs.detect-image.outputs.workspace_repo != '' && needs.detect-image.outputs.backend == 'codex'
+        if: always() && needs.detect-image.outputs.workspace_repo != '' && needs.detect-image.outputs.backend == 'codex' && steps.kill_agent.outcome == 'success'
         run: |
           exec >> "$LOG_FILE" 2>&1
-          node scripts/rotate-codex-auth.js persist
+          node "$TRUSTED_DIR/scripts/rotate-codex-auth.js" persist
         env:
           APP_ID: ${{ secrets.APP_ID }}
           APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
@@ -737,13 +781,16 @@ jobs:
       # log — a crash here used to hide its cause inside $LOG_FILE, the very
       # file it then failed to upload.
       - name: Upload run log
-        if: always()
+        if: always() && steps.kill_agent.outcome == 'success'
         continue-on-error: true
         run: |
           set +e
-          : "${LOG_FILE:=/tmp/run.log}"
+          : "${LOG_FILE:=/var/log/the-intern-run.log}"
           STDERR_FILE="$(mktemp)"
-          node "$GITHUB_WORKSPACE/scripts/manage-run-log.js" >> "$LOG_FILE" 2> "$STDERR_FILE"
+          # Setup never ran = no target code ran: the workspace copy is safe.
+          LOGGER="$TRUSTED_DIR/scripts/manage-run-log.js"
+          [ -f "$LOGGER" ] || LOGGER="$GITHUB_WORKSPACE/scripts/manage-run-log.js"
+          node "$LOGGER" >> "$LOG_FILE" 2> "$STDERR_FILE"
           CODE=$?
           if [ "$CODE" -ne 0 ]; then
             echo "::warning::manage-run-log.js exited with code $CODE; the run log may not have been saved."

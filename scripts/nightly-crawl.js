@@ -26,6 +26,7 @@ const { jobSettings } = require('./lib/job-settings.js');
 const nudge = require('./lib/stale-pr-nudge.js');
 const { withHeader } = require('./lib/comment-header.js');
 const { prRaw, mergeConflictRaw } = require('./lib/merge-conflict-dispatch.js');
+const { readAgentFile } = require('./lib/agent-file.js');
 
 const GH_API = 'https://api.github.com';
 const FETCH_TIMEOUT_MS = 30_000;
@@ -516,11 +517,31 @@ function reviewPrompt(env = process.env) {
 
 // ---------------------------------------------------------- record verdict
 
+const MAX_RESULT_BYTES = 16 * 1024 * 1024;
+const MAX_REASONS = 10;
+const MAX_REASON_CHARS = 300;
+const MAX_SUMMARY_CHARS = 500;
+
+// The verdict's free text is written by the agent and travels far: the
+// verdict artifact, the crawl state, the report comment and Telegram. Mask
+// this step's credential values and token-shaped strings, and bound it.
+function sanitizeVerdict(verdict, env = process.env) {
+  const { redactSecrets } = require('./manage-run-log.js');
+  const clean = (value, max) => redactSecrets(String(value ?? ''), env).replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, ' ').slice(0, max);
+  return {
+    verdict: verdict.verdict,
+    reasons: (Array.isArray(verdict.reasons) ? verdict.reasons : []).slice(0, MAX_REASONS).map((r) => clean(r, MAX_REASON_CHARS)).filter(Boolean),
+    summary: clean(verdict.summary, MAX_SUMMARY_CHARS),
+  };
+}
+
 function recordVerdict(env = process.env, now = Date.now()) {
   const resultFile = env.RESULT_FILE || '/tmp/result.json';
   let verdict;
   try {
-    const raw = fs.readFileSync(resultFile, 'utf8');
+    // Written by the review agent, read here as root: plain regular files
+    // only (lib/agent-file.js).
+    const raw = readAgentFile(resultFile, { maxBytes: MAX_RESULT_BYTES });
     let data;
     try {
       data = JSON.parse(raw);
@@ -530,7 +551,7 @@ function recordVerdict(env = process.env, now = Date.now()) {
     const text = typeof data.result === 'string' ? data.result : JSON.stringify(data.result ?? data);
     verdict = store.parseVerdict(text);
     if (data.is_error && verdict.verdict !== 'suspicious') {
-      verdict = { verdict: 'error', reasons: [`agent run reported an error: ${text.slice(0, 300)}`], summary: '' };
+      verdict = { verdict: 'error', reasons: [`agent run reported an error: ${text}`], summary: '' };
     }
   } catch (err) {
     verdict = { verdict: 'error', reasons: [`could not read agent result: ${err.message}`], summary: '' };
@@ -539,7 +560,7 @@ function recordVerdict(env = process.env, now = Date.now()) {
     key: store.prKey(env.REPO, env.PR_NUMBER),
     repo: env.REPO,
     number: Number(env.PR_NUMBER),
-    ...verdict,
+    ...sanitizeVerdict(verdict, env),
     reviewedAt: new Date(now).toISOString(),
   };
   fs.writeFileSync(env.VERDICT_FILE || 'verdict.json', `${JSON.stringify(out, null, 2)}\n`);

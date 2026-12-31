@@ -21,6 +21,10 @@ const os = require('os');
 const path = require('path');
 const zlib = require('zlib');
 const { resolveDataRepoRemoteUrl } = require('./data-repo-remote.js');
+const { readAgentFile } = require('./lib/agent-file.js');
+
+// Transcripts are agent-written; refuse to load an absurdly large one as root.
+const MAX_TRANSCRIPT_READ_BYTES = 256 * 1024 * 1024;
 
 const BRANCH_NAME = 'claude-logs';
 const RETENTION_DAYS = 14;
@@ -119,7 +123,7 @@ function trimTranscript(text, env = process.env, maxBytes = MAX_FILE_BYTES) {
 }
 
 // Every *.jsonl under ~/.claude/projects/<project>/..., as {rel, path}.
-function collectTranscripts({ homeDir = '/home/dev' } = {}) {
+function collectTranscripts({ homeDir = `/home/${process.env.AGENT_USER || 'dev'}` } = {}) {
   const projectsDir = path.join(homeDir, '.claude', 'projects');
   const files = [];
   let projects;
@@ -143,7 +147,7 @@ function collectTranscripts({ homeDir = '/home/dev' } = {}) {
   return files;
 }
 
-async function saveClaudeLog({ info = {}, env = process.env, now = new Date(), homeDir = '/home/dev' } = {}) {
+async function saveClaudeLog({ info = {}, env = process.env, now = new Date(), homeDir = `/home/${process.env.AGENT_USER || 'dev'}` } = {}) {
   const { redactSecrets, runGit, ensureSafeDirectory, resolveRemoteUrl } = manageRunLog();
   const warn = (msg) => console.warn(`::warning::${redactSecrets(msg, env)}`);
   try {
@@ -160,7 +164,7 @@ async function saveClaudeLog({ info = {}, env = process.env, now = new Date(), h
     const prepared = [];
     for (const file of files) {
       try {
-        const trimmed = trimTranscript(fs.readFileSync(file.path, 'utf8'), env);
+        const trimmed = trimTranscript(readAgentFile(file.path, { maxBytes: MAX_TRANSCRIPT_READ_BYTES }), env);
         if (trimmed) prepared.push({ rel: `${file.rel}.gz`, data: zlib.gzipSync(Buffer.from(trimmed, 'utf8')) });
       } catch (err) {
         warn(`Could not read Claude transcript ${file.path}: ${err.message}`);

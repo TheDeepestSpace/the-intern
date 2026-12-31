@@ -11,6 +11,7 @@ const os = require('os');
 const path = require('path');
 const { execFileSync } = require('child_process');
 const { resolveDataRepoRemoteUrl, redactUrl } = require('./data-repo-remote.js');
+const { readAgentFileIfExists } = require('./lib/agent-file.js');
 
 const STATS_FILE = 'usage-stats.json';
 const README_FILE = 'README.md';
@@ -199,8 +200,9 @@ async function pushStats(mutate, { remoteUrl, maxAttempts = 4 } = {}) {
   }
 }
 
+// Agent-written files read by root; anything but a plain file counts as absent.
 function readIf(file) {
-  try { return fs.readFileSync(file, 'utf8'); } catch { return null; }
+  try { return readAgentFileIfExists(file); } catch { return null; }
 }
 
 // Best-effort: warns, never throws.

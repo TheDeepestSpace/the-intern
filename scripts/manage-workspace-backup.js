@@ -16,6 +16,7 @@ const os = require('os');
 const path = require('path');
 const { execSync, execFileSync } = require('child_process');
 const { resolveDataRepoRemoteUrl, redactUrl } = require('./data-repo-remote.js');
+const { readAgentFileIfExists, readAgentFileTail, isAgentRegularFile } = require('./lib/agent-file.js');
 
 const DIFF_FILE = 'diff.patch';
 const COMMITS_FILE = 'commits.patch';
@@ -165,11 +166,21 @@ function resolveAheadBase(baselineShaFile) {
   // disagree about what "ahead" means.
   const upstream = runGit('rev-parse --verify @{u}', { allowFailure: true });
   if (upstream) return upstream;
-  if (baselineShaFile && fs.existsSync(baselineShaFile)) {
-    const sha = fs.readFileSync(baselineShaFile, 'utf8').trim();
-    if (sha && runGit(`cat-file -t ${sha}`, { allowFailure: true }) === 'commit') return sha;
+  // The baseline file is written by the agent's own run script, so both its
+  // type and its content are untrusted: read it as a plain file only, and
+  // accept nothing but a full object id before it goes anywhere near git.
+  let sha = '';
+  try {
+    sha = (readAgentFileIfExists(baselineShaFile, { maxBytes: 1024 }) || '').trim();
+  } catch (err) {
+    console.warn(`::warning::Ignoring baseline sha file: ${err.message}`);
   }
-  return '';
+  if (!/^[0-9a-f]{40}([0-9a-f]{24})?$/.test(sha)) return '';
+  let type = '';
+  try {
+    type = execFileSync('git', ['cat-file', '-t', sha], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+  } catch { /* unknown object */ }
+  return type === 'commit' ? sha : '';
 }
 
 // Filenames in logAheadCommitFiles below come from the commit history itself
@@ -235,7 +246,8 @@ function logUntrackedFiles() {
     if (listed >= MAX_LISTED_FILES) break;
     let size = 'unknown';
     try {
-      size = fs.statSync(file).size;
+      // lstat: an untracked symlink reports its own size, not its target's.
+      size = fs.lstatSync(file).size;
     } catch {
       // Deleted/renamed between ls-files and stat — fine, best-effort only.
     }
@@ -302,7 +314,7 @@ function collectWorkspaceState({ baselineShaFile, maxCommitsPatchBytes = MAX_COM
 // Best-effort: picks up the newest Claude session transcript (if any) plus
 // codex's own event log (if any). Debugging aid only — restore never reads
 // these back, so a miss here must never fail the backup.
-function collectTranscriptFiles({ homeDir = '/home/dev', codexEventsFile = '/tmp/codex-events.jsonl' } = {}) {
+function collectTranscriptFiles({ homeDir = `/home/${process.env.AGENT_USER || 'dev'}`, codexEventsFile = '/tmp/codex-events.jsonl' } = {}) {
   const files = [];
 
   const projectsDir = path.join(homeDir, '.claude', 'projects');
@@ -313,7 +325,7 @@ function collectTranscriptFiles({ homeDir = '/home/dev', codexEventsFile = '/tmp
         const full = path.join(dir, entry.name);
         if (entry.isDirectory()) walk(full);
         else if (entry.isFile() && entry.name.endsWith('.jsonl')) {
-          const mtime = fs.statSync(full).mtimeMs;
+          const mtime = fs.lstatSync(full).mtimeMs;
           if (!newestClaude || mtime > newestClaude.mtime) newestClaude = { path: full, mtime };
         }
       }
@@ -324,7 +336,7 @@ function collectTranscriptFiles({ homeDir = '/home/dev', codexEventsFile = '/tmp
   }
   if (newestClaude) files.push({ name: 'claude-session.jsonl', path: newestClaude.path });
 
-  if (codexEventsFile && fs.existsSync(codexEventsFile)) {
+  if (codexEventsFile && isAgentRegularFile(codexEventsFile)) {
     files.push({ name: 'codex-events.jsonl', path: codexEventsFile });
   }
 
@@ -339,20 +351,11 @@ function collectTranscriptFiles({ homeDir = '/home/dev', codexEventsFile = '/tmp
 const TRANSCRIPT_TAIL_BYTES = 8 * 1024 * 1024;
 
 function copyTranscriptTruncated(srcPath, destPath, maxLines = TRANSCRIPT_MAX_LINES) {
-  const { size } = fs.statSync(srcPath);
-  const start = Math.max(0, size - TRANSCRIPT_TAIL_BYTES);
-  const fd = fs.openSync(srcPath, 'r');
-  let chunk;
-  try {
-    const length = size - start;
-    const buf = Buffer.allocUnsafe(length);
-    fs.readSync(fd, buf, 0, length, start);
-    chunk = buf.toString('utf8');
-  } finally {
-    fs.closeSync(fd);
-  }
-  const lines = chunk.split('\n');
-  if (start > 0) lines.shift();
+  // Transcripts are agent-written and this runs as root: plain regular
+  // files only (lib/agent-file.js), never a symlink, FIFO or device.
+  const { truncated, data } = readAgentFileTail(srcPath, TRANSCRIPT_TAIL_BYTES);
+  const lines = data.split('\n');
+  if (truncated) lines.shift();
   const tail = lines.length > maxLines ? lines.slice(-maxLines) : lines;
   fs.writeFileSync(destPath, tail.join('\n'));
 }
@@ -605,6 +608,30 @@ async function runBackupStep(env = process.env) {
   await saveBackup(targetRepo, issueNumber, { diffPatch, commitsPatch, transcriptFiles, fileListing });
 }
 
+// Runs `git <args>` in cwd with `patch` on stdin (no patch file on disk).
+// With `user` set, runs it as that user through `su` with a minimal
+// environment, so none of this process's credentials are inherited.
+function applyPatchGit(args, patch, user, { cwd = process.cwd(), execFn = execFileSync } = {}) {
+  const opts = { cwd, input: patch, stdio: ['pipe', 'pipe', 'pipe'], maxBuffer: LARGE_BUFFER };
+  try {
+    if (!user) return execFn('git', args, opts);
+    if (!/^[a-z_][a-z0-9_-]*$/.test(user)) throw new Error(`invalid RESTORE_AS_USER "${user}"`);
+    // One quoted command string: su hands it to the shell verbatim, so git's
+    // own `-c` options are never parsed as options to su.
+    const quote = (a) => `'${String(a).replace(/'/g, `'\\''`)}'`;
+    return execFn('su', [user, '-s', '/bin/bash', '-c', `exec git ${args.map(quote).join(' ')}`], {
+      ...opts,
+      env: {
+        PATH: process.env.PATH || '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
+        HOME: `/home/${user}`,
+      },
+    });
+  } catch (err) {
+    const detail = (err.stderr || err.message || '').toString().trim();
+    throw new Error(`git ${args.filter(a => !a.startsWith('user.')).join(' ')} failed: ${redactUrl(detail)}`);
+  }
+}
+
 // Orchestrates the pre-agent restore step: fetch, replay commits then apply
 // the uncommitted diff onto cwd (the fresh target-repo checkout). Clears the
 // backup branch only once everything that was present replayed/applied
@@ -620,6 +647,40 @@ async function runRestoreStep(env = process.env) {
     return;
   }
 
+  // The patches were authored by an earlier agent session, so applying them
+  // is replaying agent-controlled input: as root that only ever happens with
+  // privileges dropped to RESTORE_AS_USER (the isolated agent user). Root
+  // without one refuses and leaves the backup in place.
+  const restoreUser = env.RESTORE_AS_USER || '';
+  const isRoot = typeof process.getuid === 'function' && process.getuid() === 0;
+  if (isRoot && !restoreUser) {
+    console.error('::error::Refusing to apply an agent-authored workspace backup as root; set RESTORE_AS_USER.');
+    writeOutput('restored', 'false');
+    process.exitCode = 1;
+    return;
+  }
+  const checkoutDir = process.cwd();
+  if (!restoreUser) return restoreInto(checkoutDir, '', targetRepo, issueNumber);
+
+  // With a restore user, the checkout already belongs to that user. This
+  // process holds the data-repo credential, so it runs its own git (fetch,
+  // clear) in a scratch repository and only the unprivileged apply touches
+  // the checkout: nothing root-owned is left in the checkout's .git, and no
+  // root git command reads the checkout's config.
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'workspace-backup-scratch-'));
+  try {
+    execFileSync('git', ['init', '-q', scratch], { stdio: 'ignore' });
+    execFileSync('git', ['-C', scratch, '-c', 'user.name=the-intern-bot[bot]', '-c', 'user.email=308992161+the-intern-bot[bot]@users.noreply.github.com', 'commit', '-q', '--allow-empty', '-m', 'scratch'], { stdio: 'ignore' });
+    process.chdir(scratch);
+    return await restoreInto(checkoutDir, restoreUser, targetRepo, issueNumber);
+  } finally {
+    process.chdir(checkoutDir);
+    fs.rmSync(scratch, { recursive: true, force: true });
+  }
+}
+
+// Fetch and clear run in cwd; the patches are applied in `checkoutDir`.
+async function restoreInto(checkoutDir, restoreUser, targetRepo, issueNumber) {
   ensureSafeDirectory();
   const backup = await fetchBackup(targetRepo, issueNumber);
   if (!backup.found) {
@@ -629,30 +690,27 @@ async function runRestoreStep(env = process.env) {
 
   let restoredSomething = false;
   let restoreFailed = false;
+  const applyOpts = { cwd: checkoutDir };
 
   if (backup.commitsPatch) {
-    const patchFile = path.join(os.tmpdir(), 'workspace-backup-commits.patch');
-    fs.writeFileSync(patchFile, backup.commitsPatch, 'utf8');
     try {
       // `git am` needs a committer identity even though the patch carries
       // its own author, and this restore step runs before the dispatcher
       // configures one in the target checkout (that happens later, inside
       // "Run agent") — set it inline for just this command instead.
-      runGit(`-c user.name="the-intern-bot[bot]" -c user.email="308992161+the-intern-bot[bot]@users.noreply.github.com" am --3way "${patchFile}"`);
+      applyPatchGit(['-c', 'user.name=the-intern-bot[bot]', '-c', 'user.email=308992161+the-intern-bot[bot]@users.noreply.github.com', 'am', '--3way'], backup.commitsPatch, restoreUser, applyOpts);
       restoredSomething = true;
       console.log('Restored previously unpushed commits from backup.');
     } catch (err) {
-      runGit('am --abort', { allowFailure: true });
+      try { applyPatchGit(['am', '--abort'], '', restoreUser, applyOpts); } catch { /* nothing in progress */ }
       restoreFailed = true;
       console.warn(`::warning::Could not replay backed-up commits cleanly, they were left on the backup branch's history but not applied: ${err.message}`);
     }
   }
 
   if (backup.diffPatch) {
-    const patchFile = path.join(os.tmpdir(), 'workspace-backup-diff.patch');
-    fs.writeFileSync(patchFile, backup.diffPatch, 'utf8');
     try {
-      runGit(`apply --whitespace=nowarn "${patchFile}"`);
+      applyPatchGit(['apply', '--whitespace=nowarn', '-'], backup.diffPatch, restoreUser, applyOpts);
       restoredSomething = true;
       console.log('Restored previously uncommitted changes from backup.');
     } catch (err) {
@@ -698,4 +756,5 @@ module.exports = {
   clearBackup,
   runBackupStep,
   runRestoreStep,
+  applyPatchGit,
 };

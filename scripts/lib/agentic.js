@@ -454,8 +454,14 @@ function validateAgent(name, agent, spec, errors) {
       else if (!isVar(r.name) && !(r.name in spec.repos)) {
         errors.push(`${w}.name: a schedule agent may only reach aliases declared in 'repos:' (got '${r.name}')`);
       }
-      if (isVar(r.name) && r.scope !== 'read') {
-        errors.push(`${w}.scope: the scheduled pick '${r.name}' must be read-only`);
+      // Write is opt-in and only for a single-project agent, so the write
+      // token can never land on an arbitrary listed repo.
+      const single = isObj(tdef) && Array.isArray(tdef.projects) && tdef.projects.length === 1;
+      if (r.scope === 'read/write' && agent.access.repos.length !== 1) {
+        errors.push(`${w}.scope: a read/write entry must be the agent's only access repo (one token covers every listed repo, so others would become writable)`);
+      }
+      if (r.scope !== 'read' && !(isVar(r.name) && r.scope === 'read/write' && single)) {
+        errors.push(`${w}.scope: the scheduled entry '${r.name}' must be read-only (read/write only when trigger.schedule.projects lists exactly one project)`);
       }
     });
   }
@@ -532,6 +538,12 @@ function validateAgent(name, agent, spec, errors) {
     if (agent[k] === undefined) continue;
     if (typeof agent[k] !== 'string') errors.push(`${where}.${k}: must be a string`);
     else checkVars(agent[k].split('|')[0], ctx, [], `${where}.${k}`, errors);
+  }
+  // Scheduled sessions run the claude CLI with this value as is, so a
+  // misspelled pin would only fail at run time.
+  if (kind === 'schedule' && !isJob && typeof agent.model === 'string'
+      && !/^(default|opus|sonnet|haiku|fable|claude-[a-z0-9-]+)$/.test(agent.model)) {
+    errors.push(`${where}.model: '${agent.model}' is not a Claude model id (claude-*) or alias`);
   }
   if (agent.timeout !== undefined && parseDuration(agent.timeout) === null) errors.push(`${where}.timeout: like 30s|60m|2h`);
   if (agent.limits !== undefined) validateLimits(agent.limits, `${where}.limits`, errors);
