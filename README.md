@@ -240,7 +240,7 @@ GitHub has no "PR became unmergeable" webhook and computes `mergeable` lazily, s
    - settled and not dirty → skipped (`skip merge_conflict …: clean (<state>)` in the worker log).
    - still unknown → handed to the watcher (`…: unknown → watching`).
 2. **Actions watcher** (`.github/workflows/mergeability-watch.yml`, `scripts/mergeability-watch.js`): one `mergeability_watch` run per PR. It polls the PR every 30 s for up to 10 min and sends the nightly crawl's `merge_conflict` dispatch if it turns `dirty` (or, at the timeout, if `mergeable` is still `false` while the state reads `unknown`; sent as `dirty`). It exits without dispatching if the PR settles clean, is closed/merged, its head or base changes, the base branch moves on (a newer push owns the PR), or no agentic.yaml agent accepts it. Still unknown at the timeout → logged, left to the nightly crawl.
-   - Before sending it reserves the PR in the nightly crawl's conflict dedupe (keyed on the PR's head and base sha, so a newer push is not suppressed) and one slot of the agent's `max_runs_per_hour` from the worker's own KV counter (`POST /runs`, HMAC-signed with `RUNS_SECRET`), so worker and watcher dispatches share one cap. No answer from the worker → no dispatch (fail closed; the nightly crawl still covers the PR).
+   - Before sending it reserves the PR in the nightly crawl's conflict dedupe (keyed on the PR's head and base sha, so a newer push is not suppressed) and one slot of the agent's `max_runs_per_hour` from the worker's own KV counter (`POST /runs`, authenticated with the run's GitHub Actions OIDC token), so worker and watcher dispatches share one cap. No answer from the worker → no dispatch (fail closed; the nightly crawl still covers the PR).
 3. **Nightly crawl** (below): last resort for anything still dirty.
 
 The watcher is a plain script with no LLM and no PR checkout. It calls the GitHub API only, with a read-only App token scoped to the one target repo, plus the Actions token (`contents: write`) for the dispatch back to this repo. Payload fields are validated: the repo must be one the App is installed on, the PR number numeric. Concurrency is one run per (repo, PR), keyed by an opaque hash so private repo names stay out of the public UI and log, and a newer push cancels the older watch. Its `merge_conflict` goes through `dispatcher.yml` routing like the nightly crawl's.
@@ -251,7 +251,6 @@ The watcher is a plain script with no LLM and no PR checkout. It calls the GitHu
 | `MERGEABLE_WATCH_INTERVAL_SECONDS` | repo variable | 30 | Watcher poll interval |
 | `MERGEABLE_WATCH_TIMEOUT_SECONDS` | repo variable | 600 | Watcher total duration (capped at 1500) |
 | `RUNS_URL` | repo variable | — | Worker base URL (the watcher calls `<RUNS_URL>/runs`) |
-| `RUNS_SECRET` | repo secret **and** worker secret | — | Shared HMAC key for `POST /runs`; must not be the webhook secret |
 
 ## Nightly crawl (`.github/workflows/nightly-crawl.yml`)
 
@@ -323,7 +322,6 @@ when all are set.
 | `TG_WEBHOOK_SECRET` | Telegram `secret_token`, checked on `/telegram` |
 | `ALLOWED_TG_USER_ID` | Numeric Telegram user id allowed to message the bot |
 | `ALLOWED_TG_CHAT_ID` | Optional extra restriction to one chat id (leave unset to disable; a blank value fails closed) |
-| `RUNS_SECRET` | HMAC key for `POST /runs` (mergeability watcher's shared `max_runs_per_hour`); only that endpoint needs it, and it 500s without it |
 
 ### App permissions needed on target repos
 

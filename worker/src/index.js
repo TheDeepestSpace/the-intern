@@ -17,6 +17,7 @@ import {
   headBranchMatches,
   parseDuration,
 } from './agentic.generated.js';
+import { verifyActionsOidc } from './oidc.js';
 
 // agentic.yaml, re-validated once per isolate (fail closed: an invalid spec
 // means every routed request answers 500 and nothing is dispatched).
@@ -82,19 +83,31 @@ async function rateLimitKey(env, resolved) {
 // the worker's max_runs_per_hour counter, so worker and watcher dispatches of
 // the same agent count against one cap. Body is JSON
 // { op: 'reserve' | 'release', ts: <ms epoch>, event_type: 'merge_conflict', raw },
-// signed with RUNS_SECRET (X-Intern-Signature-256: sha256=<hex HMAC>), and
-// at most RUNS_MAX_SKEW_MS old. The agent is routed here from `raw`, never
-// taken from the caller. reserve answers { allowed, agent, count, limit } and
-// counts the run when allowed; release undoes one reserve whose dispatch
-// failed. Same approximate (non-atomic KV) semantics as the worker's own cap.
+// at most RUNS_MAX_SKEW_MS old, authenticated with a GitHub Actions OIDC token
+// (`Authorization: Bearer <jwt>`, verified in ./oidc.js: this repo's
+// mergeability-watch.yml on main only). The agent is routed here from `raw`,
+// never taken from the caller. reserve answers { allowed, agent, count, limit }
+// and counts the run when allowed; release undoes that run's reserve when its
+// dispatch failed. Same approximate (non-atomic KV) semantics as the worker's
+// own cap.
+//
+// Per Actions run (run_id + run_attempt) the worker allows one reserve and one
+// release of it, recorded in KV, so a leaked token can't drain or refund slots
+// while it is still valid. The release refunds the agent/hour recorded at
+// reserve time.
 const RUNS_MAX_SKEW_MS = 5 * 60 * 1000;
 const RUNS_EVENT_TYPES = new Set(['merge_conflict']);
+const RUNS_RECORD_TTL_S = 6 * 3600;
 
 async function handleRunReservation(request, env) {
-  if (isBlank(env.RUNS_SECRET)) return misconfigured('RUNS_SECRET');
+  let claims;
+  try {
+    claims = await verifyActionsOidc(request.headers.get('Authorization'));
+  } catch (err) {
+    console.log(`runs: rejected token: ${err.message}`);
+    return new Response('unauthorized', { status: 401 });
+  }
   const body = await request.text();
-  const valid = await verifySignature(body, request.headers.get('X-Intern-Signature-256') || '', env.RUNS_SECRET);
-  if (!valid) return new Response('bad signature', { status: 401 });
   let req;
   try {
     req = JSON.parse(body);
@@ -119,17 +132,30 @@ async function handleRunReservation(request, env) {
   // Fail closed: a configured cap that cannot be checked must not allow a run.
   if (max && !env.CI_FAILURE_DEDUP) return misconfigured('CI_FAILURE_DEDUP');
   if (!limit.key) return Response.json({ allowed: true, agent, count: null, limit: max });
+
+  const runKey = `runs-run:${claims.run_id}:${claims.run_attempt ?? '1'}`;
+  let record = null;
+  try {
+    record = JSON.parse((await env.CI_FAILURE_DEDUP.get(runKey)) || 'null');
+  } catch {
+    record = { corrupt: true };
+  }
   const bucket = Math.floor(Date.now() / 3600000);
   if (req.op === 'release') {
-    // Refund the hour that supplied the reservation, not the current one.
-    const b = Number.isInteger(req.bucket) && req.bucket >= bucket - 1 && req.bucket <= bucket ? req.bucket : bucket;
-    const relKey = `runs:${agent}:${b}`;
+    if (!record?.counted || record.released) return new Response('conflict: nothing to release for this run', { status: 409 });
+    const relKey = `runs:${record.agent}:${record.bucket}`;
     const current = Number(await env.CI_FAILURE_DEDUP.get(relKey)) || 0;
     const count = Math.max(0, current - 1);
     await env.CI_FAILURE_DEDUP.put(relKey, String(count), { expirationTtl: 2 * 3600 });
-    return Response.json({ released: true, agent, count, limit: max });
+    await env.CI_FAILURE_DEDUP.put(runKey, JSON.stringify({ ...record, released: true }), { expirationTtl: RUNS_RECORD_TTL_S });
+    return Response.json({ released: true, agent: record.agent, count, limit: max });
   }
-  if (limit.exceeded) return Response.json({ allowed: false, agent, count: limit.count, limit: max, reason: 'rate limit (max_runs_per_hour)' });
+  if (record) return new Response('conflict: this run already reserved', { status: 409 });
+  if (limit.exceeded) {
+    await env.CI_FAILURE_DEDUP.put(runKey, JSON.stringify({ agent, bucket, counted: false }), { expirationTtl: RUNS_RECORD_TTL_S });
+    return Response.json({ allowed: false, agent, count: limit.count, limit: max, reason: 'rate limit (max_runs_per_hour)' });
+  }
+  await env.CI_FAILURE_DEDUP.put(runKey, JSON.stringify({ agent, bucket, counted: true }), { expirationTtl: RUNS_RECORD_TTL_S });
   await countRun(env, limit);
   return Response.json({ allowed: true, agent, count: (limit.count || 0) + 1, limit: max, bucket });
 }

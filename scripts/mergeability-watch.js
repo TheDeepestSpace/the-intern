@@ -134,19 +134,40 @@ function routes(raw, loadSpec) {
   return { ok: true, agent: hit.name };
 }
 
-// Signed call to the worker's POST /runs (worker/src/index.js
-// handleRunReservation). RUNS_URL is the worker's base URL, RUNS_SECRET the
-// shared HMAC key. Throws on missing config or a non-2xx answer. Error text
-// never includes the body (it names the repo).
-async function reserveRun({ env, op, raw, fetchImpl, now, bucket }) {
+// Audience of the Actions OIDC token the worker's POST /runs accepts
+// (worker/src/oidc.js RUNS_AUDIENCE).
+const RUNS_AUDIENCE = 'the-intern-runs';
+
+// Requests an Actions OIDC token (needs `id-token: write`). Throws when the
+// runner offers none or the request fails. The token is never logged.
+async function oidcToken(env, fetchImpl) {
+  const reqUrl = String(env.ACTIONS_ID_TOKEN_REQUEST_URL || '').trim();
+  const reqToken = String(env.ACTIONS_ID_TOKEN_REQUEST_TOKEN || '').trim();
+  if (!reqUrl || !reqToken) throw new Error('OIDC token unavailable (id-token: write missing?)');
+  const url = new URL(reqUrl);
+  url.searchParams.set('audience', RUNS_AUDIENCE);
+  const res = await fetchImpl(url.toString(), {
+    headers: { Authorization: `Bearer ${reqToken}`, Accept: 'application/json', 'User-Agent': 'the-intern-bot-mergeability-watch' },
+    signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+  });
+  if (!res.ok) throw new Error(`OIDC token request failed (${res.status})`);
+  const value = (await res.json())?.value;
+  if (typeof value !== 'string' || !value) throw new Error('OIDC token request returned no token');
+  return value;
+}
+
+// Call to the worker's POST /runs (worker/src/index.js handleRunReservation),
+// authenticated with an Actions OIDC token. RUNS_URL is the worker's base
+// URL. Throws on missing config, no token, or a non-2xx answer. Error text
+// never includes the body (it names the repo) or the token.
+async function reserveRun({ env, op, raw, fetchImpl, now }) {
   const base = String(env.RUNS_URL || '').trim().replace(/\/+$/, '');
-  const secret = String(env.RUNS_SECRET || '');
-  if (!base || !secret.trim()) throw new Error('RUNS_URL/RUNS_SECRET not configured');
-  const body = JSON.stringify({ op, ts: now(), event_type: 'merge_conflict', raw, ...(bucket !== undefined && { bucket }) });
-  const sig = `sha256=${crypto.createHmac('sha256', secret).update(body).digest('hex')}`;
+  if (!base) throw new Error('RUNS_URL not configured');
+  const jwt = await oidcToken(env, fetchImpl);
+  const body = JSON.stringify({ op, ts: now(), event_type: 'merge_conflict', raw });
   const res = await fetchImpl(`${base}/runs`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'X-Intern-Signature-256': sig, 'User-Agent': 'the-intern-bot-mergeability-watch' },
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${jwt}`, 'User-Agent': 'the-intern-bot-mergeability-watch' },
     body,
     signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
   });
@@ -289,7 +310,7 @@ async function watch(env = process.env, deps = {}) {
     } catch (err) {
       // Release both reservations so the nightly crawl can still cover the PR.
       await releaseDedupe();
-      await reserveRun({ env, op: 'release', raw, fetchImpl, now, bucket: slot.bucket }).catch(() => {});
+      await reserveRun({ env, op: 'release', raw, fetchImpl, now }).catch(() => {});
       throw err;
     }
     return done('dispatched', { reason: `merge_conflict for agent ${routed.agent}`, polls, raw });
@@ -304,4 +325,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { watch, watchKey, parseConfig, parseInput, classify, DEFAULT_INTERVAL_SECONDS, DEFAULT_TIMEOUT_SECONDS };
+module.exports = { watch, watchKey, RUNS_AUDIENCE, parseConfig, parseInput, classify, DEFAULT_INTERVAL_SECONDS, DEFAULT_TIMEOUT_SECONDS };

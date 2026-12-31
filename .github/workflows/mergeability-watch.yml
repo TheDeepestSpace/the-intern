@@ -10,7 +10,8 @@ name: mergeability watch
 # sending, the watcher reserves the PR's head/base in the nightly crawl's
 # conflict dedupe (the-intern-data state/nightly-crawl, DATA_REPO_TOKEN) and a
 # max_runs_per_hour slot from the worker's shared KV counter (POST
-# <RUNS_URL>/runs, HMAC with RUNS_SECRET); without an answer it does not send.
+# <RUNS_URL>/runs, authenticated with this run's Actions OIDC token); without
+# an answer it does not send.
 #
 # Trusted script only: no LLM, no PR checkout, GitHub API calls only. The
 # payload (repo, PR number, shas, base ref) reaches the script via env and is
@@ -21,9 +22,12 @@ on:
 
 permissions:
   # POST /repos/{this repo}/dispatches (the merge_conflict hand-off) needs
-  # contents: write on the Actions token; nothing else is used. The target
-  # repo is read with an App token minted per repo, read-only.
+  # contents: write on the Actions token. id-token: write lets the script mint
+  # an OIDC token (audience the-intern-runs) that the worker's POST /runs
+  # verifies; no shared secret. The target repo is read with an App token
+  # minted per repo, read-only.
   contents: write
+  id-token: write
 
 # One watcher per (repo, PR): watch_key is the worker's opaque hash of
 # repo#PR (keeps private repo names out of the public UI). A newer push's
@@ -53,7 +57,6 @@ jobs:
           DATA_REPO_TOKEN: ${{ secrets.DATA_REPO_TOKEN }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RUNS_URL: ${{ vars.RUNS_URL }}
-          RUNS_SECRET: ${{ secrets.RUNS_SECRET }}
           WATCH_REPO: ${{ github.event.client_payload.repo }}
           WATCH_PR: ${{ github.event.client_payload.pr }}
           WATCH_KEY: ${{ github.event.client_payload.watch_key }}

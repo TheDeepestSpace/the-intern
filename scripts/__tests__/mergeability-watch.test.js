@@ -1,5 +1,4 @@
 import { describe, it, expect, vi } from 'vitest';
-import crypto from 'node:crypto';
 import { emptyState } from '../nightly-crawl-store.js';
 import { watch, watchKey, parseConfig, parseInput, classify } from '../mergeability-watch.js';
 
@@ -9,7 +8,9 @@ const HEAD = 'a'.repeat(40);
 const BASE_SHA = 'b'.repeat(40);
 const BOT = 'the-intern-bot[bot]';
 const RUNS_URL = 'https://worker.test';
-const RUNS_SECRET = 'runs-secret';
+const OIDC_REQUEST_URL = 'https://oidc.test/token?api-version=2.0';
+const OIDC_REQUEST_TOKEN = 'oidc-request-token';
+const OIDC_JWT = 'oidc.jwt.value';
 
 function pr(overrides = {}) {
   return {
@@ -31,9 +32,10 @@ function pr(overrides = {}) {
 // one repeats). Other routes are fixed.
 // The worker's POST /runs is faked too: `runs` is its shared per-hour count,
 // `runsLimit` the agent's cap (null = no limit), `runsStatus` forces an error.
-function fakeGitHub({ polls = [pr()], installation = { status: 200, body: { id: 99 } }, baseTip = BASE_SHA, dispatchStatus = 204, runs = { count: 0 }, runsLimit = null, runsStatus = 200 } = {}) {
+function fakeGitHub({ polls = [pr()], installation = { status: 200, body: { id: 99 } }, baseTip = BASE_SHA, dispatchStatus = 204, runs = { count: 0 }, runsLimit = null, runsStatus = 200, oidcStatus = 200 } = {}) {
   const calls = [];
   const runCalls = [];
+  const oidcCalls = [];
   let pollIndex = 0;
   const respond = (status, body) => ({
     ok: status >= 200 && status < 300,
@@ -43,10 +45,13 @@ function fakeGitHub({ polls = [pr()], installation = { status: 200, body: { id: 
   });
   const fetchImpl = vi.fn(async (url, opts = {}) => {
     const method = opts.method || 'GET';
+    if (url.startsWith('https://oidc.test/')) {
+      oidcCalls.push({ url: new URL(url), auth: opts.headers?.Authorization });
+      return oidcStatus === 200 ? respond(200, { value: OIDC_JWT }) : respond(oidcStatus, null);
+    }
     if (url === `${RUNS_URL}/runs`) {
-      const expected = `sha256=${crypto.createHmac('sha256', RUNS_SECRET).update(opts.body).digest('hex')}`;
       const req = JSON.parse(opts.body);
-      runCalls.push({ ...req, signed: opts.headers['X-Intern-Signature-256'] === expected });
+      runCalls.push({ ...req, signed: opts.headers.Authorization === `Bearer ${OIDC_JWT}` });
       if (runsStatus !== 200) return respond(runsStatus, null);
       if (req.op === 'release') { runs.count = Math.max(0, runs.count - 1); return respond(200, { released: true }); }
       if (runsLimit && runs.count >= runsLimit) return respond(200, { allowed: false, agent: 'fixer', reason: 'rate limit (max_runs_per_hour)' });
@@ -64,7 +69,7 @@ function fakeGitHub({ polls = [pr()], installation = { status: 200, body: { id: 
     if (method === 'POST' && rel === '/repos/TheDeepestSpace/the-intern/dispatches') return respond(dispatchStatus, null);
     return respond(404, { message: `no fake route for ${method} ${rel}` });
   });
-  return { fetchImpl, calls, runCalls, runs };
+  return { fetchImpl, calls, runCalls, oidcCalls, runs };
 }
 
 function env(overrides = {}) {
@@ -80,7 +85,8 @@ function env(overrides = {}) {
     WATCH_BASE_REF: 'main',
     WATCH_BASE_SHA: BASE_SHA,
     RUNS_URL,
-    RUNS_SECRET,
+    ACTIONS_ID_TOKEN_REQUEST_URL: OIDC_REQUEST_URL,
+    ACTIONS_ID_TOKEN_REQUEST_TOKEN: OIDC_REQUEST_TOKEN,
     ...overrides,
   };
 }
@@ -383,13 +389,44 @@ describe('shared dedupe and hourly cap', () => {
   });
 
   it('fails closed when the shared counter is unreachable or unconfigured', async () => {
-    for (const [opts, envOverrides] of [[{ runsStatus: 500 }, {}], [{}, { RUNS_SECRET: '' }], [{}, { RUNS_URL: '' }]]) {
+    for (const [opts, envOverrides] of [
+      [{ runsStatus: 500 }, {}],
+      [{ oidcStatus: 500 }, {}],
+      [{}, { ACTIONS_ID_TOKEN_REQUEST_URL: '' }],
+      [{}, { ACTIONS_ID_TOKEN_REQUEST_TOKEN: '' }],
+      [{}, { RUNS_URL: '' }],
+    ]) {
       const gh = dirty(opts);
       const { d, mem } = deps(gh);
       expect((await watch(env(envOverrides), d)).outcome).toBe('rate_limit_unavailable');
       expect(dispatches(gh.calls)).toEqual([]);
       expect(mem.state.conflicts).toEqual({});
     }
+  });
+
+  it('requests an OIDC token for the-intern-runs and sends it as a bearer token', async () => {
+    const gh = dirty();
+    const { d } = deps(gh);
+    const logs = [];
+    d.log = (l) => logs.push(l);
+    expect((await watch(env(), d)).outcome).toBe('dispatched');
+    expect(gh.oidcCalls).toHaveLength(1);
+    expect(gh.oidcCalls[0].url.searchParams.get('audience')).toBe('the-intern-runs');
+    expect(gh.oidcCalls[0].url.searchParams.get('api-version')).toBe('2.0');
+    expect(gh.oidcCalls[0].auth).toBe(`Bearer ${OIDC_REQUEST_TOKEN}`);
+    expect(gh.runCalls).toEqual([expect.objectContaining({ op: 'reserve', signed: true })]);
+    expect(logs.join('\n')).not.toContain(OIDC_JWT);
+  });
+
+  it('a failed OIDC token fetch means no reservation and no dispatch', async () => {
+    const gh = dirty({ oidcStatus: 403 });
+    const { d, mem } = deps(gh);
+    const res = await watch(env(), d);
+    expect(res.outcome).toBe('rate_limit_unavailable');
+    expect(res.reason).toMatch(/OIDC token request failed \(403\)/);
+    expect(gh.runCalls).toEqual([]);
+    expect(dispatches(gh.calls)).toEqual([]);
+    expect(mem.state.conflicts).toEqual({});
   });
 
   it('releases both reservations when the dispatch fails, restoring an older entry', async () => {
