@@ -132,6 +132,30 @@ describe('run-devcontainer-containerenv', () => {
     }
   });
 
+  it.each(['OPTIND', 'HISTCMD', 'RANDOM', 'SRANDOM'])(
+    'skips the integer Bash variable %s so sourcing does not abort',
+    (name) => {
+      writeDevcontainer(JSON.stringify({ containerEnv: { [name]: 'not a number', SAFE_VAR: 'ok' } }));
+      const warn = vi.fn();
+
+      const result = run({ targetDir: tmpDir, envFilePath, log: () => {}, warn });
+
+      expect(result).toEqual({ loaded: true, ok: false, keys: ['SAFE_VAR'] });
+      expect(warn).toHaveBeenCalledTimes(1);
+      const script = 'set -e\n. "$1"\nprintf %s "$SAFE_VAR"';
+      expect(execFileSync('bash', ['-c', script, 'bash', envFilePath], { encoding: 'utf8' })).toBe('ok');
+    }
+  );
+
+  it('exports a __proto__ key instead of silently dropping it', () => {
+    writeDevcontainer('{ "containerEnv": { "__proto__": "ok" } }');
+
+    const result = run({ targetDir: tmpDir, envFilePath, log: () => {}, warn: () => {} });
+
+    expect(result).toEqual({ loaded: true, ok: true, keys: ['__proto__'] });
+    expect(fs.readFileSync(envFilePath, 'utf8')).toBe("export __proto__='ok'\n");
+  });
+
   it('warns and skips a non-string value instead of coercing it', () => {
     writeDevcontainer(JSON.stringify({ containerEnv: { FOO: 1 } }));
     const warn = vi.fn();

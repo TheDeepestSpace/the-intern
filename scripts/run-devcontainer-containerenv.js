@@ -40,6 +40,11 @@ const UNSAFE_ENV_VAR_NAMES = new Set([
   'SHELLOPTS',
   'BASHOPTS',
   'BASH_VERSINFO',
+  // Integer-valued Bash variables: a non-numeric value aborts sourcing.
+  'OPTIND',
+  'HISTCMD',
+  'RANDOM',
+  'SRANDOM',
   'HOME',
   'IFS',
   'ENV',
@@ -83,7 +88,8 @@ function isUnsafeEnvVarName(key) {
 // placeholder, a non-string, or a dangerous name through), leaving
 // `resolved` containing only the vars safe to export.
 function resolveContainerEnv(containerEnv, workspaceFolder) {
-  const resolved = {};
+  // Null prototype so a `__proto__` key is stored like any other.
+  const resolved = Object.create(null);
   const skipped = [];
   for (const [key, value] of Object.entries(containerEnv)) {
     if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) {

@@ -767,6 +767,7 @@ jobs:
             const codexModelFlags = `${codexModelFlag || "-c model=\\\"gpt-5.6-sol\\\""} -c model_reasoning_effort=\\\"xhigh\\\"`;
 
             const runDir = process.env.RUN_DIR || "/opt/the-intern/run";
+            const targetDir = JSON.stringify(process.env.TARGET_DIR);
             const agentHome = process.env.AGENT_HOME || "/home/agent";
             const runLines = backend === "codex"
               ? [
@@ -794,8 +795,9 @@ jobs:
               `if [ -f ${runDir}/container-env.sh ]; then . ${runDir}/container-env.sh; fi`,
               `export HOME=\"${agentHome}\"`,
               "export AGENT_ACTIONS_FILE=\"" + (process.env.AGENT_ACTIONS_FILE || "/tmp/agent-actions.jsonl") + "\"",
-              "cd \"$TARGET_DIR\"",
-              "git config --global --add safe.directory \"$TARGET_DIR\"",
+              // Literal path: containerEnv may set its own TARGET_DIR.
+              `cd ${targetDir}`,
+              `git config --global --add safe.directory ${targetDir}`,
               "git config user.name \"the-intern-bot[bot]\"",
               "git config user.email \"308992161+the-intern-bot[bot]@users.noreply.github.com\"",
               "mkdir -p \"$HOME/.claude\"",
