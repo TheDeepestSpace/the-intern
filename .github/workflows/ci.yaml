@@ -220,6 +220,14 @@ jobs:
       - name: Test
         run: go test ./...
 
+      # Memory checkpoints under a root supervisor must leave the workspace
+      # owned by the worker (issue #427); that test skips unless run as root.
+      - name: Test memory ownership as root
+        run: |
+          set -o pipefail
+          sudo "$(command -v go)" test ./internal/memory -run '^TestRootSupervisorOwnership$' -count=1 -v | tee root-test.log
+          grep -q -- '--- PASS: TestRootSupervisorOwnership' root-test.log
+
   scripts-audit:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest

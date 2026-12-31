@@ -547,6 +547,14 @@ jobs:
           # The agent owned this checkout: neutralize its .git/config and
           # hooks before any root git command runs in it (issue #421).
           bash "$TRUSTED_DIR/scripts/harden-git-checkout.sh" "$(pwd)"
+          # Voice calls append to the same convo.md outside this job's
+          # concurrency group (issue #427): merge it with git's union driver so
+          # a rebase keeps both sides' lines instead of conflicting. Written to
+          # .git/info/attributes (outranks any agent-planted .gitattributes)
+          # after replacing whatever the agent left at .git/info.
+          rm -rf .git/info
+          mkdir .git/info
+          printf '/convo.md merge=union\n' > .git/info/attributes
           git config user.name "the-intern-bot[bot]"
           git config user.email "308992161+the-intern-bot[bot]@users.noreply.github.com"
           git add convo.md
@@ -557,16 +565,21 @@ jobs:
           git commit -m "telegram: update convo.md $(date -u +%FT%TZ)"
 
           # The concurrency group above serializes all runs of this job, but the
-          # shared `telegram` branch can still be pushed to from elsewhere (e.g. a
-          # manual push). Fetch, rebase onto the latest tip, and retry instead of
-          # losing this update to a non-fast-forward rejection.
+          # shared `telegram` branch is also pushed by voice calls and manual
+          # pushes. Fetch, rebase onto the latest tip (union-merging convo.md),
+          # and retry instead of losing this update to a non-fast-forward
+          # rejection. A rebase that still fails is aborted, never left half-done.
           for attempt in 1 2 3 4 5; do
             if git push origin telegram; then
               exit 0
             fi
             echo "::warning::Push rejected (attempt $attempt/5); fetching and rebasing before retry."
             git fetch origin telegram
-            git rebase origin/telegram
+            if ! git rebase origin/telegram; then
+              git rebase --abort || true
+              echo "::error::Rebase onto origin/telegram failed; aborted it."
+              exit 1
+            fi
           done
           echo "::error::Failed to push convo.md to telegram branch after retries."
           exit 1
