@@ -12,14 +12,14 @@
 //
 // Env: GH_TOKEN, TARGET_REPO, ISSUE_NUMBER (PR), HEAD_SHA, ROUND, MAX_ROUNDS,
 // REVIEWER_BACKEND, REVIEWER_MODEL, FINDINGS_FILE (default /tmp/review-findings.json).
-const fs = require('fs');
+const { readAgentFile } = require('./lib/agent-file.js');
 const { gh } = require('./lib/gh-rest.js');
 const pr = require('./lib/pr-review.js');
 const { withHeader } = require('./lib/comment-header.js');
 
 function readFindings(file) {
   try {
-    return pr.normalizeFindings(JSON.parse(fs.readFileSync(file, 'utf8')));
+    return pr.normalizeFindings(JSON.parse(readAgentFile(file, { maxBytes: 8 * 1024 * 1024 })));
   } catch {
     return null;
   }

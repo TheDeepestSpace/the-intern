@@ -1,4 +1,5 @@
 const fs = require('fs');
+const { readAgentFileIfExists } = require('./lib/agent-file.js');
 const { loadSpecObject, resolveAction } = require('./lib/agentic');
 const { getInstallationToken, getPrivateKey } = require('./mint-installation-token.js');
 
@@ -35,8 +36,10 @@ function coerce(declared, parameters) {
 }
 
 function readQueued(file) {
-  if (!file || !fs.existsSync(file)) return [];
-  return fs.readFileSync(file, 'utf8').split('\n').map((l) => l.trim()).filter(Boolean).map((line, i) => {
+  // Agent-written queue read by root: an unsafe file throws and fails the step.
+  const text = readAgentFileIfExists(file, { maxBytes: 1024 * 1024 });
+  if (!text) return [];
+  return text.split('\n').map((l) => l.trim()).filter(Boolean).map((line, i) => {
     try {
       const parsed = JSON.parse(line);
       if (!parsed || typeof parsed.name !== 'string') throw new Error('missing name');

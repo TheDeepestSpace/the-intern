@@ -234,8 +234,8 @@ jobs:
 
           # Run metadata for the saved report (issue #390), taken before the
           # session can touch the checkout.
-          date -u +%FT%TZ > /tmp/session-started
-          git -c safe.directory="$TARGET_DIR" rev-parse HEAD > /tmp/session-commit 2>/dev/null || true
+          date -u +%FT%TZ > "$RUN_DIR/session-started"
+          git -c safe.directory="$TARGET_DIR" rev-parse HEAD > "$RUN_DIR/session-commit" 2>/dev/null || true
           # Reset the sentinel send-telegram.js writes on a successful send
           # (issue #201) so the check below reflects this run only.
           rm -f /tmp/telegram-sent
@@ -288,9 +288,14 @@ jobs:
           # computed an answer but never called send-telegram.js, send its
           # final answer as a fallback; if it produced nothing usable, fail
           # (notify-failure below then pings the admin).
-          IS_ERROR="$(jq -r 'if .is_error then "true" else "false" end' /tmp/result.json 2>/dev/null || echo true)"
-          RESULT_TEXT="$(jq -r '.result // empty' /tmp/result.json 2>/dev/null || true)"
-          if [ ! -f /tmp/telegram-sent ]; then
+          # /tmp/result.json and /tmp/telegram-sent are agent-written: root
+          # reads them only through read-agent-file.js, which accepts nothing
+          # but a plain regular file (no symlink, FIFO or device).
+          RESULT_JSON="$(node "$TRUSTED_DIR/scripts/read-agent-file.js" /tmp/result.json 2>/dev/null || true)"
+          IS_ERROR="$(printf '%s' "$RESULT_JSON" | jq -r 'if .is_error then "true" else "false" end' 2>/dev/null || echo true)"
+          [ -n "$IS_ERROR" ] || IS_ERROR=true
+          RESULT_TEXT="$(printf '%s' "$RESULT_JSON" | jq -r '.result // empty' 2>/dev/null || true)"
+          if ! node "$TRUSTED_DIR/scripts/read-agent-file.js" --exists /tmp/telegram-sent; then
             if [ "$IS_ERROR" = "false" ] && [ -n "$RESULT_TEXT" ]; then
               echo "::warning::No Telegram send detected during the session; sending its final answer as a fallback."
               rm -f /tmp/telegram-sent # may be an agent-planted symlink
@@ -325,8 +330,8 @@ jobs:
         run: |
           set +e
           : "${LOG_FILE:=/var/log/the-intern-run.log}"
-          export REPORT_STARTED="$(cat /tmp/session-started 2>/dev/null)"
-          export REPORT_COMMIT="$(cat /tmp/session-commit 2>/dev/null)"
+          export REPORT_STARTED="$(cat "$RUN_DIR/session-started" 2>/dev/null)"
+          export REPORT_COMMIT="$(cat "$RUN_DIR/session-commit" 2>/dev/null)"
           STDERR_FILE="$(mktemp)"
           node "$TRUSTED_DIR/scripts/save-agent-report.js" >> "$LOG_FILE" 2> "$STDERR_FILE"
           CODE=$?

@@ -20,6 +20,7 @@
 const fs = require('fs');
 const path = require('path');
 const { execFileSync } = require('child_process');
+const { readAgentFile } = require('./lib/agent-file.js');
 
 const DEVCONTAINER_RELATIVE_PATH = path.join('.devcontainer', 'devcontainer.json');
 const CONTAINER_WORKSPACE_VAR = '${containerWorkspaceFolder}';
@@ -201,9 +202,11 @@ function run({ targetDir, devcontainerPath, execFn = execFileSync, log = console
 
   let raw;
   try {
-    raw = fs.readFileSync(filePath, 'utf8');
+    // Repo content read as root: a committed symlink must not be followed.
+    raw = readAgentFile(filePath, { maxBytes: 1024 * 1024 });
   } catch (err) {
-    log(`No devcontainer.json found at ${filePath}; skipping postStartCommand.`);
+    if (err.code === 'ENOENT') log(`No devcontainer.json found at ${filePath}; skipping postStartCommand.`);
+    else warn(`::warning::${err.message}; skipping postStartCommand.`);
     return { ran: false, reason: 'missing-file' };
   }
 

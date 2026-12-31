@@ -8,6 +8,7 @@
 // never fails the job, never echoes the report to the public Actions log.
 const fs = require('fs');
 const path = require('path');
+const { readAgentFileIfExists, isAgentRegularFile } = require('./lib/agent-file.js');
 const {
   runGit, resolveRemoteUrl, pushWithRetry, withWorktree, sanitizeSlug, formatDate, redactSecrets,
 } = require('./manage-run-log.js');
@@ -19,8 +20,10 @@ function getReportPath({ date = new Date(), runId, attempt = '1', target } = {})
   return `${formatDate(date)}/${name}.md`;
 }
 
+// Both inputs are agent-written and read as root; anything but a plain
+// regular file counts as absent.
 function readIfExists(file) {
-  try { return fs.readFileSync(file, 'utf8'); } catch { return ''; }
+  try { return readAgentFileIfExists(file, { maxBytes: 8 * 1024 * 1024 }) || ''; } catch { return ''; }
 }
 
 // Picks the report text: Telegram-sent text > session `result` > '' (stub).
@@ -101,7 +104,7 @@ function infoFromEnv(env = process.env) {
     model: env.REPORT_MODEL,
     startedAt: env.REPORT_STARTED,
     status: env.REPORT_STATUS,
-    telegramSent: fs.existsSync(env.TELEGRAM_SENT_SENTINEL_PATH || '/tmp/telegram-sent'),
+    telegramSent: isAgentRegularFile(env.TELEGRAM_SENT_SENTINEL_PATH || '/tmp/telegram-sent'),
   };
 }
 
