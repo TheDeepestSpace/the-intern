@@ -1,10 +1,13 @@
 const fs = require('fs');
+const os = require('os');
 const crypto = require('crypto');
 const { execSync } = require('child_process');
 const path = require('path');
 const { resolveDataRepoRemoteUrl, redactUrl, runWithRetryOnNotFound } = require('./data-repo-remote.js');
+const { readAgentFileIfExists } = require('./lib/agent-file.js');
 
 const SUPPORTED_BACKENDS = new Set(['claude', 'codex']);
+const MAX_RESULT_BYTES = 8 * 1024 * 1024;
 
 // Session/conversation data storage (issue #112): the-intern-data is the sole
 // home for session summaries — the-intern's own orphan branches are no longer
@@ -35,8 +38,8 @@ function runGit(cmd, options = {}) {
 
 // Defensively mark cwd as safe regardless of what a prior step (e.g. actions/checkout)
 // configured, since that config may not be visible here (different container/UID).
-function ensureSafeDirectory() {
-  runGit(`config --global --add safe.directory "${process.cwd()}"`, { allowFailure: true });
+function ensureSafeDirectory(dir = process.cwd()) {
+  runGit(`config --global --add safe.directory "${dir}"`, { allowFailure: true });
 }
 
 function normalizeBackend(backend) {
@@ -109,9 +112,15 @@ async function fetchLatestSummary(targetRepo, issueNumber) {
   return result;
 }
 
-async function fetchSummary(targetRepo, issueNumber) {
+async function fetchSummary(targetRepo, issueNumber, outputFile) {
   const { content } = await fetchLatestSummary(targetRepo, issueNumber);
-  if (content) writeOutput('summary', content);
+
+  // Written to a file rather than a step output consumed via a step `env:`
+  // key (issue #226) — a step-level `env:` mapping referencing this content
+  // gets auto-echoed by the Actions runner as plaintext before the step's
+  // script ever runs, regardless of any stdout/stderr redirect the script
+  // itself does.
+  if (content && outputFile) fs.writeFileSync(outputFile, content, 'utf8');
 
   return content;
 }
@@ -138,6 +147,13 @@ function resolveBackend(requestedBackend, backendExplicit, persistedBackend) {
 // Pushes one summary commit to the per-issue orphan branch on the-intern-data.
 // Sets process.exitCode = 1 on failure — there is no fallback store, so a
 // failed save here is a real data-loss event, not a soft-degrade.
+//
+// All branch switching happens inside a throwaway detached worktree, never the
+// caller's own checkout (issue #359): the dispatcher runs this script at the
+// workspace root (the agent-infra checkout), and the previous in-place
+// `checkout --orphan` + `rm -rf .` deleted every tracked file there —
+// including scripts/ — so the later "Upload run log" step could no longer
+// find manage-run-log.js. Same pattern as manage-run-log.js's withWorktree.
 async function saveSummaryToDataRepo(targetRepo, issueNumber, promptText, resultText, backend, remoteUrl) {
   ensureSafeDirectory();
   const branchName = getBranchName(targetRepo, issueNumber);
@@ -151,19 +167,24 @@ async function saveSummaryToDataRepo(targetRepo, issueNumber, promptText, result
   const maxAttempts = 3;
   let builtContent = '';
 
+  const worktreeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'summary-save-'));
+  const gitOpts = { cwd: worktreeDir };
+
   try {
-    runGit('config user.name "the-intern-bot[bot]"');
-    runGit('config user.email "the-intern-bot[bot]@users.noreply.github.com"');
+    runGit(`worktree add --detach "${worktreeDir}"`);
+    ensureSafeDirectory(worktreeDir);
+    runGit('config user.name "the-intern-bot[bot]"', gitOpts);
+    runGit('config user.email "308992161+the-intern-bot[bot]@users.noreply.github.com"', gitOpts);
 
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
       if (attempt > 1) {
         // Detach so the branch ref is free, drop our stale local copy, and
         // re-fetch the branch's current tip before rebuilding our commit on it.
-        runGit('checkout --detach');
-        runGit(`branch -D ${branchName}`);
+        runGit('checkout --detach', gitOpts);
+        runGit(`branch -D ${branchName}`, gitOpts);
         await runWithRetryOnNotFound(remoteUrl, (url) => {
           remoteUrl = url;
-          return runGit(`fetch ${url} ${branchName}:${branchName}`);
+          return runGit(`fetch ${url} ${branchName}:${branchName}`, gitOpts);
         });
       }
 
@@ -173,10 +194,10 @@ async function saveSummaryToDataRepo(targetRepo, issueNumber, promptText, result
       // existing branch may carry another run's already-pushed summary, which must
       // stay in place (and in the tree) rather than being wiped by this attempt.
       try {
-        runGit(`checkout --orphan ${branchName}`);
-        runGit('rm -rf .');
+        runGit(`checkout --orphan ${branchName}`, gitOpts);
+        runGit('rm -rf --ignore-unmatch .', gitOpts);
       } catch (err) {
-        runGit(`checkout ${branchName}`);
+        runGit(`checkout ${branchName}`, gitOpts);
       }
 
       const timestamp = new Date().toISOString();
@@ -195,17 +216,17 @@ ${resultText || 'N/A'}
 `;
       builtContent = summaryContent;
 
-      fs.mkdirSync(dirPath, { recursive: true });
+      fs.mkdirSync(path.join(worktreeDir, dirPath), { recursive: true });
       const filename = path.join(dirPath, `${Date.now()}-${crypto.randomUUID()}.md`);
-      fs.writeFileSync(filename, summaryContent, 'utf8');
+      fs.writeFileSync(path.join(worktreeDir, filename), summaryContent, 'utf8');
 
-      runGit(`add ${filename}`);
-      runGit(`commit -m "summary: ${targetRepo} #${issueNumber} at ${timestamp}"`);
+      runGit(`add ${filename}`, gitOpts);
+      runGit(`commit -m "summary: ${targetRepo} #${issueNumber} at ${timestamp}"`, gitOpts);
 
       try {
         await runWithRetryOnNotFound(remoteUrl, (url) => {
           remoteUrl = url;
-          return runGit(`push ${url} ${branchName}`);
+          return runGit(`push ${url} ${branchName}`, gitOpts);
         });
         console.log(`Pushed summary to the-intern-data:${branchName}`);
         return builtContent;
@@ -221,13 +242,41 @@ ${resultText || 'N/A'}
   } catch (err) {
     console.error(`Failed to save session summary for ${targetRepo} #${issueNumber}: ${err.message}`);
     process.exitCode = 1;
+  } finally {
+    // Free the branch ref before deleting it: a branch checked out in the
+    // worktree can't be branch -D'd, and a stale local ref would make the next
+    // same-process fetch (`fetch url branch:branch`) fail as non-fast-forward.
+    runGit('checkout --detach', { ...gitOpts, allowFailure: true });
+    runGit(`branch -D ${branchName}`, { allowFailure: true });
+    runGit(`worktree remove --force "${worktreeDir}"`, { allowFailure: true });
+    fs.rmSync(worktreeDir, { recursive: true, force: true });
   }
 
   return builtContent;
 }
 
+// The session result sits in the agent-writable checkout and this runs as
+// root: read it only as a plain regular file (lib/agent-file.js). Anything
+// else is saved as an empty result rather than failing the summary.
+function readSessionResult(resultFile) {
+  try {
+    return readAgentFileIfExists(resultFile, { maxBytes: MAX_RESULT_BYTES }) || '';
+  } catch (err) {
+    console.warn(`::warning::Not saving the session result: ${err.message}`);
+    return '';
+  }
+}
+
+// Summaries are fed back into later prompts and stored outside this run, so
+// known credential values and token-shaped strings are masked first.
+function redactSummaryText(text, env = process.env) {
+  return require('./manage-run-log.js').redactSecrets(text || '', env);
+}
+
 async function saveSummary(targetRepo, issueNumber, promptText, resultText, backend) {
   if (!targetRepo || !issueNumber) return;
+  promptText = redactSummaryText(promptText);
+  resultText = redactSummaryText(resultText);
   if (!/^[1-9]\d*$/.test(String(issueNumber))) {
     console.error(`Refusing to save summary: invalid issue number "${issueNumber}"`);
     process.exitCode = 1;
@@ -258,7 +307,7 @@ if (require.main === module) {
 
   (async () => {
     if (mode === 'fetch') {
-      await fetchSummary(targetRepo, issueNumber);
+      await fetchSummary(targetRepo, issueNumber, process.env.SUMMARY_FILE);
     } else if (mode === 'backend') {
       await fetchBackend(targetRepo, issueNumber);
     } else if (mode === 'resolve-backend') {
@@ -269,13 +318,13 @@ if (require.main === module) {
       );
       writeOutput('backend', backend);
     } else if (mode === 'save') {
-      const promptText = process.env.CLEAN_PROMPT;
-      const resultFile = process.env.RESULT_FILE;
-      let resultText = '';
-      if (resultFile && fs.existsSync(resultFile)) {
-        resultText = fs.readFileSync(resultFile, 'utf8');
-      }
-      await saveSummary(targetRepo, issueNumber, promptText, resultText, process.env.BACKEND);
+      // Read from a file rather than a CLEAN_PROMPT env var (issue #226) — a
+      // step-level `env:` mapping referencing this content gets auto-echoed
+      // by the Actions runner as plaintext before the step's script ever
+      // runs, regardless of any stdout/stderr redirect the script itself does.
+      const promptFile = process.env.CLEAN_PROMPT_FILE;
+      const promptText = promptFile && fs.existsSync(promptFile) ? fs.readFileSync(promptFile, 'utf8') : '';
+      await saveSummary(targetRepo, issueNumber, promptText, readSessionResult(process.env.RESULT_FILE), process.env.BACKEND);
     }
   })().catch(err => {
     console.error(err);
@@ -283,4 +332,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { fetchBackend, fetchSummary, fetchLatestSummary, resolveBackend, saveSummary };
+module.exports = { fetchBackend, fetchSummary, fetchLatestSummary, resolveBackend, saveSummary, readSessionResult, redactSummaryText };

@@ -1,17 +1,17 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { execFileSync } from 'node:child_process';
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { run, resolveContainerEnv, appendToGithubEnv, isUnsafeEnvVarName } from '../run-devcontainer-containerenv.js';
+import { run, resolveContainerEnv, formatExports, isUnsafeEnvVarName } from '../run-devcontainer-containerenv.js';
 
 describe('run-devcontainer-containerenv', () => {
   let tmpDir;
-  let githubEnvPath;
+  let envFilePath;
 
   beforeEach(() => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'devcontainer-containerenv-'));
-    githubEnvPath = path.join(tmpDir, 'github_env');
-    fs.writeFileSync(githubEnvPath, '');
+    envFilePath = path.join(tmpDir, 'container-env.sh');
   });
 
   afterEach(() => {
@@ -24,33 +24,33 @@ describe('run-devcontainer-containerenv', () => {
     fs.writeFileSync(path.join(dir, 'devcontainer.json'), content);
   }
 
-  it('writes resolved containerEnv vars to GITHUB_ENV in KEY<<EOF form', () => {
+  it('writes resolved containerEnv vars as export lines', () => {
     writeDevcontainer(JSON.stringify({ containerEnv: { SVSCH_LOCAL_NO_VIDEO: '1' } }));
 
-    const result = run({ targetDir: tmpDir, githubEnvPath, log: () => {}, warn: () => {} });
+    const result = run({ targetDir: tmpDir, envFilePath, log: () => {}, warn: () => {} });
 
     expect(result).toEqual({ loaded: true, ok: true, keys: ['SVSCH_LOCAL_NO_VIDEO'] });
-    const written = fs.readFileSync(githubEnvPath, 'utf8');
-    expect(written).toMatch(/^SVSCH_LOCAL_NO_VIDEO<<GHENV_\w+\n1\nGHENV_\w+\n$/);
+    const written = fs.readFileSync(envFilePath, 'utf8');
+    expect(written).toBe("export SVSCH_LOCAL_NO_VIDEO='1'\n");
   });
 
   it('substitutes ${containerWorkspaceFolder} in containerEnv values', () => {
     writeDevcontainer(JSON.stringify({ containerEnv: { WORKSPACE: '${containerWorkspaceFolder}/dist' } }));
 
-    const result = run({ targetDir: tmpDir, githubEnvPath, log: () => {}, warn: () => {} });
+    const result = run({ targetDir: tmpDir, envFilePath, log: () => {}, warn: () => {} });
 
     expect(result).toEqual({ loaded: true, ok: true, keys: ['WORKSPACE'] });
-    const written = fs.readFileSync(githubEnvPath, 'utf8');
+    const written = fs.readFileSync(envFilePath, 'utf8');
     expect(written).toContain(`${tmpDir}/dist`);
   });
 
   it('no-ops silently when there is no devcontainer.json', () => {
     const warn = vi.fn();
 
-    const result = run({ targetDir: tmpDir, githubEnvPath, log: () => {}, warn });
+    const result = run({ targetDir: tmpDir, envFilePath, log: () => {}, warn });
 
     expect(result).toEqual({ loaded: false, reason: 'missing-file' });
-    expect(fs.readFileSync(githubEnvPath, 'utf8')).toBe('');
+    expect(fs.existsSync(envFilePath)).toBe(false);
     expect(warn).not.toHaveBeenCalled();
   });
 
@@ -58,10 +58,10 @@ describe('run-devcontainer-containerenv', () => {
     writeDevcontainer(JSON.stringify({ name: 'test-devcontainer', image: 'node:20' }));
     const warn = vi.fn();
 
-    const result = run({ targetDir: tmpDir, githubEnvPath, log: () => {}, warn });
+    const result = run({ targetDir: tmpDir, envFilePath, log: () => {}, warn });
 
     expect(result).toEqual({ loaded: false, reason: 'no-container-env' });
-    expect(fs.readFileSync(githubEnvPath, 'utf8')).toBe('');
+    expect(fs.existsSync(envFilePath)).toBe(false);
     expect(warn).not.toHaveBeenCalled();
   });
 
@@ -69,10 +69,10 @@ describe('run-devcontainer-containerenv', () => {
     writeDevcontainer('{ "containerEnv": { "FOO": "bar" } ');
     const warn = vi.fn();
 
-    const result = run({ targetDir: tmpDir, githubEnvPath, log: () => {}, warn });
+    const result = run({ targetDir: tmpDir, envFilePath, log: () => {}, warn });
 
     expect(result).toEqual({ loaded: false, reason: 'parse-error' });
-    expect(fs.readFileSync(githubEnvPath, 'utf8')).toBe('');
+    expect(fs.existsSync(envFilePath)).toBe(false);
     expect(warn).toHaveBeenCalledTimes(1);
     expect(warn.mock.calls[0][0]).toContain('::warning::');
   });
@@ -81,10 +81,10 @@ describe('run-devcontainer-containerenv', () => {
     writeDevcontainer(JSON.stringify({ containerEnv: ['FOO=bar'] }));
     const warn = vi.fn();
 
-    const result = run({ targetDir: tmpDir, githubEnvPath, log: () => {}, warn });
+    const result = run({ targetDir: tmpDir, envFilePath, log: () => {}, warn });
 
     expect(result).toEqual({ loaded: false, reason: 'unsupported-shape' });
-    expect(fs.readFileSync(githubEnvPath, 'utf8')).toBe('');
+    expect(fs.existsSync(envFilePath)).toBe(false);
     expect(warn.mock.calls[0][0]).toContain('::warning::');
   });
 
@@ -92,15 +92,15 @@ describe('run-devcontainer-containerenv', () => {
     writeDevcontainer(JSON.stringify({ containerEnv: { FOO: '${localEnv:HOME}' } }));
     const warn = vi.fn();
 
-    const result = run({ targetDir: tmpDir, githubEnvPath, log: () => {}, warn });
+    const result = run({ targetDir: tmpDir, envFilePath, log: () => {}, warn });
 
     expect(result).toEqual({ loaded: true, ok: false, keys: [] });
-    expect(fs.readFileSync(githubEnvPath, 'utf8')).toBe('');
+    expect(fs.existsSync(envFilePath)).toBe(false);
     expect(warn.mock.calls[0][0]).toContain('::warning::');
     expect(warn.mock.calls[0][0]).toContain('${localEnv:HOME}');
   });
 
-  it('warns and skips reserved/execution-control variable names instead of exporting them to GITHUB_ENV', () => {
+  it('warns and skips reserved/execution-control variable names instead of exporting them', () => {
     writeDevcontainer(
       JSON.stringify({
         containerEnv: {
@@ -115,16 +115,16 @@ describe('run-devcontainer-containerenv', () => {
     );
     const warn = vi.fn();
 
-    const result = run({ targetDir: tmpDir, githubEnvPath, log: () => {}, warn });
+    const result = run({ targetDir: tmpDir, envFilePath, log: () => {}, warn });
 
     expect(result).toEqual({ loaded: true, ok: false, keys: ['SAFE_VAR'] });
-    const written = fs.readFileSync(githubEnvPath, 'utf8');
-    expect(written).toContain('SAFE_VAR<<');
-    expect(written).not.toContain('PATH<<');
-    expect(written).not.toContain('BASH_ENV<<');
-    expect(written).not.toContain('NODE_OPTIONS<<');
-    expect(written).not.toContain('GITHUB_WORKSPACE<<');
-    expect(written).not.toContain('NPM_CONFIG_REGISTRY<<');
+    const written = fs.readFileSync(envFilePath, 'utf8');
+    expect(written).toContain('export SAFE_VAR=');
+    expect(written).not.toContain('export PATH=');
+    expect(written).not.toContain('export BASH_ENV=');
+    expect(written).not.toContain('export NODE_OPTIONS=');
+    expect(written).not.toContain('export GITHUB_WORKSPACE=');
+    expect(written).not.toContain('export NPM_CONFIG_REGISTRY=');
     expect(warn).toHaveBeenCalledTimes(5);
     for (const call of warn.mock.calls) {
       expect(call[0]).toContain('::warning::');
@@ -136,10 +136,10 @@ describe('run-devcontainer-containerenv', () => {
     writeDevcontainer(JSON.stringify({ containerEnv: { FOO: 1 } }));
     const warn = vi.fn();
 
-    const result = run({ targetDir: tmpDir, githubEnvPath, log: () => {}, warn });
+    const result = run({ targetDir: tmpDir, envFilePath, log: () => {}, warn });
 
     expect(result).toEqual({ loaded: true, ok: false, keys: [] });
-    expect(fs.readFileSync(githubEnvPath, 'utf8')).toBe('');
+    expect(fs.existsSync(envFilePath)).toBe(false);
     expect(warn.mock.calls[0][0]).toContain('::warning::');
   });
 
@@ -149,29 +149,29 @@ describe('run-devcontainer-containerenv', () => {
     );
     const warn = vi.fn();
 
-    const result = run({ targetDir: tmpDir, githubEnvPath, log: () => {}, warn });
+    const result = run({ targetDir: tmpDir, envFilePath, log: () => {}, warn });
 
     expect(result).toEqual({ loaded: true, ok: false, keys: ['GOOD'] });
-    const written = fs.readFileSync(githubEnvPath, 'utf8');
-    expect(written).toContain('GOOD<<');
-    expect(written).not.toContain('BAD<<');
+    const written = fs.readFileSync(envFilePath, 'utf8');
+    expect(written).toContain('export GOOD=');
+    expect(written).not.toContain('export BAD=');
     expect(warn).toHaveBeenCalledTimes(1);
   });
 
-  it('warns when GITHUB_ENV is not available and there are vars to export', () => {
+  it('warns when RUN_DIR is not available and there are vars to export', () => {
     writeDevcontainer(JSON.stringify({ containerEnv: { FOO: 'bar' } }));
     const warn = vi.fn();
-    const originalGithubEnv = process.env.GITHUB_ENV;
-    delete process.env.GITHUB_ENV;
+    const originalRunDir = process.env.RUN_DIR;
+    delete process.env.RUN_DIR;
 
     try {
       const result = run({ targetDir: tmpDir, log: () => {}, warn });
       expect(result).toEqual({ loaded: true, ok: false, keys: [] });
       expect(warn.mock.calls[0][0]).toContain('::warning::');
-      expect(warn.mock.calls[0][0]).toContain('GITHUB_ENV');
+      expect(warn.mock.calls[0][0]).toContain('RUN_DIR');
     } finally {
-      if (originalGithubEnv === undefined) delete process.env.GITHUB_ENV;
-      else process.env.GITHUB_ENV = originalGithubEnv;
+      if (originalRunDir === undefined) delete process.env.RUN_DIR;
+      else process.env.RUN_DIR = originalRunDir;
     }
   });
 
@@ -185,10 +185,10 @@ describe('run-devcontainer-containerenv', () => {
     ].join('\n');
     writeDevcontainer(jsonc);
 
-    const result = run({ targetDir: tmpDir, githubEnvPath, log: () => {}, warn: () => {} });
+    const result = run({ targetDir: tmpDir, envFilePath, log: () => {}, warn: () => {} });
 
     expect(result).toEqual({ loaded: true, ok: true, keys: ['FOO'] });
-    expect(fs.readFileSync(githubEnvPath, 'utf8')).toContain('FOO<<');
+    expect(fs.readFileSync(envFilePath, 'utf8')).toContain('export FOO=');
   });
 });
 
@@ -224,6 +224,14 @@ describe('resolveContainerEnv', () => {
   });
 });
 
+describe('invalid variable names', () => {
+  it('are skipped so they cannot inject shell syntax into the export file', () => {
+    const { resolved, skipped } = resolveContainerEnv({ 'A=1; id #': 'x' }, '/work/target');
+    expect(resolved).toEqual({});
+    expect(skipped).toEqual([{ key: 'A=1; id #', reason: 'invalid-name' }]);
+  });
+});
+
 describe('isUnsafeEnvVarName', () => {
   it.each([
     'PATH',
@@ -232,6 +240,8 @@ describe('isUnsafeEnvVarName', () => {
     'BASH_ENV',
     'ENV',
     'IFS',
+    'UID',
+    'SHELLOPTS',
     'NODE_OPTIONS',
     'NODE_PATH',
     'LD_PRELOAD',
@@ -252,18 +262,12 @@ describe('isUnsafeEnvVarName', () => {
   });
 });
 
-describe('appendToGithubEnv', () => {
-  it('appends each key using a unique KEY<<DELIMITER/value/DELIMITER block', () => {
-    const appendFn = vi.fn();
+describe('formatExports', () => {
+  const source = (exports) =>
+    execFileSync('bash', ['-c', `set -e\n${exports}printf %s "$A"`], { encoding: 'utf8' });
 
-    appendToGithubEnv({ A: 'one', B: 'two' }, '/tmp/fake-github-env', appendFn);
-
-    expect(appendFn).toHaveBeenCalledTimes(2);
-    const [path1, block1] = appendFn.mock.calls[0];
-    const [path2, block2] = appendFn.mock.calls[1];
-    expect(path1).toBe('/tmp/fake-github-env');
-    expect(path2).toBe('/tmp/fake-github-env');
-    expect(block1).toMatch(/^A<<GHENV_\w+\none\nGHENV_\w+\n$/);
-    expect(block2).toMatch(/^B<<GHENV_\w+\ntwo\nGHENV_\w+\n$/);
+  it('round-trips values through bash without expanding them', () => {
+    const value = `it's $(echo pwned) \`id\` $HOME\nsecond line`;
+    expect(source(formatExports({ A: value }))).toBe(value);
   });
 });

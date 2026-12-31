@@ -1,3 +1,7 @@
+# GENERATED FILE — DO NOT EDIT.
+# Source: agentic.yaml agent `usage_limit_poller` + scripts/templates/jobs/poll-pending-retries.yml
+# Regenerate with: npm run generate
+
 name: usage-limit poller
 on:
   schedule:
@@ -33,13 +37,18 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      - name: Install root dependencies (agentic.yaml parser)
+        run: npm ci --omit=dev --include=prod --no-audit --no-fund
+
       - name: Re-fire due retries
         run: node scripts/poll-pending-retries.js
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # Re-fires are pinned to the default branch, whatever ref a stored
+          # entry recorded (poll-pending-retries.js falls back to main).
+          RETRY_DISPATCH_REF: ${{ github.event.repository.default_branch }}
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_ADMIN_CHAT_ID: ${{ secrets.TG_ADMIN_CHAT_ID }}
-          RETRY_LOCK_MINUTES: 25
           # Lets manage-pending-retries.js authenticate to the-intern-data
           # (issue #124) — pending-retries.json now lives solely on the-intern-data.
           DATA_REPO_TOKEN: ${{ secrets.DATA_REPO_TOKEN }}

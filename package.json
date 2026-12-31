@@ -1,17 +1,22 @@
 {
   "scripts": {
+    "generate": "node scripts/validate-agentic.js && node scripts/generate-schedule-workflows.js",
+    "generate:check": "node scripts/validate-agentic.js && node scripts/generate-schedule-workflows.js --check",
+    "agentic": "npm run generate && node scripts/bundle-agentic.js",
+    "pretest": "node scripts/bundle-agentic.js",
     "test": "vitest run"
   },
   "dependencies": {
-    "libsodium-wrappers": "^0.8.4"
+    "libsodium-wrappers": "^0.8.4",
+    "yaml": "^2.9.1"
   },
   "devDependencies": {
-    "undici": "^7.29.0",
-    "vitest": "^5.0.0",
-    "wrangler": "^4.129.0"
+    "undici": "^7.29.1",
+    "vitest": "^5.1.2",
+    "wrangler": "^4.177.0"
   },
   "overrides": {
-    "undici": "^7.29.0",
+    "undici": "^7.29.1",
     "nanoid": "^3.3.18",
     "sharp": "^0.35.4"
   }

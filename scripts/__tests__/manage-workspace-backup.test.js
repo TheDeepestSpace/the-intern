@@ -137,6 +137,69 @@ describe('manage-workspace-backup', () => {
   });
 
   describe('backup + restore round trip', () => {
+    it('with RESTORE_AS_USER, applies through su and keeps its own git out of the checkout', async () => {
+      const work = newWorkDir('as-user-save');
+      process.chdir(work);
+      fs.writeFileSync(path.join(work, 'committed.txt'), 'committed work\n');
+      sh('git add committed.txt && git commit -m "unpushed"', work);
+      fs.writeFileSync(path.join(work, 'loose.txt'), 'uncommitted work\n');
+      await runBackupStep({ TARGET_REPO: 'acme/widgets', ISSUE_NUMBER: '21', BASELINE_SHA_FILE: path.join(tmpRoot, 'none') });
+      // No upstream and no baseline: only the uncommitted diff is backed up.
+      const fresh = newWorkDir('as-user-restore');
+      process.chdir(fresh);
+      const outputFile = withOutputFile();
+
+      // Stand-in for `su <user> -s /bin/bash -c <command>`: records the call
+      // and runs the command, so the real git am/apply path is exercised.
+      const binDir = path.join(tmpRoot, 'bin');
+      const suLog = path.join(tmpRoot, 'su.log');
+      fs.mkdirSync(binDir);
+      fs.writeFileSync(path.join(binDir, 'su'), `#!/bin/bash\necho "$1 | $5 | $(pwd) | $(env | cut -d= -f1 | sort | tr '\\n' ',')" >> '${suLog}'\nexec /bin/bash -c "$5"\n`, { mode: 0o755 });
+      const originalPath = process.env.PATH;
+      process.env.PATH = `${binDir}:${originalPath}`;
+      try {
+        await runRestoreStep({ TARGET_REPO: 'acme/widgets', ISSUE_NUMBER: '21', RESTORE_AS_USER: 'agent' });
+      } finally {
+        process.env.PATH = originalPath;
+      }
+
+      expect(fs.readFileSync(outputFile, 'utf8')).toContain('restored=true\n');
+      expect(fs.readFileSync(path.join(fresh, 'loose.txt'), 'utf8')).toBe('uncommitted work\n');
+      const calls = fs.readFileSync(suLog, 'utf8').trim().split('\n');
+      expect(calls.length).toBeGreaterThan(0);
+      for (const call of calls) {
+        const [user, command, cwd, envNames] = call.split(' | ');
+        expect(user).toBe('agent');
+        expect(command).toMatch(/^exec git /);
+        expect(fs.realpathSync(cwd)).toBe(fs.realpathSync(fresh));
+        // Only PATH/HOME are passed down (bash adds PWD/SHLVL/_ itself).
+        expect(envNames).not.toMatch(/DATA_REPO|TOKEN|GITHUB/);
+      }
+      // This process never ran git in the checkout: no fetched ref, no worktree.
+      expect(process.cwd()).toBe(fresh);
+      expect(sh('git for-each-ref', fresh)).not.toContain('workspace-backup');
+      expect(sh('git worktree list', fresh).split('\n')).toHaveLength(1);
+      process.chdir(work);
+      expect((await fetchBackup('acme/widgets', '21')).found).toBe(false);
+    });
+
+    it('refuses to apply a backup as root without RESTORE_AS_USER', async () => {
+      const fresh = newWorkDir('root-refusal');
+      process.chdir(fresh);
+      const outputFile = withOutputFile();
+      const spy = vi.spyOn(process, 'getuid').mockReturnValue(0);
+      const err = vi.spyOn(console, 'error').mockImplementation(() => {});
+      try {
+        await runRestoreStep({ TARGET_REPO: 'acme/widgets', ISSUE_NUMBER: '22' });
+        expect(process.exitCode).toBe(1);
+        expect(err.mock.calls.flat().join(' ')).toMatch(/Refusing to apply/);
+        expect(fs.readFileSync(outputFile, 'utf8')).toContain('restored=false\n');
+      } finally {
+        spy.mockRestore();
+        err.mockRestore();
+      }
+    });
+
     it('backs up an uncommitted diff and restores it onto a fresh checkout', async () => {
       const work = newWorkDir('uncommitted-save');
       process.chdir(work);

@@ -10,30 +10,36 @@
 // flat `{ [key: string]: string }` map — no array/object-of-commands
 // variants to normalize.
 //
-// Resolved vars are written to $GITHUB_ENV so they become normal job-level
-// env vars, visible to every later step (including both `su dev -c`
-// invocations in dispatcher.yml) without per-step threading. Every failure
-// mode here (missing file, malformed JSON, unsupported shape, unsupported
-// variable, non-string value) is non-fatal by design, matching
+// Resolved vars are written as `export` lines to a root-owned file that only
+// the agent user's shells source. They deliberately never reach $GITHUB_ENV or
+// a root process: the values are target-repo-authored, and later root steps
+// hold secrets and trust env vars such as TRUSTED_DIR (issue #421). Every
+// failure mode here (missing file, malformed JSON, unsupported shape,
+// unsupported variable, non-string value) is non-fatal by design, matching
 // run-devcontainer-poststart.js: a broken devcontainer.json in some target
 // repo must not be able to take down dispatch.
 const fs = require('fs');
 const path = require('path');
-const { DEVCONTAINER_RELATIVE_PATH, parseJsonc, substituteVariables } = require('./run-devcontainer-poststart');
+const {
+  DEVCONTAINER_RELATIVE_PATH,
+  parseJsonc,
+  substituteVariables,
+  shellQuote,
+} = require('./run-devcontainer-poststart');
+const { readAgentFile } = require('./lib/agent-file.js');
 
-// Resolved vars land in $GITHUB_ENV, which every later *root* step in
-// dispatcher.yml also inherits (e.g. `working-directory: target` steps that
-// invoke `node "$GITHUB_WORKSPACE/scripts/...js"` before ever su-ing to the
-// dev user) — not just the dev-owned postStartCommand/agent steps this
-// feature was written for. containerEnv is target-repo-authored and
-// untrusted, so a name in either of these sets is never safe to pass
-// through, regardless of value: search-path/interpreter-hijack vars (a
-// target repo could ship its own `node` on `PATH=.`, or point NODE_OPTIONS/
-// LD_PRELOAD/BASH_ENV at a file it committed) and GitHub Actions'/npm's own
-// control vars (redefining GITHUB_WORKSPACE would repoint every later
-// `$GITHUB_WORKSPACE/scripts/...` invocation at the attacker's checkout).
+// Names a devcontainer.json may never set: search-path/interpreter-hijack vars
+// and GitHub Actions'/npm's own control vars. Only the agent user sees these
+// exports, so this is defense in depth for the agent session itself.
 const UNSAFE_ENV_VAR_NAMES = new Set([
   'PATH',
+  // Bash readonly names: assigning one aborts a `set -e` script.
+  'UID',
+  'EUID',
+  'PPID',
+  'SHELLOPTS',
+  'BASHOPTS',
+  'BASH_VERSINFO',
   'HOME',
   'IFS',
   'ENV',
@@ -80,6 +86,10 @@ function resolveContainerEnv(containerEnv, workspaceFolder) {
   const resolved = {};
   const skipped = [];
   for (const [key, value] of Object.entries(containerEnv)) {
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) {
+      skipped.push({ key, reason: 'invalid-name' });
+      continue;
+    }
     if (isUnsafeEnvVarName(key)) {
       skipped.push({ key, reason: 'unsafe-variable-name' });
       continue;
@@ -98,25 +108,24 @@ function resolveContainerEnv(containerEnv, workspaceFolder) {
   return { resolved, skipped };
 }
 
-// KEY<<DELIMITER / value / DELIMITER form (rather than KEY=value) for every
-// var, not just ones known to contain newlines — containerEnv values are
-// arbitrary target-repo-authored strings, so this is the safe default asked
-// for in issue #222 rather than something to special-case per value.
-function appendToGithubEnv(resolved, githubEnvPath, appendFn = fs.appendFileSync) {
-  for (const [key, value] of Object.entries(resolved)) {
-    const delimiter = `GHENV_${Math.random().toString(36).slice(2)}`;
-    appendFn(githubEnvPath, `${key}<<${delimiter}\n${value}\n${delimiter}\n`);
-  }
+// Single-quoted so values are never expanded. Names that aren't shell
+// identifiers, or are bash readonly, are rejected by resolveContainerEnv().
+function formatExports(resolved) {
+  return Object.entries(resolved)
+    .map(([key, value]) => `export ${key}=${shellQuote(value)}\n`)
+    .join('');
 }
 
-function run({ targetDir, devcontainerPath, githubEnvPath, log = console.log, warn = console.warn } = {}) {
+function run({ targetDir, devcontainerPath, envFilePath, log = console.log, warn = console.warn } = {}) {
   const filePath = devcontainerPath || path.join(targetDir, DEVCONTAINER_RELATIVE_PATH);
 
   let raw;
   try {
-    raw = fs.readFileSync(filePath, 'utf8');
+    // Repo content read as root: a committed symlink must not be followed.
+    raw = readAgentFile(filePath, { maxBytes: 1024 * 1024 });
   } catch (err) {
-    log(`No devcontainer.json found at ${filePath}; skipping containerEnv.`);
+    if (err.code === 'ENOENT') log(`No devcontainer.json found at ${filePath}; skipping containerEnv.`);
+    else warn(`::warning::${err.message}; skipping containerEnv.`);
     return { loaded: false, reason: 'missing-file' };
   }
 
@@ -147,6 +156,8 @@ function run({ targetDir, devcontainerPath, githubEnvPath, log = console.log, wa
         `::warning::containerEnv.${item.key} is a reserved/execution-control variable name and can never be ` +
           'set via devcontainer.json; skipping.'
       );
+    } else if (item.reason === 'invalid-name') {
+      warn(`::warning::containerEnv key ${JSON.stringify(item.key)} is not a valid variable name; skipping.`);
     } else if (item.reason === 'unsupported-variable') {
       warn(
         `::warning::containerEnv.${item.key} references unsupported variable(s) ${item.unsupported.join(', ')} ` +
@@ -162,21 +173,22 @@ function run({ targetDir, devcontainerPath, githubEnvPath, log = console.log, wa
     return { loaded: true, ok: skipped.length === 0, keys: [] };
   }
 
-  const envFile = githubEnvPath || process.env.GITHUB_ENV;
+  const envFile = envFilePath || (process.env.RUN_DIR && path.join(process.env.RUN_DIR, 'container-env.sh'));
   if (!envFile) {
-    warn('::warning::GITHUB_ENV is not set; cannot export containerEnv variables.');
+    warn('::warning::RUN_DIR is not set; cannot export containerEnv variables.');
     return { loaded: true, ok: false, keys: [] };
   }
 
-  appendToGithubEnv(resolved, envFile);
-  log(`Loaded containerEnv vars into GITHUB_ENV: ${keys.join(', ')}`);
+  fs.writeFileSync(envFile, formatExports(resolved));
+  fs.chmodSync(envFile, 0o644);
+  log(`Loaded containerEnv vars: ${keys.join(', ')}`);
   return { loaded: true, ok: skipped.length === 0, keys };
 }
 
 module.exports = {
   isUnsafeEnvVarName,
   resolveContainerEnv,
-  appendToGithubEnv,
+  formatExports,
   run,
 };
 

@@ -5,7 +5,10 @@
   "type": "module",
   "main": "src/index.js",
   "scripts": {
+    "bundle": "node ../scripts/bundle-agentic.js",
+    "predeploy": "npm run bundle",
     "deploy": "wrangler deploy",
+    "pretest": "npm run bundle",
     "test": "vitest run"
   },
   "devDependencies": {
@@ -14,7 +17,7 @@
     "wrangler": "^4.118.0"
   },
   "overrides": {
-    "undici": "^7.29.0",
+    "undici": "^7.29.1",
     "nanoid": "^3.3.18",
     "sharp": "^0.35.4"
   }
