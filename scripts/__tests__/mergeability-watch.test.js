@@ -7,7 +7,8 @@ const REPO = 'TheDeepestSpace/widgets';
 const HEAD = 'a'.repeat(40);
 const BASE_SHA = 'b'.repeat(40);
 const BOT = 'the-intern-bot[bot]';
-const RUNS_URL = 'https://worker.test';
+const WEBHOOK_URL = 'https://worker.test/webhook';
+const RUNS_ENDPOINT = 'https://worker.test/runs';
 const OIDC_REQUEST_URL = 'https://oidc.test/token?api-version=2.0';
 const OIDC_REQUEST_TOKEN = 'oidc-request-token';
 const OIDC_JWT = 'oidc.jwt.value';
@@ -32,7 +33,7 @@ function pr(overrides = {}) {
 // one repeats). Other routes are fixed.
 // The worker's POST /runs is faked too: `runs` is its shared per-hour count,
 // `runsLimit` the agent's cap (null = no limit), `runsStatus` forces an error.
-function fakeGitHub({ polls = [pr()], installation = { status: 200, body: { id: 99 } }, baseTip = BASE_SHA, dispatchStatus = 204, runs = { count: 0 }, runsLimit = null, runsStatus = 200, oidcStatus = 200 } = {}) {
+function fakeGitHub({ polls = [pr()], installation = { status: 200, body: { id: 99 } }, baseTip = BASE_SHA, dispatchStatus = 204, runs = { count: 0 }, runsLimit = null, runsStatus = 200, oidcStatus = 200, hook = { status: 200, body: { url: WEBHOOK_URL } } } = {}) {
   const calls = [];
   const runCalls = [];
   const oidcCalls = [];
@@ -49,7 +50,7 @@ function fakeGitHub({ polls = [pr()], installation = { status: 200, body: { id: 
       oidcCalls.push({ url: new URL(url), auth: opts.headers?.Authorization });
       return oidcStatus === 200 ? respond(200, { value: OIDC_JWT }) : respond(oidcStatus, null);
     }
-    if (url === `${RUNS_URL}/runs`) {
+    if (url === RUNS_ENDPOINT) {
       const req = JSON.parse(opts.body);
       runCalls.push({ ...req, signed: opts.headers.Authorization === `Bearer ${OIDC_JWT}` });
       if (runsStatus !== 200) return respond(runsStatus, null);
@@ -60,6 +61,7 @@ function fakeGitHub({ polls = [pr()], installation = { status: 200, body: { id: 
     }
     const rel = url.slice(API.length);
     calls.push({ method, rel, body: opts.body ? JSON.parse(opts.body) : undefined, auth: opts.headers?.Authorization });
+    if (method === 'GET' && rel === '/app/hook/config') return respond(hook.status, hook.body);
     if (method === 'GET' && rel === `/repos/${REPO}/installation`) return respond(installation.status, installation.body);
     if (method === 'GET' && rel === `/repos/${REPO}/pulls/7`) {
       const next = polls[Math.min(pollIndex++, polls.length - 1)];
@@ -84,7 +86,6 @@ function env(overrides = {}) {
     WATCH_HEAD_SHA: HEAD,
     WATCH_BASE_REF: 'main',
     WATCH_BASE_SHA: BASE_SHA,
-    RUNS_URL,
     ACTIONS_ID_TOKEN_REQUEST_URL: OIDC_REQUEST_URL,
     ACTIONS_ID_TOKEN_REQUEST_TOKEN: OIDC_REQUEST_TOKEN,
     ...overrides,
@@ -394,7 +395,9 @@ describe('shared dedupe and hourly cap', () => {
       [{ oidcStatus: 500 }, {}],
       [{}, { ACTIONS_ID_TOKEN_REQUEST_URL: '' }],
       [{}, { ACTIONS_ID_TOKEN_REQUEST_TOKEN: '' }],
-      [{}, { RUNS_URL: '' }],
+      [{ hook: { status: 403, body: null } }, {}],
+      [{ hook: { status: 200, body: {} } }, {}],
+      [{ hook: { status: 200, body: { url: 'http://worker.test/' } } }, {}],
     ]) {
       const gh = dirty(opts);
       const { d, mem } = deps(gh);

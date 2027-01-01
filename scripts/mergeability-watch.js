@@ -156,16 +156,30 @@ async function oidcToken(env, fetchImpl) {
   return value;
 }
 
+// The worker's POST /runs lives on the host of the App's webhook URL (the
+// webhook points straight at the worker), so nothing extra is configured.
+// `appJwt` must be fresh: a watch can outlast an App JWT's 10 minutes.
+async function runsEndpoint(appJwt, fetchImpl) {
+  const res = await ghGet(appJwt, '/app/hook/config', fetchImpl);
+  if (!res.body) throw new Error(`App webhook config read failed (${res.status})`);
+  let url;
+  try {
+    url = new URL('/runs', res.body.url);
+  } catch {
+    throw new Error('App webhook URL missing or invalid');
+  }
+  if (url.protocol !== 'https:') throw new Error('App webhook URL is not https');
+  return url.toString();
+}
+
 // Call to the worker's POST /runs (worker/src/index.js handleRunReservation),
-// authenticated with an Actions OIDC token. RUNS_URL is the worker's base
-// URL. Throws on missing config, no token, or a non-2xx answer. Error text
-// never includes the body (it names the repo) or the token.
-async function reserveRun({ env, op, raw, fetchImpl, now }) {
-  const base = String(env.RUNS_URL || '').trim().replace(/\/+$/, '');
-  if (!base) throw new Error('RUNS_URL not configured');
+// authenticated with an Actions OIDC token. Throws when there is no token or
+// on a non-2xx answer. Error text never includes the body (it names the repo)
+// or the token.
+async function reserveRun({ env, url, op, raw, fetchImpl, now }) {
   const jwt = await oidcToken(env, fetchImpl);
   const body = JSON.stringify({ op, ts: now(), event_type: 'merge_conflict', raw });
-  const res = await fetchImpl(`${base}/runs`, {
+  const res = await fetchImpl(url, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${jwt}`, 'User-Agent': 'the-intern-bot-mergeability-watch' },
     body,
@@ -294,9 +308,11 @@ async function watch(env = process.env, deps = {}) {
 
     // agentic.yaml max_runs_per_hour: one counter shared with the worker's own
     // dispatches (worker POST /runs, KV). Fails closed: no answer, no send.
+    let url;
     let slot;
     try {
-      slot = await reserveRun({ env, op: 'reserve', raw, fetchImpl, now });
+      url = await runsEndpoint(mintAppJwtFn(env.APP_ID, getPrivateKey(env)), fetchImpl);
+      slot = await reserveRun({ env, url, op: 'reserve', raw, fetchImpl, now });
     } catch (err) {
       await releaseDedupe();
       return done('rate_limit_unavailable', { reason: `${String(err.message).split('\n')[0]}; left to the nightly crawl`, polls });
@@ -310,7 +326,7 @@ async function watch(env = process.env, deps = {}) {
     } catch (err) {
       // Release both reservations so the nightly crawl can still cover the PR.
       await releaseDedupe();
-      await reserveRun({ env, op: 'release', raw, fetchImpl, now }).catch(() => {});
+      await reserveRun({ env, url, op: 'release', raw, fetchImpl, now }).catch(() => {});
       throw err;
     }
     return done('dispatched', { reason: `merge_conflict for agent ${routed.agent}`, polls, raw });
