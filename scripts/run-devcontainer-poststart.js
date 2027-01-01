@@ -186,7 +186,11 @@ function agentUser(env = process.env) {
 // chown'd to that user by the isolation-setup step that now runs ahead of
 // both this script and "Run agent".
 function runAsDev(spec, { cwd, execFn = execFileSync, user = agentUser() } = {}) {
-  const command = commandToShellString(spec);
+  let command = commandToShellString(spec);
+  // containerEnv exports (issue #222) are sourced inside the agent user's shell,
+  // never placed in the environment of the root `su` process.
+  const envFile = process.env.CONTAINER_ENV_FILE;
+  if (envFile && fs.existsSync(envFile)) command = `. ${shellQuote(envFile)}\n${command}`;
   return execFn('su', [user, '-c', command], {
     cwd,
     stdio: 'inherit',

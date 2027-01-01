@@ -530,6 +530,18 @@ jobs:
           # (issue #124) — the-intern-data is the sole workspace-backup store.
           DATA_REPO_TOKEN: ${{ secrets.DATA_REPO_TOKEN }}
 
+      # Turns the target repo's devcontainer.json containerEnv (issue #222) into
+      # a root-owned export file that only the agent user's shells source
+      # (postStartCommand and "Run agent"). Deliberately not $GITHUB_ENV: these
+      # are untrusted values, and later root steps hold secrets and trust env
+      # vars such as TRUSTED_DIR and AGENT_USER (issue #421). Non-fatal.
+      - name: Load devcontainer containerEnv
+        if: needs.detect-image.outputs.target_repo != ''
+        working-directory: target
+        run: |
+          exec >> "$LOG_FILE" 2>&1
+          TARGET_DIR="$(pwd)" node "$TRUSTED_DIR/scripts/run-devcontainer-containerenv.js"
+
       # Runs the target repo's `.devcontainer/devcontainer.json` postStartCommand
       # (npm install, browser binary downloads, etc. — issue #207), the same thing
       # an interactive devcontainer would run after creating the container. Confirmed
@@ -550,7 +562,8 @@ jobs:
         continue-on-error: true
         run: |
           exec >> "$LOG_FILE" 2>&1
-          TARGET_DIR="$(pwd)" node "$TRUSTED_DIR/scripts/run-devcontainer-poststart.js"
+          TARGET_DIR="$(pwd)" CONTAINER_ENV_FILE="$RUN_DIR/container-env.sh" \
+            node "$TRUSTED_DIR/scripts/run-devcontainer-poststart.js"
 
       # Personal-account Codex login (~/.codex/auth.json) is the only supported auth
       # path for backend=codex — no API-key fallback. Restores the last-known-good
@@ -754,6 +767,7 @@ jobs:
             const codexModelFlags = `${codexModelFlag || "-c model=\\\"gpt-5.6-sol\\\""} -c model_reasoning_effort=\\\"xhigh\\\"`;
 
             const runDir = process.env.RUN_DIR || "/opt/the-intern/run";
+            const targetDir = JSON.stringify(process.env.TARGET_DIR);
             const agentHome = process.env.AGENT_HOME || "/home/agent";
             const runLines = backend === "codex"
               ? [
@@ -776,10 +790,14 @@ jobs:
             const script = [
               "#!/bin/bash",
               "set -e",
+              // devcontainer containerEnv (issue #222); sourced first so the
+              // exports below take precedence.
+              `if [ -f ${runDir}/container-env.sh ]; then . ${runDir}/container-env.sh; fi`,
               `export HOME=\"${agentHome}\"`,
               "export AGENT_ACTIONS_FILE=\"" + (process.env.AGENT_ACTIONS_FILE || "/tmp/agent-actions.jsonl") + "\"",
-              "cd \"$TARGET_DIR\"",
-              "git config --global --add safe.directory \"$TARGET_DIR\"",
+              // Literal path: containerEnv may set its own TARGET_DIR.
+              `cd ${targetDir}`,
+              `git config --global --add safe.directory ${targetDir}`,
               "git config user.name \"the-intern-bot[bot]\"",
               "git config user.email \"308992161+the-intern-bot[bot]@users.noreply.github.com\"",
               "mkdir -p \"$HOME/.claude\"",
