@@ -148,7 +148,7 @@ agents:
         on: [pr, review_thread]
         head_branch: 'specage/*'
         max_attempts: 5
-        params: { backend: string, model: string, effort: string }
+        params: { backend: string, model: string, effort: string, fly: string }
     access:
       repos:
         - { name: $trigger.comment.repo, scope: read/write }

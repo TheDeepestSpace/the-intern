@@ -48,6 +48,12 @@ can also run test apps and machines for their PR. They never get a Fly token.
   `max_machines_per_pr`, `max_cpus`, `max_memory_mb`. There is no write path
   for machine `mounts` (volumes), `files`, `processes` (secret references),
   GPUs, secrets, or apps outside the prefix.
+- **Network isolation.** `app-create` puts each PR's apps on their own private
+  network (`intern-<prefix>-pr-<N>`), so test code can't reach the org's
+  default network (production, shared databases). `machine-create` refuses apps
+  on the default network, including PR apps made by other tooling.
+- **Concurrent creates.** The per-PR caps are checked under a lock per org and
+  PR (`FlyLock` Durable Object); an overlapping create gets `409`, retry it.
 - **Asking for more.** A read-only agent that needs a write comments on its
   PR/issue (op, app, why) and stops. The owner re-dispatches with
   `fly=write`. The prompt tells the agent this.

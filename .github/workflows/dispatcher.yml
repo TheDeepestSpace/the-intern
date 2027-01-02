@@ -668,6 +668,29 @@ jobs:
           exec >> "$LOG_FILE" 2>&1
           export TARGET_DIR="$(pwd)"
 
+          # Fly broker (issue #433): when the worker enabled Fly for this run,
+          # install the intern-fly helper and keep a fresh agent-audience OIDC
+          # token in root-owned $RUN_DIR/fly (agent-readable, not writable).
+          # The refresher runs as root from $TRUSTED_DIR; the agent never gets
+          # ACTIONS_ID_TOKEN_REQUEST_* (stripped from the su env below). Set up
+          # before prompt assembly so a failure is not advertised in the prompt.
+          FLY_REFRESHER_PID=""
+          if [ -f ../fly_status.json ] && node -e 'process.exit(JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).enabled ? 0 : 1)' ../fly_status.json 2>/dev/null; then
+            mkdir -p "$RUN_DIR/fly" && chmod 0755 "$RUN_DIR/fly"
+            install -m 0644 ../fly_status.json "$RUN_DIR/fly/status.json"
+            if node "$TRUSTED_DIR/scripts/intern-fly.js" --install "$RUN_DIR/fly" "$FLY_BROKER_URL" "$RUN_DIR/fly/token" "$RUN_DIR/fly/status.json" >/dev/null \
+              && TOKEN_FILE="$RUN_DIR/fly/token" node "$TRUSTED_DIR/scripts/fly-broker.js" once; then
+              TOKEN_FILE="$RUN_DIR/fly/token" node "$TRUSTED_DIR/scripts/fly-broker.js" refresh &
+              FLY_REFRESHER_PID=$!
+              # Replaced below once the gh token refresher is running too.
+              trap 'kill "$FLY_REFRESHER_PID" 2>/dev/null || true' EXIT
+            else
+              echo "::warning::Fly broker helper setup failed; the agent runs without intern-fly"
+              rm -rf "$RUN_DIR/fly"
+              echo '{"enabled":false,"reason":"intern-fly helper setup failed"}' > ../fly_status.json
+            fi
+          fi
+
           # Prompt = the agent's prompt (inline from agentic.yaml, or the
           # fetched prompt_file + snippets) followed by the runtime-assembled
           # parts (access list, workspace-restore note, inline-review-thread
@@ -883,24 +906,6 @@ jobs:
           # non-zero exit (e.g. the agent CLI failing) would skip straight
           # past the kill/wait further down and leak the refresher process.
 
-          # Fly broker (issue #433): when the worker enabled Fly for this run,
-          # install the intern-fly helper and keep a fresh agent-audience OIDC
-          # token in root-owned $RUN_DIR/fly (agent-readable, not writable).
-          # The refresher runs as root from $TRUSTED_DIR; the agent never gets
-          # ACTIONS_ID_TOKEN_REQUEST_* (stripped from the su env below).
-          FLY_REFRESHER_PID=""
-          if [ -f ../fly_status.json ] && node -e 'process.exit(JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).enabled ? 0 : 1)' ../fly_status.json 2>/dev/null; then
-            mkdir -p "$RUN_DIR/fly" && chmod 0755 "$RUN_DIR/fly"
-            install -m 0644 ../fly_status.json "$RUN_DIR/fly/status.json"
-            if node "$TRUSTED_DIR/scripts/intern-fly.js" --install "$RUN_DIR/fly" "$FLY_BROKER_URL" "$RUN_DIR/fly/token" "$RUN_DIR/fly/status.json" >/dev/null \
-              && TOKEN_FILE="$RUN_DIR/fly/token" node "$TRUSTED_DIR/scripts/fly-broker.js" once; then
-              TOKEN_FILE="$RUN_DIR/fly/token" node "$TRUSTED_DIR/scripts/fly-broker.js" refresh &
-              FLY_REFRESHER_PID=$!
-            else
-              echo "::warning::Fly broker helper setup failed; the agent runs without intern-fly"
-              rm -rf "$RUN_DIR/fly"
-            fi
-          fi
           trap '[ -n "$REFRESHER_PID" ] && { kill "$REFRESHER_PID" 2>/dev/null || true; wait "$REFRESHER_PID" 2>/dev/null || true; }; [ -n "$FLY_REFRESHER_PID" ] && { kill "$FLY_REFRESHER_PID" 2>/dev/null || true; wait "$FLY_REFRESHER_PID" 2>/dev/null || true; }' EXIT
 
           # gh shim: every comment/review body the agent posts via gh gets the

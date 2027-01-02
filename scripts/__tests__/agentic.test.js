@@ -396,6 +396,9 @@ describe('cutover behaviours (issue #273)', () => {
     expect(eventFromWebhook(spec, 'pull_request_review_comment', {
       repository: { full_name: 'A/b' }, comment: { id: 9, user: { login: 'a' }, body: 'x' }, pull_request: { number: 2, user: { login: 'z' } },
     })).toMatchObject({ on: 'review_thread', comment_id: 9, issue_number: 2, implicit: false });
+    expect(eventFromWebhook(spec, 'issue_comment', {
+      repository: { full_name: 'TheDeepestSpace/tbgwaf' }, issue: { number: 2 }, comment: { id: 8, body: 'x', user: { login: 'a' } },
+    })).toMatchObject({ comment_id: 8 });
     expect(eventFromWebhook(spec, 'push', {
       ref: 'refs/heads/specages/p/spec', after: 'abc', sender: { login: 's' }, repository: { full_name: 'A/d' },
       head_commit: { message: 'm' }, commits: [{ added: ['x'], modified: ['y'] }, { removed: ['x'] }],

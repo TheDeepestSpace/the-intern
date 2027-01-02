@@ -1620,6 +1620,7 @@ function eventFromWebhook(spec, eventType, payload, { head_ref } = {}) {
     body = payload.comment?.body;
     issue_number = payload.issue?.number;
     thread_author = payload.issue?.user?.login;
+    comment_id = payload.comment?.id;
   } else if (eventType === 'pull_request_review') {
     on = 'pr';
     author = payload.review?.user?.login;

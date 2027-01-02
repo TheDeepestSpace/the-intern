@@ -257,7 +257,7 @@ export function redact(value, secrets = []) {
     let out = s;
     for (const e of exact) out = out.split(e).join('[redacted]');
     for (const re of SECRET_VALUE_RES) out = out.replace(re, '[redacted]');
-    return out.replace(/(:\/\/)[^\s:/@]+:[^\s@/]+@/g, '$1[redacted]@');
+    return out.replace(/(:\/\/)[^\s:/@]*:[^\s@/]+@/g, '$1[redacted]@');
   };
   const walk = (v, key) => {
     if (typeof v === 'string') return key && SECRET_KEY_RE.test(key) ? '[redacted]' : str(v);
@@ -321,6 +321,46 @@ function exitEvents(m) {
       oom_killed: e.request?.exit_event?.oom_killed ?? null,
       requested_stop: e.request?.exit_event?.requested_stop ?? null,
     }));
+}
+
+// ---------------------------------------------------------------- per-PR lock
+
+const LOCK_LEASE_MS = 5 * 60 * 1000; // frees a lock whose holder died
+
+// Durable Object (one per org + PR) holding a lease: KV has no atomic
+// check-and-set, so it cannot guard the count-then-create of the per-PR caps.
+export class FlyLock {
+  constructor(state) {
+    this.storage = state.storage;
+  }
+
+  async fetch(request) {
+    const { release } = await request.json();
+    const held = await this.storage.get('lease');
+    if (release) {
+      if (held?.id === release) await this.storage.delete('lease');
+      return Response.json({});
+    }
+    if (held && held.until > Date.now()) return Response.json({ lease: null });
+    const lease = crypto.randomUUID();
+    await this.storage.put('lease', { id: lease, until: Date.now() + LOCK_LEASE_MS });
+    return Response.json({ lease });
+  }
+}
+
+async function withPrLock(ctx, fn) {
+  const ns = ctx.env.FLY_LOCK;
+  if (!ns) throw new FlyError(500, 'misconfigured: worker has no FLY_LOCK binding');
+  const stub = ns.get(ns.idFromName(`${ctx.rec.org}/${prPattern(ctx.rec).base}`));
+  const call = async (body) => (await stub.fetch('https://fly-lock/', { method: 'POST', body: JSON.stringify(body) })).json();
+  const { lease } = await call({});
+  if (!lease) throw new FlyError(409, 'another create is in progress for this PR; retry shortly');
+  try {
+    return await fn();
+  } finally {
+    // A failed release only delays the next create until the lease expires.
+    await call({ release: lease }).catch(() => {});
+  }
 }
 
 // ---------------------------------------------------------------- ops
@@ -438,12 +478,17 @@ const OPS = {
   async 'app-create'(ctx, { app }) {
     assertWritable(ctx.rec, appArg(app));
     const p = prPattern(ctx.rec);
-    const existing = (await listOrgApps(ctx)).filter((a) => p.test(a.name));
-    if (existing.length >= ctx.rec.limits.max_apps_per_pr) {
-      throw new FlyError(403, `cap reached: at most ${ctx.rec.limits.max_apps_per_pr} apps per PR (${existing.map((a) => a.name).join(', ')})`);
-    }
-    await flyCall(ctx.token, machinesUrl('/apps'), { method: 'POST', body: { app_name: app, org_slug: ctx.rec.org } });
-    return { created: app, org: ctx.rec.org };
+    return withPrLock(ctx, async () => {
+      const existing = (await listOrgApps(ctx)).filter((a) => p.test(a.name));
+      if (existing.length >= ctx.rec.limits.max_apps_per_pr) {
+        throw new FlyError(403, `cap reached: at most ${ctx.rec.limits.max_apps_per_pr} apps per PR (${existing.map((a) => a.name).join(', ')})`);
+      }
+      // A private network per PR: code in a test app must not reach the apps
+      // (production included) on the org's default network.
+      const network = `intern-${p.base}`;
+      await flyCall(ctx.token, machinesUrl('/apps'), { method: 'POST', body: { name: app, org_slug: ctx.rec.org, network } });
+      return { created: app, org: ctx.rec.org, network };
+    });
   },
   async 'app-destroy'(ctx, { app }) {
     assertWritable(ctx.rec, appArg(app));
@@ -464,19 +509,25 @@ const OPS = {
     checkGuest(ctx.rec, config.guest);
     if (region !== undefined) need(typeof region === 'string' && REGION_RE.test(region), 'region: a 3-letter Fly region');
     if (name !== undefined) need(typeof name === 'string' && APP_RE.test(name), 'name: lowercase letters, digits or -');
-    await getAppInOrg(ctx, app);
+    const { network } = await getAppInOrg(ctx, app);
+    // Apps made by other tooling may sit on the default network (see app-create).
+    if (!network || network === 'default') {
+      throw new FlyError(403, `app ${app} is on the org's default network; machine-create needs an app on its own network (see app-create)`);
+    }
     const p = prPattern(ctx.rec);
-    let total = 0;
-    for (const a of (await listOrgApps(ctx)).filter((x) => p.test(x.name))) {
-      total += (await listMachines(ctx, a.name)).filter((m) => m.state !== 'destroyed').length;
-    }
-    if (total >= ctx.rec.limits.max_machines_per_pr) {
-      throw new FlyError(403, `cap reached: at most ${ctx.rec.limits.max_machines_per_pr} machines per PR`);
-    }
-    const m = await flyCall(ctx.token, machinesUrl(`/apps/${app}/machines`), {
-      method: 'POST', body: { config, ...(region ? { region } : {}), ...(name ? { name } : {}) },
+    return withPrLock(ctx, async () => {
+      let total = 0;
+      for (const a of (await listOrgApps(ctx)).filter((x) => p.test(x.name))) {
+        total += (await listMachines(ctx, a.name)).filter((m) => m.state !== 'destroyed').length;
+      }
+      if (total >= ctx.rec.limits.max_machines_per_pr) {
+        throw new FlyError(403, `cap reached: at most ${ctx.rec.limits.max_machines_per_pr} machines per PR`);
+      }
+      const m = await flyCall(ctx.token, machinesUrl(`/apps/${app}/machines`), {
+        method: 'POST', body: { config, ...(region ? { region } : {}), ...(name ? { name } : {}) },
+      });
+      return summarizeMachine(m || {});
     });
-    return summarizeMachine(m || {});
   },
   async 'machine-start'(ctx, a) {
     return await machineAction(ctx, a, 'start');
@@ -520,7 +571,21 @@ async function machineAction(ctx, { app, machine }, action) {
 
 // ---------------------------------------------------------------- rate limit + audit
 
-async function rateLimit(env, key, limits, now) {
+// KV takes one write per second per key and rejects the rest.
+const KV_RETRY_MS = [1100, 2200];
+
+async function putWithRetry(kv, key, value, opts, sleep) {
+  for (let i = 0; ; i++) {
+    try {
+      return await kv.put(key, value, opts);
+    } catch (err) {
+      if (i >= KV_RETRY_MS.length) throw err;
+      await sleep(KV_RETRY_MS[i]);
+    }
+  }
+}
+
+async function rateLimit(env, key, limits, now, sleep = (ms) => new Promise((r) => setTimeout(r, ms))) {
   const kv = env.CI_FAILURE_DEDUP;
   if (!kv) return null; // fail closed is handled by the caller
   const minuteKey = `fly-rl:${key}:${Math.floor(now / 60000)}`;
@@ -530,8 +595,8 @@ async function rateLimit(env, key, limits, now) {
   const total = Number(t) || 0;
   if (minute >= limits.requests_per_minute) return `rate limit: ${limits.requests_per_minute} requests/minute per run`;
   if (total >= limits.requests_per_run) return `rate limit: ${limits.requests_per_run} requests per run`;
-  await kv.put(minuteKey, String(minute + 1), { expirationTtl: 120 });
-  await kv.put(totalKey, String(total + 1), { expirationTtl: RUN_TTL_S });
+  await putWithRetry(kv, minuteKey, String(minute + 1), { expirationTtl: 120 }, sleep);
+  await putWithRetry(kv, totalKey, String(total + 1), { expirationTtl: RUN_TTL_S }, sleep);
   return '';
 }
 
@@ -626,7 +691,13 @@ export async function handleFlyRequest(request, env, deps) {
     log(400, 'unknown op');
     return json({ error: `unknown op '${op}'; ops: ${[...READ_OPS, ...WRITE_OPS].join(', ')}` }, 400);
   }
-  const limited = await rateLimit(env, key, rec.limits, deps.now());
+  let limited;
+  try {
+    limited = await rateLimit(env, key, rec.limits, deps.now(), deps.sleep);
+  } catch {
+    // Refuse rather than run an op that was not counted.
+    limited = 'rate limit: could not record this request; retry in a few seconds';
+  }
   if (limited) {
     log(429, limited);
     return json({ error: limited }, 429);

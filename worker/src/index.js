@@ -19,7 +19,7 @@ import {
   flyOrgForRepo,
   flyRepoRegistered,
 } from './agentic.generated.js';
-import { handleFlyRegister, handleFlyRequest } from './fly.js';
+import { handleFlyRegister, handleFlyRequest, FlyLock } from './fly.js';
 
 // agentic.yaml, re-validated once per isolate (fail closed: an invalid spec
 // means every routed request answers 500 and nothing is dispatched).
@@ -91,6 +91,8 @@ async function countRun(env, limitState) {
   if (!limitState.key) return;
   await env.CI_FAILURE_DEDUP.put(limitState.key, String((limitState.count || 0) + 1), { expirationTtl: 2 * 3600 });
 }
+
+export { FlyLock };
 
 export default {
   async fetch(request, env) {

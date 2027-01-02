@@ -2,7 +2,7 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vite
 import worker from '../src/index.js';
 import { SPEC } from '../src/agentic.generated.js';
 import { resetActionsOidcCache } from '../src/actions-oidc.js';
-import { parseFlyConfig, redact } from '../src/fly.js';
+import { FlyLock, parseFlyConfig, redact } from '../src/fly.js';
 import { baseGithubEnv } from './fixtures.js';
 
 const REPO = 'TheDeepestSpace/tbgwaf';
@@ -51,8 +51,27 @@ function specWithFly(limits = {}) {
   return spec;
 }
 
+// Durable Object namespace stand-in running the real FlyLock, one per name.
+function fakeLockNamespace() {
+  const objects = new Map();
+  return {
+    idFromName: (name) => name,
+    get(name) {
+      if (!objects.has(name)) {
+        const store = new Map();
+        objects.set(name, new FlyLock({ storage: {
+          get: async (k) => store.get(k),
+          put: async (k, v) => { store.set(k, v); },
+          delete: async (k) => store.delete(k),
+        } }));
+      }
+      return { fetch: (url, init) => objects.get(name).fetch(new Request(url, init)) };
+    },
+  };
+}
+
 function env(over = {}, limits = {}) {
-  return baseGithubEnv({ AGENTIC_SPEC: JSON.stringify(specWithFly(limits)), FLY_TOKEN_TEST_ORG: FLY_TOKEN, ...over });
+  return baseGithubEnv({ AGENTIC_SPEC: JSON.stringify(specWithFly(limits)), FLY_TOKEN_TEST_ORG: FLY_TOKEN, FLY_LOCK: fakeLockNamespace(), ...over });
 }
 
 // Mutable fake GitHub + Fly state.
@@ -78,7 +97,7 @@ function reset() {
     },
   };
   fly = {
-    apps: [{ name: 'tbgwaf', machine_count: 1 }, { name: 'tbgwaf-pr-7', machine_count: 1 }],
+    apps: [{ name: 'tbgwaf', machine_count: 1 }, { name: 'tbgwaf-pr-7', network: 'intern-tbgwaf-pr-7', machine_count: 1 }],
     appOrg: { other: 'someone-else' },
     machines: { 'tbgwaf-pr-7': [{ id: 'abcdef0123456789', state: 'started', config: { image: 'x', env: { API_TOKEN: 'shh', PLAIN: 'ok' } } }] },
   };
@@ -102,7 +121,11 @@ function mockFetch() {
     if (m) return gh.prs.has(Number(m[1])) ? j({ number: Number(m[1]) }) : j({ message: 'Not Found' }, 404);
     m = /\/issues\/comments\/(\d+)$/.exec(url);
     if (m) return gh.comments[m[1]] ? j(gh.comments[m[1]]) : j({}, 404);
-    if (url.startsWith('https://api.machines.dev/v1/apps?org_slug=')) return j({ apps: fly.apps });
+    if (url.startsWith('https://api.machines.dev/v1/apps?org_slug=')) {
+      const apps = [...fly.apps];
+      if (fly.listDelayMs) await new Promise((r) => setTimeout(r, fly.listDelayMs));
+      return j({ apps });
+    }
     m = /^https:\/\/api\.machines\.dev\/v1\/apps\/([a-z0-9-]+)\/machines(?:\/([0-9a-f]+))?(?:\/(\w+))?/.exec(url);
     if (m) {
       if (method === 'GET' && !m[2]) return j(fly.machines[m[1]] || []);
@@ -118,10 +141,12 @@ function mockFetch() {
     if (m) {
       if (method === 'DELETE') return new Response('', { status: 202 });
       if (!fly.apps.some((a) => a.name === m[1]) && !fly.appOrg[m[1]]) return j({ error: 'not found' }, 404);
-      return j({ name: m[1], organization: { slug: fly.appOrg[m[1]] || ORG } });
+      const network = fly.apps.find((a) => a.name === m[1])?.network || 'default';
+      return j({ name: m[1], network, organization: { slug: fly.appOrg[m[1]] || ORG } });
     }
     if (url === 'https://api.machines.dev/v1/apps' && method === 'POST') {
-      fly.apps.push({ name: JSON.parse(init.body).app_name, machine_count: 0 });
+      const { name, network } = JSON.parse(init.body);
+      fly.apps.push({ name, network, machine_count: 0 });
       return j({}, 201);
     }
     if (url.startsWith('https://api.fly.io/api/v1/apps/tbgwaf/logs')) {
@@ -331,6 +356,28 @@ describe('ops', () => {
     const over = await op(e, 'machine-create', { app: 'tbgwaf-pr-7', config: { image: 'nginx' } });
     expect(over.status).toBe(403);
   });
+  it('creates PR apps on a per-PR network and refuses machines on the default one', async () => {
+    const e = env({}, { max_apps_per_pr: 3 });
+    await register(e);
+    expect((await op(e, 'app-create', { app: 'tbgwaf-pr-7-db' })).status).toBe(200);
+    expect(fly.apps.at(-1)).toMatchObject({ name: 'tbgwaf-pr-7-db', network: 'intern-tbgwaf-pr-7' });
+    fly.apps.push({ name: 'tbgwaf-pr-7-web', machine_count: 0 });
+    const r = await op(e, 'machine-create', { app: 'tbgwaf-pr-7-web', config: { image: 'nginx' } });
+    expect(r.status).toBe(403);
+    expect(r.data.error).toMatch(/default network/);
+  });
+  it.each([
+    ['machine-create', { app: 'tbgwaf-pr-7', config: { image: 'nginx' } }, { app: 'tbgwaf-pr-7', config: { image: 'nginx' } }],
+    ['app-create', { app: 'tbgwaf-pr-7-db' }, { app: 'tbgwaf-pr-7-web' }],
+  ])('lets only one of two overlapping %s calls take the last slot', async (name, first, second) => {
+    const e = env({}, { max_apps_per_pr: 2, max_machines_per_pr: 2 });
+    await register(e);
+    fly.listDelayMs = 100; // make the two calls overlap
+    const results = await Promise.all([op(e, name, first), op(e, name, second)]);
+    expect(results.map((r) => r.status).sort()).toEqual([200, 409]);
+    // The lock is released, and the cap now holds.
+    expect((await op(e, name, second)).status).toBe(403);
+  });
   it('has no write path for volumes, files or oversized guests', async () => {
     const e = env();
     await register(e);
@@ -345,6 +392,36 @@ describe('ops', () => {
     expect((await op(e, 'info')).status).toBe(200);
     expect((await op(e, 'info')).status).toBe(429);
   });
+  it.each([
+    ['retries a transient KV write rejection', 1, 200],
+    ['refuses, with an audit line, when KV keeps rejecting writes', Infinity, 429],
+  ])('%s', async (_n, failures, status) => {
+    const e = env();
+    await register(e, { comment_id: '' });
+    // Like Workers KV: a second write to a key within a second is rejected.
+    const kv = e.CI_FAILURE_DEDUP;
+    const written = new Map();
+    let rejected = 0;
+    e.CI_FAILURE_DEDUP = {
+      get: (k) => kv.get(k),
+      put: async (k, v, o) => {
+        const tooSoon = Date.now() - (written.get(k) ?? -Infinity) < 1000;
+        // Infinity: once written, the key stays rejected however long we wait.
+        if (rejected < failures && (tooSoon || (failures === Infinity && written.has(k)))) {
+          rejected++;
+          throw new Error('KV PUT failed: 429 Too Many Requests');
+        }
+        written.set(k, Date.now());
+        return kv.put(k, v, o);
+      },
+    };
+    expect((await op(e, 'info')).status).toBe(200);
+    const r = await op(e, 'info');
+    expect(r.status).toBe(status);
+    expect(rejected).toBeGreaterThan(0);
+    const last = logSpy.mock.calls.map((c) => String(c[0])).filter((l) => l.startsWith('fly-audit ')).at(-1);
+    expect(JSON.parse(last.slice('fly-audit '.length))).toMatchObject({ op: 'info', status });
+  }, 15000);
   it('audits every request', async () => {
     const e = env();
     await register(e, { comment_id: '' });
@@ -365,7 +442,7 @@ describe('helpers', () => {
     expect(parseFlyConfig('version: 1\nfoo: 1\nfly:\n  org: a\n').reason).toMatch(/unknown top-level/);
   });
   it('redacts exact tokens, their parts and credential-looking values', () => {
-    const out = redact({ a: `x ${FLY_TOKEN} y`, DATABASE_URL: 'postgres://u:p@h/db', url: 'https://u:pw@host/x', b: 'fm2_secondpartvalue456' }, [FLY_TOKEN]);
-    expect(JSON.stringify(out)).not.toMatch(/fm2_|u:p@|pw@/);
+    const out = redact({ a: `x ${FLY_TOKEN} y`, DATABASE_URL: 'postgres://u:p@h/db', url: 'https://u:pw@host/x', REDIS_URL: 'redis://:dummy-pass@host:6379', b: 'fm2_secondpartvalue456' }, [FLY_TOKEN]);
+    expect(JSON.stringify(out)).not.toMatch(/fm2_|u:p@|pw@|dummy-pass/);
   });
 });

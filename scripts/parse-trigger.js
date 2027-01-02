@@ -39,6 +39,7 @@ function parseTrigger(env = process.env) {
       targetRepo = payload.repository?.full_name || '';
       issueNumber = String(payload.issue.number || '');
       commentBody = payload.comment.body || '';
+      commentId = String(payload.comment.id || '');
       author = payload.comment.user?.login || '';
       threadAuthor = payload.issue.user?.login || '';
       on = payload.issue.pull_request ? 'pr' : 'issue';

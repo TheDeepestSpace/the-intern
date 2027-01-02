@@ -17,6 +17,15 @@ AGENT_INFRA_REPO = "the-intern"
 
 # no-op change to trigger deploy-worker.yml after Node 22 fix (#27)
 
+# Serializes the Fly broker's per-PR cap checks (src/fly.js).
+[[durable_objects.bindings]]
+name = "FLY_LOCK"
+class_name = "FlyLock"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["FlyLock"]
+
 [[kv_namespaces]]
 binding = "CI_FAILURE_DEDUP"
 id = "fcf245f1528e47f7a38215cc678977ba"
