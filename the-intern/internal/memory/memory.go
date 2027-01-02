@@ -6,10 +6,15 @@ package memory
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
+	"io"
+	"io/fs"
 	"os"
 	"os/exec"
+	"os/user"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/TheDeepestSpace/the-intern/the-intern/internal/runconfig"
@@ -58,6 +63,41 @@ func (none) Persist(string) error     { return nil }
 type convo struct {
 	spec    runconfig.MemorySpec
 	adopted bool
+	// owner is set when a root supervisor persists a workspace that belongs
+	// to an unprivileged worker: the checkout is hardened before root git
+	// touches it and handed back to the worker after every Persist.
+	owner *owner
+}
+
+type owner struct{ uid, gid int }
+
+// OpenForWorker is Open for a supervisor whose memory workspace is written by
+// workerUser. When the supervisor is root and the worker is someone else,
+// Persist stops trusting the worker-writable .git/config and restores the
+// worker's ownership of the whole workspace after every attempt, so a
+// checkpoint (successful or not) never leaves root-owned files behind.
+func OpenForWorker(spec runconfig.MemorySpec, workerUser string) (Memory, error) {
+	m, err := Open(spec)
+	if err != nil || workerUser == "" || os.Getuid() != 0 {
+		return m, err
+	}
+	c, ok := m.(*convo)
+	if !ok {
+		return m, nil
+	}
+	u, err := user.Lookup(workerUser)
+	if err != nil {
+		return nil, fmt.Errorf("worker user %q: %w", workerUser, err)
+	}
+	uid, err1 := strconv.Atoi(u.Uid)
+	gid, err2 := strconv.Atoi(u.Gid)
+	if err1 != nil || err2 != nil {
+		return nil, fmt.Errorf("worker user %q: bad uid/gid", workerUser)
+	}
+	if uid != 0 {
+		c.owner = &owner{uid: uid, gid: gid}
+	}
+	return c, nil
 }
 
 func openConvo(spec runconfig.MemorySpec) (Memory, error) {
@@ -122,9 +162,28 @@ func truncateForPrompt(buf []byte) string {
 
 // Persist commits the memory file and pushes with the same
 // fetch-rebase-and-retry loop as the workflow's push step (5 attempts). The
-// workspace directory is left in place regardless of outcome.
-func (c *convo) Persist(commitMsg string) error {
+// memory file merges with git's union driver, so a concurrent writer's lines
+// and ours are both kept instead of conflicting. A failed sync never leaves a
+// rebase in progress: it is aborted and the local commit retried next time.
+// The workspace directory is left in place regardless of outcome.
+func (c *convo) Persist(commitMsg string) (err error) {
 	dir := c.spec.Dir
+	if c.owner != nil {
+		defer func() {
+			if cerr := chownTree(dir, *c.owner); cerr != nil {
+				err = errors.Join(err, fmt.Errorf("restore worker ownership of %s: %w", dir, cerr))
+			}
+		}()
+		if err := hardenCheckout(dir, c.spec.Remote); err != nil {
+			return fmt.Errorf("harden memory checkout: %w", err)
+		}
+	}
+	if err := c.pinMergeAttributes(); err != nil {
+		return fmt.Errorf("pin merge attributes: %w", err)
+	}
+	if err := c.recoverInterruptedSync(); err != nil {
+		return err
+	}
 	if out, err := git(dir, "add", c.spec.File); err != nil {
 		return fmt.Errorf("git add: %v: %s", err, out)
 	}
@@ -144,22 +203,293 @@ func (c *convo) Persist(commitMsg string) error {
 	if branch == "" {
 		return fmt.Errorf("chat memory needs a branch to push to")
 	}
+	// Push and fetch the configured remote URL, not whatever the
+	// worker-writable checkout calls origin.
+	ref := "refs/heads/" + branch
 	var lastOut string
 	for attempt := 1; attempt <= 5; attempt++ {
-		out, err := git(dir, "push", "origin", branch)
+		out, err := git(dir, "push", c.spec.Remote, ref+":"+ref)
 		if err == nil {
 			return nil
 		}
 		lastOut = out
 		fmt.Fprintf(os.Stderr, "warning: push rejected (attempt %d/5); fetching and rebasing before retry\n", attempt)
-		if out, err := git(dir, "fetch", "origin", branch); err != nil {
+		if out, err := git(dir, "fetch", c.spec.Remote, "+"+ref+":refs/remotes/origin/"+branch); err != nil {
 			return fmt.Errorf("git fetch during push retry: %v: %s", err, out)
 		}
 		if out, err := git(dir, "rebase", "origin/"+branch); err != nil {
-			return fmt.Errorf("git rebase during push retry: %v: %s", err, out)
+			rerr := fmt.Errorf("git rebase during push retry: %v: %s", err, out)
+			if aout, aerr := git(dir, "rebase", "--abort"); aerr != nil {
+				rerr = errors.Join(rerr, fmt.Errorf("git rebase --abort: %v: %s", aerr, aout))
+			}
+			return rerr
 		}
 	}
 	return fmt.Errorf("failed to push %s after retries: %s", branch, lastOut)
+}
+
+// gitDir is the checkout's .git directory; gitfile indirection is refused so
+// the supervisor only ever writes inside the workspace it was given.
+func gitDir(dir string) (string, error) {
+	gd := filepath.Join(dir, ".git")
+	st, err := os.Lstat(gd)
+	if err != nil {
+		return "", err
+	}
+	if !st.IsDir() {
+		return "", fmt.Errorf("%s is not a directory", gd)
+	}
+	return gd, nil
+}
+
+// pinMergeAttributes makes the memory file merge with git's built-in union
+// driver. .git/info/attributes outranks any worker-planted .gitattributes.
+func (c *convo) pinMergeAttributes() error {
+	gd, err := gitDir(c.spec.Dir)
+	if err != nil {
+		return err
+	}
+	pattern := "/" + filepath.ToSlash(c.spec.File)
+	if strings.ContainsAny(pattern, " \t\"\\") {
+		pattern = strconv.Quote(pattern)
+	}
+	info := filepath.Join(gd, "info")
+	if st, err := os.Lstat(info); err == nil && !st.IsDir() {
+		if err := os.Remove(info); err != nil {
+			return err
+		}
+	}
+	if err := os.MkdirAll(info, 0o755); err != nil {
+		return err
+	}
+	return replaceFile(filepath.Join(info, "attributes"), []byte(pattern+" merge=union\n"))
+}
+
+// recoverInterruptedSync cleans up after an older binary (or a crash) that
+// left a rebase or merge in progress: the memory file as the agent last
+// wrote it is kept, conflict markers stripped (union semantics: both sides
+// stay), and the operation aborted so the normal commit/push can proceed.
+// Markers in the memory file are stripped even with nothing in progress, so
+// they are never committed.
+func (c *convo) recoverInterruptedSync() error {
+	dir := c.spec.Dir
+	gd, err := gitDir(dir)
+	if err != nil {
+		return err
+	}
+	path := filepath.Join(dir, c.spec.File)
+	saved, haveFile, err := readRegular(path)
+	if err != nil {
+		return err
+	}
+	var abort []string
+	switch {
+	case exists(filepath.Join(gd, "rebase-merge")), exists(filepath.Join(gd, "rebase-apply")):
+		abort = []string{"rebase", "--abort"}
+	case exists(filepath.Join(gd, "MERGE_HEAD")):
+		abort = []string{"merge", "--abort"}
+	}
+	if abort != nil {
+		fmt.Fprintf(os.Stderr, "warning: memory checkout %s had an interrupted %s; aborting it and keeping %s as last written\n", dir, abort[0], c.spec.File)
+		if out, err := git(dir, abort...); err != nil {
+			if rout, rerr := git(dir, "reset", "--merge"); rerr != nil {
+				return fmt.Errorf("git %s: %v: %s; git reset --merge: %v: %s", strings.Join(abort, " "), err, out, rerr, rout)
+			}
+		}
+	}
+	if !haveFile {
+		return nil
+	}
+	clean, changed := stripConflictMarkers(saved)
+	if !changed && abort == nil {
+		return nil
+	}
+	if changed {
+		fmt.Fprintf(os.Stderr, "warning: stripped conflict markers from %s (both sides kept)\n", path)
+	}
+	return replaceFile(path, clean)
+}
+
+// stripConflictMarkers resolves conflict hunks the way merge=union does:
+// both sides' lines are kept, the base section (diff3 style) and the marker
+// lines are dropped. "=======" outside a hunk is content (a setext heading).
+func stripConflictMarkers(buf []byte) ([]byte, bool) {
+	isMarker := func(line, m string) bool {
+		return line == m || strings.HasPrefix(line, m+" ")
+	}
+	var out bytes.Buffer
+	changed := false
+	inHunk, inBase := false, false
+	for _, raw := range bytes.SplitAfter(buf, []byte("\n")) {
+		if len(raw) == 0 {
+			continue
+		}
+		line := strings.TrimRight(string(raw), "\r\n")
+		switch {
+		case isMarker(line, "<<<<<<<"):
+			inHunk, inBase, changed = true, false, true
+			continue
+		case inHunk && isMarker(line, "|||||||"):
+			inBase = true
+			continue
+		case inHunk && line == "=======":
+			inBase = false
+			continue
+		case inHunk && isMarker(line, ">>>>>>>"):
+			inHunk, inBase = false, false
+			continue
+		case inBase:
+			continue
+		}
+		out.Write(raw)
+	}
+	if !changed {
+		return buf, false
+	}
+	return out.Bytes(), true
+}
+
+func exists(path string) bool {
+	_, err := os.Lstat(path)
+	return err == nil
+}
+
+// readRegular reads path only if it is a regular, singly-linked file: a root
+// supervisor must not follow a worker-planted symlink or hardlink.
+func readRegular(path string) ([]byte, bool, error) {
+	st, err := os.Lstat(path)
+	if os.IsNotExist(err) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	if !st.Mode().IsRegular() {
+		return nil, false, fmt.Errorf("%s is not a regular file", path)
+	}
+	f, err := os.OpenFile(path, os.O_RDONLY|syscallNoFollow, 0)
+	if err != nil {
+		return nil, false, err
+	}
+	defer f.Close()
+	if fst, err := f.Stat(); err != nil || !os.SameFile(st, fst) || linkCount(fst) > 1 {
+		return nil, false, fmt.Errorf("%s changed or is hardlinked; refusing to read it", path)
+	}
+	b, err := io.ReadAll(f)
+	return b, true, err
+}
+
+// replaceFile writes a fresh file at path (never through an existing
+// symlink or hardlink); ownership is restored by the caller's chown pass.
+func replaceFile(path string, data []byte) error {
+	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscallNoFollow, 0o644)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		f.Close()
+		return err
+	}
+	return f.Close()
+}
+
+// chownTree hands every entry under root to o without following symlinks.
+func chownTree(root string, o owner) error {
+	var errs []error
+	walkErr := filepath.WalkDir(root, func(path string, _ fs.DirEntry, err error) error {
+		if err != nil {
+			errs = append(errs, err)
+			return nil
+		}
+		if err := os.Lchown(path, o.uid, o.gid); err != nil {
+			errs = append(errs, err)
+		}
+		return nil
+	})
+	return errors.Join(append(errs, walkErr)...)
+}
+
+// hardenCheckout replaces the worker-writable .git/config with a minimal one
+// before root git runs in it (git executes commands named by core.fsmonitor,
+// filter drivers, credential helpers, url rewrites, ...). Only inert values
+// survive: a validated origin URL, the current branch's origin upstream and
+// the commit identity. Same policy as scripts/harden-git-checkout.sh, minus
+// deleting nested repos (a call workspace may legitimately hold clones; the
+// supervisor's git never recurses into them).
+func hardenCheckout(dir, remote string) error {
+	gd, err := gitDir(dir)
+	if err != nil {
+		return err
+	}
+	if exists(filepath.Join(gd, "commondir")) {
+		return fmt.Errorf("%s/commondir exists", gd)
+	}
+	old := filepath.Join(gd, "config")
+	get := func(key string) string {
+		if st, err := os.Lstat(old); err != nil || !st.Mode().IsRegular() {
+			return ""
+		}
+		// `git config --file` parses without repo context (and without
+		// includes): nothing from the checkout executes here.
+		out, err := git("/", "config", "--file", old, "--get", key)
+		if err != nil {
+			return ""
+		}
+		v := strings.TrimSuffix(out, "\n")
+		if strings.ContainsFunc(v, func(r rune) bool { return r < 0x20 || r == 0x7f }) {
+			return ""
+		}
+		return v
+	}
+	headRef := ""
+	if b, ok, _ := readRegular(filepath.Join(gd, "HEAD")); ok {
+		headRef = strings.TrimSpace(strings.TrimPrefix(string(b), "ref: refs/heads/"))
+		if !validRef(headRef) {
+			headRef = ""
+		}
+	}
+	keep := [][2]string{}
+	if url := get("remote.origin.url"); url != "" && (url == remote || strings.HasPrefix(url, "https://")) {
+		keep = append(keep, [2]string{"remote.origin.url", url}, [2]string{"remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*"})
+	}
+	if headRef != "" {
+		r, m := get("branch."+headRef+".remote"), get("branch."+headRef+".merge")
+		if r == "origin" && strings.HasPrefix(m, "refs/heads/") && validRef(strings.TrimPrefix(m, "refs/heads/")) {
+			keep = append(keep, [2]string{"branch." + headRef + ".remote", r}, [2]string{"branch." + headRef + ".merge", m})
+		}
+	}
+	for _, k := range []string{"user.name", "user.email"} {
+		if v := get(k); v != "" {
+			keep = append(keep, [2]string{k, v})
+		}
+	}
+	_ = os.Remove(filepath.Join(gd, "config.worktree"))
+	base := "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n\tlogallrefupdates = true\n"
+	if err := replaceFile(old, []byte(base)); err != nil {
+		return err
+	}
+	for _, kv := range keep {
+		// git's own writer quotes and escapes the preserved values.
+		if out, err := git("/", "config", "--file", old, kv[0], kv[1]); err != nil {
+			return fmt.Errorf("git config %s: %v: %s", kv[0], err, out)
+		}
+	}
+	return nil
+}
+
+func validRef(r string) bool {
+	if r == "" || strings.Contains(r, "..") {
+		return false
+	}
+	for _, ch := range r {
+		if !(ch >= 'a' && ch <= 'z' || ch >= 'A' && ch <= 'Z' || ch >= '0' && ch <= '9' || strings.ContainsRune("._/-", ch)) {
+			return false
+		}
+	}
+	return true
 }
 
 func git(dir string, args ...string) (string, error) {
@@ -176,7 +506,7 @@ func git(dir string, args ...string) (string, error) {
 		}
 	}
 	args = append(append(safe, "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
-		"-c", "core.sshCommand=ssh", "-c", "core.pager=cat"), args...)
+		"-c", "core.sshCommand=ssh", "-c", "core.pager=cat", "-c", "protocol.ext.allow=never"), args...)
 	cmd := exec.Command("git", args...)
 	for _, kv := range os.Environ() {
 		name, _, _ := strings.Cut(kv, "=")

@@ -58,7 +58,9 @@ report to that orphan branch of the-intern-data, one file per run, see
 `scripts/save-agent-report.js`). Because nobody watches a cron run, its reach
 is locked down harder than event-triggered agents: `access` may never use
 `'*'`, only declared `repos:` aliases or `$trigger.schedule.project`, and that
-pick is always `scope: read` (the validator rejects anything wider).
+pick is `scope: read` (the validator rejects anything wider) unless the
+agent's `projects` lists exactly one repo, which may opt into `read/write`
+(`optimizer`); the generator then mints a contents + pull-requests write token.
 
 `trigger.schedule.projects` lists the `repos:` aliases the run picks its target
 from — statelessly: a hash of the date indexes the list, so re-runs on the same
@@ -83,6 +85,11 @@ shape: one stateless date-hash pick from the-intern/specage/tbgwaf, read-only
 token, and a Telegram-only report of verified unused code
 (`instructions/dead-code-hunter.md`). Onboarding another project = adding its alias to `repos:`
 and to the agent's `projects` list (the app must be installed on it).
+
+`optimizer` (`optimizer.yml`, every 2 days at 03:15 UTC) is the exception to
+read-only: a performance engineer for tbgwaf only that lands ONE measured
+`perf:` PR per run (or none), skips while its previous PR is open, and logs
+past work in tbgwaf's `.the-intern/optimized.md` (`instructions/optimizer.md`).
 
 ### Generated schedule workflows
 
@@ -162,6 +169,23 @@ devcontainer `postStartCommand`) from the root steps that hold
   repos' `.git`, empties its hooks and replaces
   `.git/config` with a minimal root-owned one, so agent-set `core.fsmonitor`,
   filters, credential helpers or hooks never execute as root.
+- Root steps treat every agent-written file as untrusted, including its
+  type (issue #423). `scripts/lib/agent-file.js` is the only way they read
+  one (session result, `review-findings.json`, `agent-actions.jsonl`,
+  transcripts, Codex `auth.json`, `devcontainer.json`): it opens with
+  `O_NOFOLLOW | O_NONBLOCK`, requires a single-link regular file whose opened
+  descriptor resolves to exactly the requested path (no symlinked parent),
+  and caps the size. Shell steps go through `scripts/read-agent-file.js`
+  instead of `cat`/`jq`/`[ -f ]`. Saved summaries and crawl verdicts are
+  passed through token redaction first.
+- A prior run's workspace backup is agent-authored: the restore step runs
+  after the isolation setup and applies the patches as the agent user
+  (`RESTORE_AS_USER`); `manage-workspace-backup.js` refuses to apply them as
+  root, and does its own fetch/clear in a scratch repository.
+- The usage-limit poller never replays a stored dispatch as found: it
+  rebuilds it from an allowlist of workflows, inputs and event types and
+  pins the ref to the default branch (`rebuildDispatch` in
+  `scripts/pending-retries-store.js`).
 - `scripts/kill-agent-processes.sh` SIGKILLs every agent-user process after
   the agent step (and again in an `always()` backstop step), failing the job
   if anything survives; later secret-holding steps are then skipped.

@@ -199,7 +199,7 @@ jobs:
           CHAT_ID: ${{ secrets.TG_ADMIN_CHAT_ID }}
           GH_TOKEN: ${{ steps.token.outputs.token }}
           # Let the background token refresher re-mint with the same ACCESS and
-          # the same explicit read-only PERMISSIONS the initial mint used, once
+          # the same explicit PERMISSIONS the initial mint used, once
           # the token expires past GitHub's fixed 1hr cap (issue #145).
           APP_ID: ${{ secrets.APP_ID }}
           APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
@@ -234,8 +234,8 @@ jobs:
 
           # Run metadata for the saved report (issue #390), taken before the
           # session can touch the checkout.
-          date -u +%FT%TZ > /tmp/session-started
-          git -c safe.directory="$TARGET_DIR" rev-parse HEAD > /tmp/session-commit 2>/dev/null || true
+          date -u +%FT%TZ > "$RUN_DIR/session-started"
+          git -c safe.directory="$TARGET_DIR" rev-parse HEAD > "$RUN_DIR/session-commit" 2>/dev/null || true
           # Reset the sentinel send-telegram.js writes on a successful send
           # (issue #201) so the check below reflects this run only.
           rm -f /tmp/telegram-sent
@@ -260,10 +260,18 @@ jobs:
             export CLAUDE_CODE_OAUTH_TOKEN="$CLAUDE_CODE_OAUTH_TOKEN"
             export TG_BOT_TOKEN="$TG_BOT_TOKEN"
             export CHAT_ID="$CHAT_ID"
+            export MODEL="$MODEL" EFFORT="$EFFORT"
             cd "$TARGET_DIR"
             git config --global --add safe.directory "$TARGET_DIR"
+            git config --global user.name "the-intern-bot[bot]"
+            git config --global user.email "308992161+the-intern-bot[bot]@users.noreply.github.com"
             PROMPT="$(cat "$RUN_DIR/prompt.txt")"
-            claude -p "$PROMPT" --append-system-prompt "This is a one-shot headless run: no later turn will ever re-invoke you. Any background or async tool result you need must be polled to completion within this same turn, or it and the original request are permanently lost." --disallowedTools "Monitor,ScheduleWakeup,CronCreate,CronList,CronDelete" --output-format json --dangerously-skip-permissions > /tmp/result.json 2>&1 || true
+            # Model/effort come from agentic.yaml (via resolve-agent.js);
+            # allowlisted here so they can never inject into the command.
+            FLAGS=()
+            case "$MODEL" in ""|default) ;; *[!A-Za-z0-9._-]*) echo "::warning::Ignoring invalid model" ;; *) FLAGS+=(--model "$MODEL") ;; esac
+            case "$EFFORT" in low|medium|high|xhigh|max) FLAGS+=(--effort "$EFFORT") ;; esac
+            claude -p "$PROMPT" "${FLAGS[@]}" --append-system-prompt "This is a one-shot headless run: no later turn will ever re-invoke you. Any background or async tool result you need must be polled to completion within this same turn, or it and the original request are permanently lost." --disallowedTools "Monitor,ScheduleWakeup,CronCreate,CronList,CronDelete" --output-format json --dangerously-skip-permissions > /tmp/result.json 2>&1 || true
           '
 
           kill "$REFRESHER_PID" 2>/dev/null || true
@@ -280,9 +288,14 @@ jobs:
           # computed an answer but never called send-telegram.js, send its
           # final answer as a fallback; if it produced nothing usable, fail
           # (notify-failure below then pings the admin).
-          IS_ERROR="$(jq -r 'if .is_error then "true" else "false" end' /tmp/result.json 2>/dev/null || echo true)"
-          RESULT_TEXT="$(jq -r '.result // empty' /tmp/result.json 2>/dev/null || true)"
-          if [ ! -f /tmp/telegram-sent ]; then
+          # /tmp/result.json and /tmp/telegram-sent are agent-written: root
+          # reads them only through read-agent-file.js, which accepts nothing
+          # but a plain regular file (no symlink, FIFO or device).
+          RESULT_JSON="$(node "$TRUSTED_DIR/scripts/read-agent-file.js" /tmp/result.json 2>/dev/null || true)"
+          IS_ERROR="$(printf '%s' "$RESULT_JSON" | jq -r 'if .is_error then "true" else "false" end' 2>/dev/null || echo true)"
+          [ -n "$IS_ERROR" ] || IS_ERROR=true
+          RESULT_TEXT="$(printf '%s' "$RESULT_JSON" | jq -r '.result // empty' 2>/dev/null || true)"
+          if ! node "$TRUSTED_DIR/scripts/read-agent-file.js" --exists /tmp/telegram-sent; then
             if [ "$IS_ERROR" = "false" ] && [ -n "$RESULT_TEXT" ]; then
               echo "::warning::No Telegram send detected during the session; sending its final answer as a fallback."
               rm -f /tmp/telegram-sent # may be an agent-planted symlink
@@ -317,8 +330,8 @@ jobs:
         run: |
           set +e
           : "${LOG_FILE:=/var/log/the-intern-run.log}"
-          export REPORT_STARTED="$(cat /tmp/session-started 2>/dev/null)"
-          export REPORT_COMMIT="$(cat /tmp/session-commit 2>/dev/null)"
+          export REPORT_STARTED="$(cat "$RUN_DIR/session-started" 2>/dev/null)"
+          export REPORT_COMMIT="$(cat "$RUN_DIR/session-commit" 2>/dev/null)"
           STDERR_FILE="$(mktemp)"
           node "$TRUSTED_DIR/scripts/save-agent-report.js" >> "$LOG_FILE" 2> "$STDERR_FILE"
           CODE=$?

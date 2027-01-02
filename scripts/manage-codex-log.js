@@ -13,6 +13,7 @@ const os = require('os');
 const path = require('path');
 const { execFileSync } = require('child_process');
 const { resolveDataRepoRemoteUrl, redactUrl } = require('./data-repo-remote.js');
+const { readAgentFileTail } = require('./lib/agent-file.js');
 
 // Single shared branch (like pending-retries.json) rather than one branch per
 // issue (like summaries/workspace backups): failures are rare and diagnostic,
@@ -98,16 +99,14 @@ async function saveCodexLog({ targetRepo, issueNumber, runId, logFile = '/tmp/co
     console.log('Skipping codex log upload: missing targetRepo or runId.');
     return;
   }
-  if (!fs.existsSync(logFile)) {
-    console.log(`No codex event log at ${logFile}; nothing to save.`);
-    return;
-  }
-
+  // Written by the agent user, read here as root: plain regular files only,
+  // and only the tail that would be kept anyway.
   let content;
   try {
-    content = fs.readFileSync(logFile, 'utf8');
+    content = readAgentFileTail(logFile, MAX_LOG_BYTES + 4).data;
   } catch (err) {
-    console.warn(`::warning::Could not read codex log ${logFile}: ${err.message}`);
+    if (err.code === 'ENOENT') console.log(`No codex event log at ${logFile}; nothing to save.`);
+    else console.warn(`::warning::Could not read codex log ${logFile}: ${err.message}`);
     return;
   }
   if (!content.trim()) {

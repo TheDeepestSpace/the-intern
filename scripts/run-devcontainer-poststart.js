@@ -20,6 +20,7 @@
 const fs = require('fs');
 const path = require('path');
 const { execFileSync } = require('child_process');
+const { readAgentFile } = require('./lib/agent-file.js');
 
 const DEVCONTAINER_RELATIVE_PATH = path.join('.devcontainer', 'devcontainer.json');
 const CONTAINER_WORKSPACE_VAR = '${containerWorkspaceFolder}';
@@ -185,7 +186,11 @@ function agentUser(env = process.env) {
 // chown'd to that user by the isolation-setup step that now runs ahead of
 // both this script and "Run agent".
 function runAsDev(spec, { cwd, execFn = execFileSync, user = agentUser() } = {}) {
-  const command = commandToShellString(spec);
+  let command = commandToShellString(spec);
+  // containerEnv exports (issue #222) are sourced inside the agent user's shell,
+  // never placed in the environment of the root `su` process.
+  const envFile = process.env.CONTAINER_ENV_FILE;
+  if (envFile && fs.existsSync(envFile)) command = `. ${shellQuote(envFile)}\n${command}`;
   return execFn('su', [user, '-c', command], {
     cwd,
     stdio: 'inherit',
@@ -201,9 +206,11 @@ function run({ targetDir, devcontainerPath, execFn = execFileSync, log = console
 
   let raw;
   try {
-    raw = fs.readFileSync(filePath, 'utf8');
+    // Repo content read as root: a committed symlink must not be followed.
+    raw = readAgentFile(filePath, { maxBytes: 1024 * 1024 });
   } catch (err) {
-    log(`No devcontainer.json found at ${filePath}; skipping postStartCommand.`);
+    if (err.code === 'ENOENT') log(`No devcontainer.json found at ${filePath}; skipping postStartCommand.`);
+    else warn(`::warning::${err.message}; skipping postStartCommand.`);
     return { ran: false, reason: 'missing-file' };
   }
 

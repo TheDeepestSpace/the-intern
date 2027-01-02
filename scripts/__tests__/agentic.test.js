@@ -168,12 +168,22 @@ describe('validation', () => {
     secrets: [TG_BOT_TOKEN]
 `;
     expect(errs(ok)).toEqual([]);
+    // A pinned model must be a spelling the claude CLI recognizes.
+    expect(errs(`${ok}    model: claude-opus-5-5\n`)).toEqual([]);
+    expect(errs(`${ok}    model: opus-5-5\n`).join()).toMatch(/not a Claude model id/);
     // Default-deny: every pickable project must be a declared alias.
     expect(errs(ok.replace('[proj, data]', '[proj, ghost]')).join()).toMatch(/undefined repo alias 'ghost'/);
     expect(errs(ok.replace('[proj, data]', '[]')).join()).toMatch(/projects: non-empty list/);
     // The pick itself is always read-only, and a schedule agent never gets '*'
     // or a repo outside `repos:`.
     expect(errs(ok.replace('scope: read', 'scope: read/write')).join()).toMatch(/must be read-only/);
+    // ...except a single-project agent, which may opt into read/write.
+    expect(errs(ok.replace('scope: read', 'scope: read/write').replace('[proj, data]', '[proj]'))).toEqual([]);
+    // ...but never alongside another repo: the one token would make it writable too.
+    const rw = ok.replace('scope: read', 'scope: read/write').replace('[proj, data]', '[proj]');
+    expect(errs(rw.replace('scope: read/write }\n', 'scope: read/write }\n        - { name: data, scope: read }\n')).join()).toMatch(/only access repo/);
+    // A read/write declared alias next to a read pick is rejected too.
+    expect(errs(ok.replace('scope: read }\n', 'scope: read }\n        - { name: data, scope: read/write }\n')).join()).toMatch(/must be read-only|only access repo/);
     expect(errs(ok.replace('$trigger.schedule.project', "'*'")).join()).toMatch(/'\*' is not allowed on a schedule agent/);
     expect(errs(ok.replace('$trigger.schedule.project', 'Acme/other')).join()).toMatch(/may only reach aliases declared in 'repos:'/);
     // $trigger.schedule.project exists only when the trigger declares projects.

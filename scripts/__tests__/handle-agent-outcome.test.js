@@ -2,7 +2,16 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, it, expect, afterEach, vi } from 'vitest';
-import { readResultText, main } from '../handle-agent-outcome.js';
+import { readResultText, readCodexEventsTail, writeOutcome, main } from '../handle-agent-outcome.js';
+import { detectUsageLimit } from '../detect-usage-limit.js';
+import { buildDispatchPayload } from '../manage-pending-retries.js';
+
+// Codex's live limit message renders a curly apostrophe (U+2019); the reset
+// time is the one from dispatcher run 53237150469. The rest of the wording is
+// the template recovered from run 34002720228's codex-events.jsonl.
+const CODEX_LIVE_LIMIT_MESSAGE =
+  'You\u2019ve hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), visit https://chatgpt.com/codex/settings/usage to purchase more credits or try again at 4:04 AM.';
+
 
 describe('readResultText', () => {
   let tmpFile;
@@ -46,6 +55,115 @@ describe('readResultText', () => {
   });
 });
 
+describe('readCodexEventsTail', () => {
+  let tmpFile;
+
+  afterEach(() => {
+    if (tmpFile) fs.rmSync(path.dirname(tmpFile), { recursive: true, force: true });
+  });
+
+  function write(content) {
+    tmpFile = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'codex-events-')), 'codex-events.jsonl');
+    fs.writeFileSync(tmpFile, content);
+    return tmpFile;
+  }
+
+  it('returns an empty string when the log file does not exist', () => {
+    expect(readCodexEventsTail(path.join(os.tmpdir(), 'does-not-exist.jsonl'))).toBe('');
+  });
+
+  it('returns an empty string for a falsy logFile', () => {
+    expect(readCodexEventsTail('')).toBe('');
+    expect(readCodexEventsTail(undefined)).toBe('');
+  });
+
+  it('extracts the message from a trailing "error" event (run 34002720228)', () => {
+    const lines = [
+      JSON.stringify({ type: 'agent_message', message: 'working on it' }),
+      JSON.stringify({
+        type: 'error',
+        message:
+          "You've hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), visit https://chatgpt.com/codex/settings/usage to purchase more credits or try again at 2:00 AM.",
+      }),
+    ];
+    const file = write(lines.join('\n') + '\n');
+    expect(readCodexEventsTail(file)).toBe(
+      "You've hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), visit https://chatgpt.com/codex/settings/usage to purchase more credits or try again at 2:00 AM."
+    );
+  });
+
+  it('extracts the message from a trailing "turn.failed" event when it is the last line (run 34002720228)', () => {
+    const lines = [
+      JSON.stringify({
+        type: 'error',
+        message: "You've hit your usage limit. ... or try again at 2:00 AM.",
+      }),
+      JSON.stringify({
+        type: 'turn.failed',
+        error: { message: "You've hit your usage limit. ... or try again at 2:00 AM." },
+      }),
+    ];
+    const file = write(lines.join('\n') + '\n');
+    expect(readCodexEventsTail(file)).toBe("You've hit your usage limit. ... or try again at 2:00 AM.");
+  });
+
+  it('skips unrelated trailing events to find the last error/turn.failed message', () => {
+    const lines = [
+      JSON.stringify({ type: 'turn.failed', error: { message: 'first failure' } }),
+      JSON.stringify({ type: 'agent_message', message: 'irrelevant trailing chatter' }),
+    ];
+    const file = write(lines.join('\n') + '\n');
+    expect(readCodexEventsTail(file)).toBe('first failure');
+  });
+
+  it('tolerates malformed trailing lines and keeps scanning backward', () => {
+    const lines = [
+      JSON.stringify({ type: 'error', message: 'the real error' }),
+      'not json at all',
+    ];
+    const file = write(lines.join('\n') + '\n');
+    expect(readCodexEventsTail(file)).toBe('the real error');
+  });
+
+  it('returns the curly-apostrophe limit message from a live-shaped event stream (run 53237150469)', () => {
+    const lines = [
+      JSON.stringify({ type: 'thread.started', thread_id: 't' }),
+      JSON.stringify({ type: 'turn.started' }),
+      JSON.stringify({ type: 'item.completed', item: { id: 'item_0', type: 'agent_message', text: 'Reworking the PR now.' } }),
+      JSON.stringify({ type: 'error', message: CODEX_LIVE_LIMIT_MESSAGE }),
+      JSON.stringify({ type: 'turn.failed', error: { message: CODEX_LIVE_LIMIT_MESSAGE } }),
+    ];
+    expect(readCodexEventsTail(write(lines.join('\n') + '\n'))).toBe(CODEX_LIVE_LIMIT_MESSAGE);
+  });
+
+  it('ignores an error the session recovered from (a later turn.completed)', () => {
+    const lines = [
+      JSON.stringify({ type: 'error', message: 'Reconnecting... 1/5' }),
+      JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 1, output_tokens: 1 } }),
+    ];
+    expect(readCodexEventsTail(write(lines.join('\n') + '\n'))).toBe('');
+  });
+
+  it('refuses to follow a symlink planted in place of the log', () => {
+    const target = write(JSON.stringify({ type: 'error', message: 'secret' }) + '\n');
+    const link = path.join(path.dirname(target), 'link.jsonl');
+    fs.symlinkSync(target, link);
+    expect(readCodexEventsTail(link)).toBe('');
+  });
+
+  it('finds the error in the tail of a very large log', () => {
+    const filler = JSON.stringify({ type: 'item.completed', item: { type: 'reasoning', text: 'x'.repeat(1000) } });
+    const lines = Array.from({ length: 500 }, () => filler);
+    lines.push(JSON.stringify({ type: 'turn.failed', error: { message: CODEX_LIVE_LIMIT_MESSAGE } }));
+    expect(readCodexEventsTail(write(lines.join('\n') + '\n'))).toBe(CODEX_LIVE_LIMIT_MESSAGE);
+  });
+
+  it('returns an empty string when no error/turn.failed event is present', () => {
+    const file = write(JSON.stringify({ type: 'agent_message', message: 'all good' }) + '\n');
+    expect(readCodexEventsTail(file)).toBe('');
+  });
+});
+
 describe('main', () => {
   const baseEnv = { RETRY_KEY: 'dispatcher:owner/repo#1', TG_ADMIN_CHAT_ID: '123', RUN_URL: 'https://example.test/run' };
 
@@ -81,12 +199,14 @@ describe('main', () => {
   function deps(overrides = {}) {
     return {
       readResultText: vi.fn(() => ({ isError: false, text: '' })),
+      readCodexEventsTail: vi.fn(() => ''),
       updateEntries: fakeUpdateEntries([]),
       sendTelegram: vi.fn(),
       buildDispatchPayload: vi.fn(() => null),
       detectUsageLimit: vi.fn(() => null),
       detectStalledWait: vi.fn(() => null),
       saveCodexLog: vi.fn(() => Promise.resolve()),
+      writeOutcome: vi.fn(),
       ...overrides,
     };
   }
@@ -335,6 +455,71 @@ describe('main', () => {
     expect(d.saveCodexLog).not.toHaveBeenCalled();
   });
 
+  describe('codex-events.jsonl fallback for usage-limit detection (issue #205)', () => {
+    const codexMessage =
+      "You've hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), visit https://chatgpt.com/codex/settings/usage to purchase more credits or try again at 2:00 AM.";
+
+    it('feeds the codex-events.jsonl tail into detectUsageLimit when result.json came back empty', async () => {
+      const d = deps({
+        readResultText: vi.fn(() => ({ isError: true, text: '' })),
+        readCodexEventsTail: vi.fn(() => codexMessage),
+        detectUsageLimit: vi.fn(() => ({ matchedText: "you've hit your usage limit", retryAfter: '2026-08-03T12:00:00.000Z' })),
+        buildDispatchPayload: vi.fn(() => ({ type: 'workflow_dispatch', workflow: 'dispatcher.yml', ref: 'main', inputs: {} })),
+      });
+
+      await main({ ...baseEnv, BACKEND: 'codex', GITHUB_RUN_ID: '999' }, d);
+
+      expect(d.readCodexEventsTail).toHaveBeenCalledWith('/tmp/codex-events.jsonl');
+      expect(d.detectUsageLimit).toHaveBeenCalledWith(codexMessage);
+      expect(d.sendTelegram).toHaveBeenCalledTimes(1);
+      expect(d.sendTelegram.mock.calls[0][1]).toMatch(/queued to auto-resume/);
+    });
+
+    it('reads the codex-events.jsonl tail from CODEX_EVENTS_FILE when set', async () => {
+      const d = deps({
+        readResultText: vi.fn(() => ({ isError: true, text: '' })),
+        readCodexEventsTail: vi.fn(() => codexMessage),
+      });
+
+      await main({ ...baseEnv, BACKEND: 'codex', GITHUB_RUN_ID: '999', CODEX_EVENTS_FILE: '/tmp/custom-codex-events.jsonl' }, d);
+
+      expect(d.readCodexEventsTail).toHaveBeenCalledWith('/tmp/custom-codex-events.jsonl');
+    });
+
+    it('still checks result.json text when the codex-events.jsonl tail has no error', async () => {
+      const d = deps({
+        readResultText: vi.fn(() => ({ isError: true, text: 'some other crash' })),
+      });
+
+      await main({ ...baseEnv, BACKEND: 'codex', GITHUB_RUN_ID: '999' }, d);
+
+      expect(d.readCodexEventsTail).toHaveBeenCalled();
+      expect(d.detectUsageLimit).toHaveBeenCalledWith('some other crash');
+    });
+
+    it('falls back to the generic failure notification when the codex-events.jsonl tail has no error message either', async () => {
+      const d = deps({
+        readResultText: vi.fn(() => ({ isError: true, text: '' })),
+        readCodexEventsTail: vi.fn(() => ''),
+      });
+
+      await main({ ...baseEnv, BACKEND: 'codex', GITHUB_RUN_ID: '999' }, d);
+
+      expect(d.detectUsageLimit).toHaveBeenCalledWith('');
+      expect(d.sendTelegram).toHaveBeenCalledTimes(1);
+      expect(d.sendTelegram.mock.calls[0][1]).toMatch(/ran into an error/);
+    });
+
+    it('does not consult the codex-events.jsonl tail for a non-codex backend', async () => {
+      const d = deps({ readResultText: vi.fn(() => ({ isError: true, text: '' })) });
+
+      await main({ ...baseEnv, BACKEND: 'claude' }, d);
+
+      expect(d.readCodexEventsTail).not.toHaveBeenCalled();
+      expect(d.detectUsageLimit).toHaveBeenCalledWith('');
+    });
+  });
+
   it('still sends the generic failure notification when saving the codex log rejects', async () => {
     const d = deps({
       readResultText: vi.fn(() => ({ isError: true, text: 'some other crash' })),
@@ -354,5 +539,184 @@ describe('main', () => {
     expect(process.exitCode).toBe(1);
     expect(d.readResultText).not.toHaveBeenCalled();
     expect(d.sendTelegram).not.toHaveBeenCalled();
+  });
+});
+
+describe('writeOutcome', () => {
+  it('appends outcome=<value> to GITHUB_OUTPUT', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gh-output-'));
+    const file = path.join(dir, 'out');
+    writeOutcome({ GITHUB_OUTPUT: file }, 'limited');
+    expect(fs.readFileSync(file, 'utf8')).toBe('outcome=limited\n');
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('is a no-op without GITHUB_OUTPUT', () => {
+    expect(() => writeOutcome({}, 'success')).not.toThrow();
+  });
+});
+
+// End to end with the real detector and dispatch-payload builder: only the
+// pending-retries git I/O, Telegram and the codex-log upload are faked.
+describe('main: Codex usage-limit stalls from the 2027-01-02 dispatcher runs', () => {
+  let dir;
+
+  afterEach(() => {
+    if (dir) fs.rmSync(dir, { recursive: true, force: true });
+    dir = null;
+    process.exitCode = 0;
+  });
+
+  function setup({ resultJson, events, eventName, eventPayload, env }) {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'outcome-e2e-'));
+    const resultFile = path.join(dir, 'result.json');
+    const eventsFile = path.join(dir, 'codex-events.jsonl');
+    const eventPath = path.join(dir, 'event.json');
+    const outputFile = path.join(dir, 'github-output');
+    fs.writeFileSync(resultFile, JSON.stringify(resultJson));
+    fs.writeFileSync(eventsFile, events.map((e) => JSON.stringify(e)).join('\n') + '\n');
+    fs.writeFileSync(eventPath, JSON.stringify(eventPayload));
+    let entries = [];
+    const updateEntries = vi.fn(async (mutate) => {
+      const { entries: next, ...rest } = mutate(entries);
+      entries = next;
+      return rest;
+    });
+    const sendTelegram = vi.fn();
+    const fullEnv = {
+      BACKEND: 'codex',
+      RESULT_FILE: resultFile,
+      CODEX_EVENTS_FILE: eventsFile,
+      GITHUB_EVENT_NAME: eventName,
+      GITHUB_EVENT_PATH: eventPath,
+      GITHUB_OUTPUT: outputFile,
+      GITHUB_WORKSPACE: process.cwd(),
+      WORKFLOW_FILE: 'dispatcher.yml',
+      DISPATCH_REF: 'main',
+      RETRY_SOURCE: 'dispatcher',
+      MAX_RETRIES: '3',
+      TG_ADMIN_CHAT_ID: '123',
+      RUN_URL: 'https://example.test/run',
+      ...env,
+    };
+    const d = {
+      updateEntries,
+      sendTelegram,
+      detectUsageLimit,
+      buildDispatchPayload,
+      detectStalledWait: () => null,
+      saveCodexLog: vi.fn(() => Promise.resolve()),
+    };
+    return {
+      run: () => main(fullEnv, d),
+      entries: () => entries,
+      outcome: () => fs.readFileSync(outputFile, 'utf8'),
+      sendTelegram,
+    };
+  }
+
+  const limitEvents = (before = []) => [
+    { type: 'thread.started', thread_id: 't' },
+    { type: 'turn.started' },
+    ...before,
+    { type: 'error', message: CODEX_LIVE_LIMIT_MESSAGE },
+    { type: 'turn.failed', error: { message: CODEX_LIVE_LIMIT_MESSAGE } },
+  ];
+
+  it('issue-tied run: limit hit mid-rework after an agent message is reported limited and queues a retry (run 53237150469)', async () => {
+    const midRework = 'Rebased onto main; now addressing the review comments.';
+    const t = setup({
+      // codex wrote an earlier agent message, so result.json alone looks fine.
+      resultJson: { result: midRework, is_error: false },
+      events: limitEvents([{ type: 'item.completed', item: { type: 'agent_message', text: midRework } }]),
+      eventName: 'repository_dispatch',
+      eventPayload: { action: 'the-intern-dispatch', client_payload: { target_repo: 'TheDeepestSpace/tbgwaf', issue_number: '575' } },
+      env: { RETRY_KEY: 'dispatcher:TheDeepestSpace/tbgwaf#575', TARGET_REPO: 'TheDeepestSpace/tbgwaf', ISSUE_NUMBER: '575' },
+    });
+
+    await t.run();
+
+    expect(t.outcome()).toBe('outcome=limited\n');
+    const [entry] = t.entries();
+    expect(entry).toMatchObject({
+      key: 'dispatcher:TheDeepestSpace/tbgwaf#575',
+      issueNumber: '575',
+      retryCount: 0,
+      dispatch: { type: 'repository_dispatch', eventType: 'the-intern-dispatch' },
+    });
+    expect(entry.matchedText).toBe('You\u2019ve hit your usage limit');
+    const retryAt = new Date(entry.retryAfter);
+    expect(retryAt.getHours()).toBe(4);
+    expect(retryAt.getMinutes()).toBe(4);
+    expect(t.sendTelegram.mock.calls[0][1]).toMatch(/queued to auto-resume/);
+  });
+
+  it('issue-tied run: limit with an empty result.json is reported limited and queues a retry (run 53237272017)', async () => {
+    const t = setup({
+      resultJson: { result: '', is_error: true },
+      events: limitEvents(),
+      eventName: 'repository_dispatch',
+      eventPayload: { action: 'the-intern-dispatch', client_payload: {} },
+      env: { RETRY_KEY: 'dispatcher:TheDeepestSpace/tbgwaf#575', TARGET_REPO: 'TheDeepestSpace/tbgwaf', ISSUE_NUMBER: '575' },
+    });
+
+    await t.run();
+
+    expect(t.outcome()).toBe('outcome=limited\n');
+    expect(t.entries()).toHaveLength(1);
+  });
+
+  it('scheduled run with no issue number: limit at turn start is reported limited and queues a workflow_dispatch retry (run 53241482571)', async () => {
+    const inputs = { dispatch: JSON.stringify({ prompt: 'TheDeepestSpace/urban-generator:.the-intern/prompts/x.md@$default', repo: 'TheDeepestSpace/urban-generator' }) };
+    const t = setup({
+      resultJson: { result: '', is_error: true },
+      events: limitEvents(),
+      eventName: 'workflow_dispatch',
+      eventPayload: { inputs },
+      env: { RETRY_KEY: 'dispatcher:TheDeepestSpace/urban-generator', TARGET_REPO: 'TheDeepestSpace/urban-generator', ISSUE_NUMBER: '' },
+    });
+
+    await t.run();
+
+    expect(t.outcome()).toBe('outcome=limited\n');
+    const [entry] = t.entries();
+    expect(entry).toMatchObject({
+      key: 'dispatcher:TheDeepestSpace/urban-generator',
+      targetRepo: 'TheDeepestSpace/urban-generator',
+      issueNumber: null,
+      dispatch: { type: 'workflow_dispatch', workflow: 'dispatcher.yml', ref: 'main', inputs },
+    });
+    expect(t.sendTelegram.mock.calls[0][1]).toMatch(/TheDeepestSpace\/urban-generator hit a .*usage limit/);
+  });
+
+  it('a clean codex run is reported success and queues nothing', async () => {
+    const t = setup({
+      resultJson: { result: 'Done.', is_error: false },
+      events: [{ type: 'turn.started' }, { type: 'turn.completed', usage: {} }],
+      eventName: 'repository_dispatch',
+      eventPayload: { action: 'the-intern-dispatch', client_payload: {} },
+      env: { RETRY_KEY: 'dispatcher:o/r#1', TARGET_REPO: 'o/r', ISSUE_NUMBER: '1' },
+    });
+
+    await t.run();
+
+    expect(t.outcome()).toBe('outcome=success\n');
+    expect(t.entries()).toEqual([]);
+  });
+
+  it('a non-limit codex failure is reported failed', async () => {
+    const t = setup({
+      resultJson: { result: '', is_error: true },
+      events: [{ type: 'turn.started' }, { type: 'turn.failed', error: { message: 'stream disconnected' } }],
+      eventName: 'repository_dispatch',
+      eventPayload: { action: 'the-intern-dispatch', client_payload: {} },
+      env: { RETRY_KEY: 'dispatcher:o/r#1', TARGET_REPO: 'o/r', ISSUE_NUMBER: '1' },
+    });
+
+    await t.run();
+
+    expect(t.outcome()).toBe('outcome=failed\n');
+    expect(t.entries()).toEqual([]);
+    expect(t.sendTelegram.mock.calls[0][1]).toMatch(/ran into an error/);
   });
 });

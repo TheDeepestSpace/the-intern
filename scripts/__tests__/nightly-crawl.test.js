@@ -308,6 +308,14 @@ describe('buildReviewPrompt / recordVerdict / loadVerdicts', () => {
     expect(recordVerdict({ RESULT_FILE: 'result.json', VERDICT_FILE: 'v.json', REPO: 'a/b', PR_NUMBER: '1' }).verdict).toBe('suspicious');
   });
 
+  it('redacts an errored run text before truncating it', () => {
+    const secret = 's3cretvalue'.repeat(5);
+    fs.writeFileSync('result.json', JSON.stringify({ result: `${'a'.repeat(260)} ${secret}`, is_error: true }));
+    const out = recordVerdict({ RESULT_FILE: 'result.json', VERDICT_FILE: 'v.json', REPO: 'a/b', PR_NUMBER: '1', GH_TOKEN: secret });
+    expect(out.reasons[0]).toContain('***');
+    expect(out.reasons[0]).not.toContain('s3cret');
+  });
+
   it('loads every verdict json under a directory tree, keyed by PR', () => {
     fs.mkdirSync('verdicts/nested', { recursive: true });
     fs.writeFileSync('verdicts/a.json', JSON.stringify({ key: 'a/b#1', verdict: 'safe' }));
