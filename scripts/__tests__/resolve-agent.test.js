@@ -45,7 +45,13 @@ function run(eventName, event, extra = {}) {
   }
 }
 
-const dispatch = (type, client_payload) => ({ action: type, client_payload });
+// Comment/review payloads get the action and sender a real delivery carries.
+const dispatch = (type, client_payload) => {
+  const { raw } = client_payload;
+  const item = raw?.comment || raw?.review;
+  const fresh = item && { action: raw.review ? 'submitted' : 'created', sender: { login: item.user.login } };
+  return { action: type, client_payload: fresh ? { ...client_payload, raw: { ...fresh, ...raw } } : client_payload };
+};
 
 describe('comment trigger (issue_comment)', () => {
   it('resolves the default agent, params, scope and request text', () => {

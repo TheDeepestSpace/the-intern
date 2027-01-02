@@ -182,6 +182,7 @@ describe('comment trigger: @the-intern-bot mention -> default', () => {
     installation: { id: 42 },
     repository: { full_name: SPEC.repos.the_intern },
     comment: { user: { login: 'alice' }, body: '@the-intern-bot backend=codex fix it' },
+    sender: { login: 'alice' },
     issue: { number: 5, user: { login: 'someone' } },
     ...overrides,
   });
@@ -209,6 +210,7 @@ describe('comment trigger: @the-intern-bot mention -> default', () => {
   it('routes inline review-thread comments too', async () => {
     const spy = mockGithubDispatchFlow();
     const payload = {
+      action: 'created', sender: { login: 'alice' },
       installation: { id: 42 },
       repository: { full_name: SPEC.repos.the_intern },
       comment: { id: 9, user: { login: 'alice' }, body: '@the-intern-bot address this', pull_request_review_id: 1 },
@@ -257,7 +259,7 @@ describe('fail closed', () => {
     const res = await worker.fetch(
       githubRequest({
         eventType: 'issue_comment',
-        body: { installation: { id: 42 }, repository: { full_name: SPEC.repos.the_intern }, comment: { user: { login: 'alice' }, body: '@the-intern-bot x' }, issue: { number: 1, user: { login: 'b' } } },
+        body: { action: 'created', sender: { login: 'alice' }, installation: { id: 42 }, repository: { full_name: SPEC.repos.the_intern }, comment: { user: { login: 'alice' }, body: '@the-intern-bot x' }, issue: { number: 1, user: { login: 'b' } } },
       }),
       baseGithubEnv({ AGENTIC_SPEC: broken })
     );
@@ -520,7 +522,7 @@ describe('system triggers: ci_failure / merge_conflict / review', () => {
 
   it('review names the review_responder agent and only fires for declared reviewers', async () => {
     const payload = (login) => ({
-      action: 'submitted', installation: { id: 42 }, repository: { full_name: REPO },
+      action: 'submitted', sender: { login }, installation: { id: 42 }, repository: { full_name: REPO },
       review: { user: { login }, body: 'x', html_url: 'https://github.com/x/pull/7#r1' },
       pull_request: { number: 7, user: { login: 'the-intern-bot[bot]' } },
     });
@@ -672,6 +674,7 @@ describe('comment trigger: head_branch route (worker)', () => {
     return baseGithubEnv({ AGENTIC_SPEC: JSON.stringify(spec), ...extra });
   };
   const prComment = (body = '@the-intern-bot go') => ({
+    action: 'created', sender: { login: 'alice' },
     installation: { id: 42 }, repository: { full_name: REPO },
     comment: { user: { login: 'alice' }, body }, issue: { number: 5, user: { login: 'alice' }, pull_request: {} },
   });
@@ -706,6 +709,7 @@ describe('comment trigger: head_branch route (worker)', () => {
     const spy = mockFlow('unused');
     const res = await send({
       installation: { id: 42 }, repository: { full_name: REPO },
+      action: 'submitted', sender: { login: 'the-intern-bot[bot]' },
       review: { user: { login: 'the-intern-bot[bot]' }, body: '', state: 'changes_requested' },
       pull_request: { number: 5, user: { login: 'the-intern-bot[bot]' }, head: { ref: 'specage/feat' } },
     }, envWith(), 'pull_request_review');
@@ -717,6 +721,7 @@ describe('comment trigger: head_branch route (worker)', () => {
     const spy = mockFlow('unused');
     const res = await send({
       installation: { id: 42 }, repository: { full_name: REPO },
+      action: 'submitted', sender: { login: 'alice' },
       review: { user: { login: 'alice' }, body: 'nice', state: 'approved' },
       pull_request: { number: 5, user: { login: 'alice' }, head: { ref: 'specage/feat' } },
     }, envWith(), 'pull_request_review');

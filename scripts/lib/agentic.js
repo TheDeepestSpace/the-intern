@@ -1501,11 +1501,24 @@ function explain(spec, event) {
   }
 }
 
+// A comment or review starts a run only when it is new (`created` / `submitted`)
+// and delivered by its own author: edits, deletions and dismissals (by anyone)
+// carry the original author and body, and must not replay them. False for other
+// event types.
+const NEW_COMMENT_ACTIONS = { issue_comment: 'created', pull_request_review_comment: 'created', pull_request_review: 'submitted' };
+function isReplayedComment(eventType, payload) {
+  if (!Object.hasOwn(NEW_COMMENT_ACTIONS, eventType)) return false;
+  const author = (eventType === 'pull_request_review' ? payload.review : payload.comment)?.user?.login;
+  return payload.action !== NEW_COMMENT_ACTIONS[eventType] || !author || payload.sender?.login !== author;
+}
+
 // Normalizes a GitHub webhook delivery (what the worker receives, and what it
 // forwards verbatim to dispatcher.yml) into a trigger event, or null when the
-// event type carries no agent trigger. Shared by the worker and
-// scripts/resolve-agent.js so both sides route identically.
+// event carries no agent trigger (including replayed comments, see above).
+// Shared by the worker and scripts/resolve-agent.js so both sides route
+// identically.
 function eventFromWebhook(spec, eventType, payload, { head_ref } = {}) {
+  if (isReplayedComment(eventType, payload)) return null;
   const repo = payload.repository?.full_name || '';
   if (eventType === 'push') {
     const ref = payload.ref || '';
@@ -1558,7 +1571,6 @@ function eventFromWebhook(spec, eventType, payload, { head_ref } = {}) {
   } else {
     return null;
   }
-  author = author || payload.sender?.login || '';
   const bot = lc(botLogin(spec));
   // A reply on a thread the bot itself opened is an implicit request — unless
   // the bot wrote it (or every status update would re-trigger a dispatch).
@@ -1668,5 +1680,5 @@ function eventFromTelegram(message) {
 
 module.exports = {
   loadSpecObject, matchRelays, explainRelays, matchAgent, route, resolveAgent, resolveAction, explain, accessAllows, branchPattern,
-  parseDuration, eventFromWebhook, eventFromTelegram, eventFromSystem, eventFromDispatch, normalizeDispatch, systemActors, headBranchRoutes, headBranchMatches, botLogin, ALL_REPOS, JOBS, repoScheduleRepos,
+  parseDuration, isReplayedComment, eventFromWebhook, eventFromTelegram, eventFromSystem, eventFromDispatch, normalizeDispatch, systemActors, headBranchRoutes, headBranchMatches, botLogin, ALL_REPOS, JOBS, repoScheduleRepos,
 };

@@ -18,6 +18,7 @@ function issueCommentPayload(overrides = {}) {
     installation: { id: 42 },
     repository: { full_name: 'TheDeepestSpace/the-intern' },
     comment: { user: { login: 'alice' }, body: 'hey @the-intern-bot please help' },
+    sender: { login: 'alice' },
     issue: { number: 3, user: { login: 'someone-else' } },
     ...overrides,
   };
@@ -34,6 +35,7 @@ function coderabbitReviewPayload(overrides = {}) {
       html_url: 'https://github.com/TheDeepestSpace/the-intern/pull/7#pullrequestreview-1',
     },
     pull_request: { number: 7, user: { login: 'the-intern-bot[bot]' } },
+    sender: { login: 'coderabbitai[bot]' },
     ...overrides,
   };
 }
@@ -98,7 +100,7 @@ describe('handleGitHub allowlist gating', () => {
     expect(await res.text()).toBe('ignored: no agent trigger matches this comment');
   });
 
-  it('ignores payloads with no resolvable author when an allowlist is configured', async () => {
+  it('ignores comment payloads with no resolvable author when an allowlist is configured', async () => {
     const res = await worker.fetch(
       githubRequest({
         eventType: 'issue_comment',
@@ -108,7 +110,55 @@ describe('handleGitHub allowlist gating', () => {
     );
 
     expect(res.status).toBe(200);
-    expect(await res.text()).toBe('ignored: author not in allowlist');
+    expect(await res.text()).toBe('ignored: not a new comment or review from its author');
+  });
+});
+
+describe('handleGitHub replayed comments and reviews', () => {
+  const REPLAY = 'ignored: not a new comment or review from its author';
+  const payloadFor = (eventType, author, action, sender) => {
+    const item = { user: { login: author }, body: '@the-intern-bot go', pull_request_review_id: 1 };
+    return issueCommentPayload({
+      action,
+      sender: { login: sender },
+      comment: eventType === 'pull_request_review' ? undefined : item,
+      review: eventType === 'pull_request_review' ? item : undefined,
+      pull_request: { number: 3, user: { login: 'someone-else' } },
+    });
+  };
+  const cases = [
+    ['issue_comment', 'created', ['edited', 'deleted']],
+    ['pull_request_review_comment', 'created', ['edited', 'deleted']],
+    ['pull_request_review', 'submitted', ['edited', 'dismissed']],
+  ];
+
+  it.each(cases)('%s dispatches only when %s by its author', async (eventType, fresh, stale) => {
+    const fetchSpy = mockGithubDispatchFlow();
+    const send = async (author, action, sender) => (await worker.fetch(
+      githubRequest({ eventType, body: payloadFor(eventType, author, action, sender) }),
+      baseGithubEnv()
+    )).text();
+
+    for (const action of stale) {
+      expect(await send('alice', action, 'alice')).toBe(REPLAY);
+      expect(await send('alice', action, 'someone-else')).toBe(REPLAY);
+    }
+    expect(await send('alice', fresh, 'someone-else')).toBe(REPLAY);
+    expect(await send('alice', undefined, 'alice')).toBe(REPLAY);
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(await send('alice', fresh, 'alice')).toBe('ok');
+  });
+
+  it('applies to system reviewers too', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch');
+    for (const overrides of [{ action: 'dismissed' }, { sender: { login: 'alice' } }]) {
+      const res = await worker.fetch(
+        githubRequest({ eventType: 'pull_request_review', body: coderabbitReviewPayload(overrides) }),
+        baseGithubEnv()
+      );
+      expect(await res.text()).toBe(REPLAY);
+    }
+    expect(fetchSpy).not.toHaveBeenCalled();
   });
 });
 
@@ -130,7 +180,8 @@ describe('handleGitHub event-type filtering', () => {
     async eventType => {
       const overrides = { comment: { user: { login: 'alice' }, body: 'no mention' } };
       if (eventType === 'pull_request_review') {
-        overrides.review = { body: 'no mention' };
+        overrides.action = 'submitted';
+        overrides.review = { user: { login: 'alice' }, body: 'no mention' };
       }
       if (eventType === 'pull_request_review_comment') {
         overrides.comment.pull_request_review_id = 123;
@@ -203,6 +254,7 @@ describe('handleGitHub @the-intern-bot mention gating', () => {
         eventType: 'issue_comment',
         body: issueCommentPayload({
           comment: { user: { login: 'the-intern-bot[bot]' }, body: 'working on it...' },
+          sender: { login: 'the-intern-bot[bot]' },
           issue: { number: 3, user: { login: 'the-intern-bot[bot]' } },
         }),
       }),
@@ -455,7 +507,7 @@ describe('handleGitHub coderabbit_review handling', () => {
       baseGithubEnv()
     );
     expect(res.status).toBe(200);
-    expect(await res.text()).toBe('ignored: no agent trigger matches this review');
+    expect(await res.text()).toBe('ignored: not a new comment or review from its author');
     expect(fetchSpy).not.toHaveBeenCalled();
   });
 
@@ -477,6 +529,7 @@ describe('handleGitHub coderabbit_review handling', () => {
       githubRequest({
         eventType: 'pull_request_review',
         body: issueCommentPayload({
+          action: 'submitted',
           comment: undefined,
           review: { user: { login: 'alice' }, body: 'Hey @the-intern-bot please check this' },
         }),
