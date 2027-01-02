@@ -226,6 +226,7 @@ jobs:
           fi
 
       - name: Run agent (fresh session with convo.md context)
+        id: run_agent
         working-directory: tg-state
         env:
           BACKEND: ${{ needs.parse-trigger.outputs.backend }}
@@ -619,10 +620,20 @@ jobs:
           exit 0
         env:
           RUN_LOG_TARGET: telegram-session
-          RUN_LOG_STATUS: ${{ job.status }}
+          RUN_LOG_STATUS: ${{ steps.run_agent.outputs.outcome == 'limited' && 'limited' || steps.run_agent.outputs.outcome == 'failed' && 'failure' || job.status }}
           # Lets manage-run-log.js authenticate to the-intern-data (issue
           # #124), same pattern as manage-summaries.js/manage-workspace-backup.js.
           DATA_REPO_TOKEN: ${{ secrets.DATA_REPO_TOKEN }}
+
+      # handle-agent-outcome.js never fails "Run agent" (so the cleanup and
+      # bookkeeping steps above still run); a failed session fails the job
+      # here instead, which triggers notify-failure (issue #438).
+      - name: Fail job if the agent session failed
+        if: always() && steps.run_agent.outputs.outcome == 'failed' && steps.kill_agent.outcome == 'success'
+        run: |
+          exec >> "$LOG_FILE" 2>&1
+          echo "::error::Agent session failed (no usable output or it reported an error); see the run log."
+          exit 1
 
   notify-failure:
     needs: respond

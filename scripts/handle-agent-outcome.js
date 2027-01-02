@@ -2,7 +2,8 @@
 // after the agent process exits, replacing the old inline is_error check.
 // On success it clears (and pings) any queued usage-limit retry for this
 // key; on failure it detects a usage-limit stall and queues a retry instead
-// of (or in addition to, once exhausted) the generic failure notification.
+// of reporting it as failed (outcome=failed, which the workflow turns into a
+// failed job + notify-failure alert).
 const fs = require('fs');
 const path = require('path');
 const { readAgentFileIfExists, readAgentFileTail } = require('./lib/agent-file.js');
@@ -77,8 +78,9 @@ function readCodexEventsTail(logFile) {
 }
 
 // Lets later workflow steps (usage stats) see what this run actually was
-// instead of the job status, which stays "success" for a limited run because
-// this script deliberately never fails the step.
+// instead of the job status: this script deliberately never fails the step,
+// so cleanup steps still run. `failed` makes the job's last step fail it
+// (which triggers notify-failure); `limited` keeps it green (retry queued).
 function writeOutcome(env, outcome) {
   if (!env.GITHUB_OUTPUT) return;
   try {
@@ -238,7 +240,6 @@ async function main(env = process.env, deps = {}) {
   // unrelated agent message.
   if (codexStall) console.log('Detected the usage limit from the codex-events.jsonl tail.');
   const stall = codexStall || detectUsageLimitFn(text);
-  writeOutcomeFn(env, stall ? 'limited' : 'failed');
   const dispatch = stall
     ? buildDispatchPayloadFn({
         eventName: env.GITHUB_EVENT_NAME,
@@ -248,8 +249,12 @@ async function main(env = process.env, deps = {}) {
       })
     : null;
 
+  // `failed` makes the workflow's final "Fail job" step fail the job, which
+  // triggers the notify-failure job's alert (issue #438) — so no alert here.
+  writeOutcomeFn(env, stall && dispatch ? 'limited' : 'failed');
+
   if (stall && !dispatch) {
-    console.error('::error::Detected a usage-limit stall but could not build a re-dispatch payload; falling back to the generic failure notification.');
+    console.error('::error::Detected a usage-limit stall but could not build a re-dispatch payload; reporting it as a generic failure.');
   }
 
   if (stall && dispatch) {
@@ -295,8 +300,9 @@ async function main(env = process.env, deps = {}) {
     return;
   }
 
-  // Not a usage-limit stall — the original generic failure notification.
-  sendTelegramFn(adminChatId, `⚠️ the-intern-bot ran into an error and could not complete a request on ${label}. Run: ${runUrl}`);
+  // Not a usage-limit stall: outcome=failed (written above) fails the job at
+  // its end, and notify-failure alerts the maintainer.
+  console.log(`::error::Agent session on ${label} failed.`);
 }
 
 if (require.main === module) {

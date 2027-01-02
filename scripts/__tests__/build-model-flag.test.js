@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'vitest';
-import { buildModelFlag, buildCodexModelFlag } from '../build-model-flag.js';
+import { buildModelFlag, buildCodexModelFlag, DEFAULT_CODEX_MODEL } from '../build-model-flag.js';
+import { DEFAULT_MODELS } from '../lib/comment-header.js';
 
 describe('buildModelFlag', () => {
   it('builds a --model flag referencing a shell variable, never the raw value', () => {
@@ -134,5 +135,12 @@ describe('buildCodexModelFlag', () => {
     expect(result.valid).toBe(false);
     expect(result.flag).toBe('');
     expect(result.warning).toContain('::warning::');
+  });
+});
+
+describe('DEFAULT_CODEX_MODEL', () => {
+  it('is the single default shared with the comment footer (issue #438)', () => {
+    expect(DEFAULT_CODEX_MODEL).toBe(DEFAULT_MODELS.codex);
+    expect(DEFAULT_CODEX_MODEL).toBe('gpt-6.3-astra');
   });
 });

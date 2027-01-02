@@ -5,6 +5,13 @@
 // command string.
 const MODEL_ALLOWLIST_PATTERN = /^[a-zA-Z0-9._-]+$/;
 
+// Codex model used when no valid model= override is given (defined once in
+// lib/comment-header.js so the comment footer reports the same model).
+const DEFAULT_CODEX_MODEL = require('./lib/comment-header.js').DEFAULT_MODELS.codex;
+if (!MODEL_ALLOWLIST_PATTERN.test(DEFAULT_CODEX_MODEL)) {
+  throw new Error(`DEFAULT_CODEX_MODEL ${JSON.stringify(DEFAULT_CODEX_MODEL)} must match ${MODEL_ALLOWLIST_PATTERN}`);
+}
+
 // Shared allowlist-and-shell-variable-indirection logic behind both
 // buildModelFlag (claude) and buildCodexModelFlag (codex) below. Never
 // returns the raw model value for interpolation into a command string —
@@ -39,7 +46,7 @@ function buildModelFlag(model) {
 // Decides whether/how to add a `-c model=...` override to the generated
 // `codex exec ...` invocation in dispatcher.yml. The flag text uses the same
 // backslash-escaped-quote shape as the hardcoded default codex model flag
-// (`-c model=\"gpt-5.6-sol\"`) so the value reaches codex as an explicit TOML
+// (`-c model=\"<DEFAULT_CODEX_MODEL>\"`) so the value reaches codex as an explicit TOML
 // string (`-c` values are TOML-parsed) rather than relying on codex's
 // undocumented-for-our-purposes "falls back to a raw string on TOML parse
 // failure" behavior. $MODEL is expanded unquoted here (not inside the
@@ -49,4 +56,4 @@ function buildCodexModelFlag(model) {
   return resolveModelFlag(model, { flag: '-c model=\\"$MODEL\\"', defaultDescription: 'the default codex model' });
 }
 
-module.exports = { buildModelFlag, buildCodexModelFlag, MODEL_ALLOWLIST_PATTERN };
+module.exports = { buildModelFlag, buildCodexModelFlag, MODEL_ALLOWLIST_PATTERN, DEFAULT_CODEX_MODEL };

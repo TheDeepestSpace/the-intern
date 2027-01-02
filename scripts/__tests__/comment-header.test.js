@@ -11,7 +11,7 @@ describe('comment header', () => {
     expect(buildHeader({ backend: 'x' })).toContain('<sub>x</sub>');
   });
   it('resolves the backend default model when none given', () => {
-    expect(buildHeader({ backend: 'codex', model: 'default' })).toContain('codex · gpt-5.6-sol');
+    expect(buildHeader({ backend: 'codex', model: 'default' })).toContain('codex · gpt-6.3-astra');
     expect(buildHeader({ backend: 'claude' })).toMatch(/model=claude-/);
   });
   it('rejects unsafe values', () => {
