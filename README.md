@@ -353,7 +353,7 @@ other workflow keeps the repo's normal Actions retention.
 | Workflow | Runs deleted nightly | Why |
 | --- | --- | --- |
 | `dispatcher.yml`, `specage.yml`, `telegram-session.yml` | yes | agent sessions on served repos |
-| `security-researcher.yml`, `dead-code-hunter.yml` | yes | scheduled LLM sessions on (private) projects |
+| `security-researcher.yml`, `dead-code-hunter.yml`, `optimizer.yml` | yes | scheduled LLM sessions on (private) projects |
 | `nightly-crawl.yml` | yes (never the run in progress) | review agents; job names carry repo and PR titles |
 | `repo-schedules.yml`, `usage-limit-poller.yml`, `cleanup-data-branches.yml` | yes | log private `owner/repo#N` / job keys |
 | `ci.yaml`, `docker-build.yml`, `docker-image.yml`, `pr-review-gate.yml`, `trigger-coderabbit-for-bot-prs.yml` | never | CI, image builds, PR checks |

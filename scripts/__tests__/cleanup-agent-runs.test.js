@@ -91,7 +91,7 @@ describe('workflow allowlist', () => {
   });
 
   it('cleans the agent workflows and never CI, image builds or PR checks', () => {
-    for (const f of ['dispatcher.yml', 'telegram-session.yml', 'specage.yml', 'security-researcher.yml', 'dead-code-hunter.yml', 'nightly-crawl.yml']) {
+    for (const f of ['dispatcher.yml', 'telegram-session.yml', 'specage.yml', 'security-researcher.yml', 'dead-code-hunter.yml', 'optimizer.yml', 'nightly-crawl.yml']) {
       expect(CLEAN_WORKFLOWS).toContain(f);
     }
     for (const f of ['ci.yaml', 'docker-build.yml', 'docker-image.yml', 'pr-review-gate.yml', 'trigger-coderabbit-for-bot-prs.yml']) {

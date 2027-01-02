@@ -28,6 +28,7 @@ const CLEAN_WORKFLOWS = [
   'telegram-session.yml', // agent sessions from Telegram
   'security-researcher.yml', // scheduled LLM session on a (private) project
   'dead-code-hunter.yml', // scheduled LLM session on a (private) project
+  'optimizer.yml', // scheduled LLM session on a (private) project
   'nightly-crawl.yml', // review agents; matrix job names carry repo/PR titles
   'repo-schedules.yml', // logs private repo/job keys it dispatches
   'usage-limit-poller.yml', // logs the target repo#issue it re-fires
