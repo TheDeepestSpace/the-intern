@@ -755,6 +755,12 @@ describe('handleGitHub check_suite handling', () => {
   });
 });
 
+function dispatchBodies(fetchSpy) {
+  return fetchSpy.mock.calls
+    .filter(([input]) => new URL(input.url ?? input).pathname.endsWith('/dispatches'))
+    .map(([, init]) => JSON.parse(init.body));
+}
+
 describe('handleGitHub push handling', () => {
   it('dispatches merge_conflict when a default-branch push leaves a bot-authored PR dirty', async () => {
     const fetchSpy = mockPushDispatchFlow({ mergeableStates: { 7: 'dirty' } });
@@ -839,6 +845,7 @@ describe('handleGitHub push handling', () => {
   });
 
   it('does not dispatch when mergeable_state is clean', async () => {
+    const logSpy = vi.spyOn(console, 'log');
     const fetchSpy = mockPushDispatchFlow({ mergeableStates: { 7: 'clean' } });
     const res = await worker.fetch(
       githubRequest({ eventType: 'push', body: pushPayload() }),
@@ -851,24 +858,118 @@ describe('handleGitHub push handling', () => {
       new URL(input.url ?? input).pathname.endsWith('/dispatches')
     );
     expect(dispatchCall).toBeUndefined();
+    expect(logSpy).toHaveBeenCalledWith('skip merge_conflict TheDeepestSpace/the-intern#7: clean (clean)');
   });
 
-  it('gives up after the poll cap when mergeable_state stays null', async () => {
+  it('hands a PR still unknown after the poll cap to the mergeability watcher', async () => {
+    const logSpy = vi.spyOn(console, 'log');
     const fetchSpy = mockPushDispatchFlow({
       mergeableStates: { 7: 'dirty' },
       nullPollsBeforeState: { 7: 99 },
     });
     const res = await worker.fetch(
-      githubRequest({ eventType: 'push', body: pushPayload() }),
+      githubRequest({ eventType: 'push', body: pushPayload({ after: 'b'.repeat(40) }) }),
       baseGithubEnv({ MERGEABLE_POLL_DELAY_MS: '1', MERGEABLE_POLL_ATTEMPTS: '3' })
     );
     expect(res.status).toBe(200);
-    expect(await res.text()).toBe('ignored: no bot-authored pull requests became unmergeable');
+    expect(await res.text()).toBe('ok: watching 1 pull request(s) with unknown mergeability');
 
     const pollCalls = fetchSpy.mock.calls.filter(([input]) =>
       new URL(input.url ?? input).pathname.match(/\/pulls\/7$/)
     );
     expect(pollCalls.length).toBe(3);
+
+    const bodies = dispatchBodies(fetchSpy);
+    expect(bodies.map(b => b.event_type)).toEqual(['mergeability_watch']);
+    const cp = bodies[0].client_payload;
+    expect(cp).toEqual({
+      repo: 'TheDeepestSpace/the-intern',
+      pr: 7,
+      watch_key: expect.stringMatching(/^[0-9a-f]{16}$/),
+      head_sha: 'a'.repeat(40),
+      base_ref: 'main',
+      base_sha: 'b'.repeat(40),
+    });
+    // Same key the watcher script derives (its concurrency group).
+    const { createHash } = await import('node:crypto');
+    expect(cp.watch_key).toBe(createHash('sha256').update('thedeepestspace/the-intern#7').digest('hex').slice(0, 16));
+    expect(logSpy).toHaveBeenCalledWith('skip merge_conflict TheDeepestSpace/the-intern#7: unknown → watching');
+  });
+
+  it('does not watch a PR stuck with mergeable_state dirty but mergeable still null', async () => {
+    const fetchSpy = mockPushDispatchFlow({
+      mergeableStates: { 7: 'dirty' },
+      nullPollsBeforeState: { 7: 99 },
+      pendingMergeableStates: { 7: 'dirty' },
+    });
+    const res = await worker.fetch(
+      githubRequest({ eventType: 'push', body: pushPayload() }),
+      baseGithubEnv({ MERGEABLE_POLL_DELAY_MS: '1', MERGEABLE_POLL_ATTEMPTS: '2' })
+    );
+    expect(res.status).toBe(200);
+    // Unsettled even though the state reads dirty: watched, not dispatched.
+    expect(dispatchBodies(fetchSpy).map(b => b.event_type)).toEqual(['mergeability_watch']);
+  });
+
+  it('dispatches dirty PRs directly, watches unknown ones and skips clean ones in one push', async () => {
+    const logSpy = vi.spyOn(console, 'log');
+    const bot = { login: 'the-intern-bot[bot]' };
+    const fetchSpy = mockPushDispatchFlow({
+      openPulls: [{ number: 7, user: bot }, { number: 8, user: bot }, { number: 9, user: bot }],
+      mergeableStates: { 7: 'dirty', 8: 'dirty', 9: 'clean' },
+      nullPollsBeforeState: { 8: 99 },
+    });
+    const res = await worker.fetch(
+      githubRequest({ eventType: 'push', body: pushPayload() }),
+      baseGithubEnv({ MERGEABLE_POLL_DELAY_MS: '1', MERGEABLE_POLL_ATTEMPTS: '2' })
+    );
+    expect(res.status).toBe(200);
+    expect(await res.text()).toBe('ok (watching 1)');
+
+    const bodies = dispatchBodies(fetchSpy);
+    expect(bodies.map(b => [b.event_type, b.client_payload.raw?.pull_request.number ?? b.client_payload.pr]))
+      .toEqual([['merge_conflict', 7], ['mergeability_watch', 8]]);
+    expect(logSpy).toHaveBeenCalledWith('skip merge_conflict TheDeepestSpace/the-intern#8: unknown → watching');
+    expect(logSpy).toHaveBeenCalledWith('skip merge_conflict TheDeepestSpace/the-intern#9: clean (clean)');
+  });
+
+  it('logs and moves on when the watcher dispatch fails', async () => {
+    const logSpy = vi.spyOn(console, 'log');
+    mockPushDispatchFlow({
+      mergeableStates: { 7: 'dirty' },
+      nullPollsBeforeState: { 7: 99 },
+      watchDispatchOk: false,
+    });
+    const res = await worker.fetch(
+      githubRequest({ eventType: 'push', body: pushPayload() }),
+      baseGithubEnv({ MERGEABLE_POLL_DELAY_MS: '1', MERGEABLE_POLL_ATTEMPTS: '2' })
+    );
+    expect(res.status).toBe(200);
+    expect(await res.text()).toBe('ignored: no bot-authored pull requests became unmergeable');
+    expect(logSpy).toHaveBeenCalledWith('skip merge_conflict TheDeepestSpace/the-intern#7: unknown, watcher dispatch failed (422)');
+  });
+
+  it('skips a PR whose details cannot be fetched', async () => {
+    const logSpy = vi.spyOn(console, 'log');
+    const fetchSpy = mockPushDispatchFlow({ pullFetchStatus: { 7: 404 } });
+    const res = await worker.fetch(
+      githubRequest({ eventType: 'push', body: pushPayload() }),
+      baseGithubEnv({ MERGEABLE_POLL_DELAY_MS: '1' })
+    );
+    expect(res.status).toBe(200);
+    expect(dispatchBodies(fetchSpy)).toEqual([]);
+    expect(logSpy).toHaveBeenCalledWith('skip merge_conflict TheDeepestSpace/the-intern#7: PR fetch failed');
+  });
+
+  it('hands a PR to the watcher when the poll only gets 5xx', async () => {
+    const logSpy = vi.spyOn(console, 'log');
+    mockPushDispatchFlow({ pullFetchStatus: { 7: 502 } });
+    const res = await worker.fetch(
+      githubRequest({ eventType: 'push', body: pushPayload() }),
+      baseGithubEnv({ MERGEABLE_POLL_DELAY_MS: '1', MERGEABLE_POLL_ATTEMPTS: '2' })
+    );
+    expect(res.status).toBe(200);
+    expect(logSpy).toHaveBeenCalledWith('skip merge_conflict TheDeepestSpace/the-intern#7: unknown → watching');
   });
 
   it('ignores PRs not authored by the bot', async () => {

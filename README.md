@@ -27,7 +27,7 @@ node scripts/validate-agentic.js --explain event.json # dry-run: which agent, ac
 | `manual` | `workflow_dispatch` of `dispatcher.yml` with `agent` + `parameters` (JSON, typed) — what a `dispatch_agent` action fires. | `dispatcher.yml` |
 | `telegram` | A message in the admin chat. | `telegram-session.yml` |
 | `ci_failure` | A check suite failed on a PR whose author is in `pr_authors` (the worker; no per-commit dedup — loops are bounded by a per-PR attempts cap and `max_runs_per_hour`; `skip_preexisting` = not when every failing check already fails on the base). With `branches: [default]` it instead routes PR-less failures on the default branch, gated by the commit's author/committer in `pr_authors`; `skip_preexisting` compares with the previous commit, and `max_consecutive` (default 3) caps auto-fix dispatches until a green run. | `dispatcher.yml` (`ci_failure` dispatch) |
-| `merge_conflict` | A default-branch push (worker) or the nightly crawl's sweep left a PR by a `pr_authors` author `dirty`. | `dispatcher.yml` (`merge_conflict` dispatch) |
+| `merge_conflict` | A default-branch push (worker, or its mergeability watcher) or the nightly crawl's sweep left a PR by a `pr_authors` author `dirty`. | `dispatcher.yml` (`merge_conflict` dispatch) |
 | `review` | A review by one of `reviewers` (CodeRabbit) was `submitted` (`actions`) on a PR by a `pr_authors` author. | `dispatcher.yml` (`coderabbit_review` dispatch) |
 | `schedule` | A cron; the agent runs either a `job:` script or, with `prompt`/`prompt_file`, a full LLM session (see below). | its own workflow |
 
@@ -295,6 +295,26 @@ Retention: the daily `cleanup-data-branches` workflow runs `node scripts/manage-
 
 Dispatcher runs are listed while in flight in the `<!-- runs:start -->`/`<!-- runs:end -->` section of `the-intern-data`'s `main` README (state in `run-status.json`): target (`owner/repo#N`), event type, agent, backend/model, start time, elapsed and Actions run link. `scripts/manage-run-status.js start` runs right after agent resolution and `end` runs under `always()`, so finished runs (any outcome) disappear; each update also drops runs whose Actions run is already completed (cancelled/killed ones) or older than 8h. Updates are workflow steps only (zero agent tokens), retry on push races, are best-effort, and nothing goes to the public log. Only `dispatcher.yml` is wired so far; other workflows can call the same script. Run titles are unchanged (private repo names must not leak).
 
+## Merge-conflict auto-dispatch
+
+GitHub has no "PR became unmergeable" webhook and computes `mergeable` lazily, so bot PRs are checked in stages after every push to a repo's default branch:
+
+1. **Push webhook → worker** (`handlePush`): lists open PRs on that base by a `merge_conflict` `pr_authors` author and polls each one's mergeability briefly (`MERGEABLE_POLL_ATTEMPTS` × `MERGEABLE_POLL_DELAY_MS`, default 5 × 300 ms).
+   - `dirty` → `merge_conflict` dispatch right away (routing + `max_runs_per_hour`).
+   - settled and not dirty → skipped (`skip merge_conflict …: clean (<state>)` in the worker log).
+   - still unknown → handed to the watcher (`…: unknown → watching`).
+2. **Actions watcher** (`.github/workflows/mergeability-watch.yml`, `scripts/mergeability-watch.js`): one `mergeability_watch` run per PR. It polls the PR every 30 s for up to 10 min and sends the nightly crawl's `merge_conflict` dispatch if it turns `dirty` (or, at the timeout, if `mergeable` is still `false` while the state reads `unknown`; sent as `dirty`). It exits without dispatching if the PR settles clean, is closed/merged, its head or base changes, the base branch moves on (a newer push owns the PR), or no agentic.yaml agent accepts it. Still unknown at the timeout → logged, left to the nightly crawl.
+   - Before sending it reserves the PR in the nightly crawl's conflict dedupe (keyed on the PR's head and base sha, so a newer push is not suppressed) and one slot of the agent's `max_runs_per_hour` from the worker's own KV counter (`POST /runs`, on the host of the App's webhook URL, which must point straight at the worker; authenticated with the run's GitHub Actions OIDC token), so worker and watcher dispatches share one cap. No answer from the worker → no dispatch (fail closed; the nightly crawl still covers the PR).
+3. **Nightly crawl** (below): last resort for anything still dirty.
+
+The watcher is a plain script with no LLM and no PR checkout. It calls the GitHub API only, with a read-only App token scoped to the one target repo, plus the Actions token (`contents: write`) for the dispatch back to this repo. Payload fields are validated: the repo must be one the App is installed on, the PR number numeric. Concurrency is one run per (repo, PR), keyed by an opaque hash so private repo names stay out of the public UI and log, and a newer push cancels the older watch. Its `merge_conflict` goes through `dispatcher.yml` routing like the nightly crawl's.
+
+| Name | Kind | Default | Purpose |
+| --- | --- | --- | --- |
+| `MERGEABLE_POLL_ATTEMPTS`, `MERGEABLE_POLL_DELAY_MS` | worker var | 5, 300 | Worker's short poll per PR |
+| `MERGEABLE_WATCH_INTERVAL_SECONDS` | repo variable | 30 | Watcher poll interval |
+| `MERGEABLE_WATCH_TIMEOUT_SECONDS` | repo variable | 600 | Watcher total duration (capped at 1500) |
+
 ## Nightly crawl (`.github/workflows/nightly-crawl.yml`)
 
 Runs at 04:30 UTC (and on `workflow_dispatch`, with optional `repos` and
@@ -304,7 +324,7 @@ installation set the worker serves webhooks for. Three phases, all driven by
 
 1. **Conflict sweep** — bot-authored open PRs with `mergeable_state: dirty`
    get a `merge_conflict` `repository_dispatch` (the same payload the worker's
-   push handler sends), unless a fix was already dispatched or the bot already
+   push handler and the mergeability watcher send), unless a fix was already dispatched or the bot already
    commented about conflicts in the last 24h.
 2. **Dependabot sweep** — one claude review agent per Dependabot PR
    (`review` matrix job, read-only token, no package execution) returns a

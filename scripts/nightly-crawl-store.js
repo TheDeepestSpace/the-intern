@@ -84,23 +84,30 @@ function isConflicting(pr) {
 
 // ---------------------------------------------------------------- conflicts
 
-// Dedupe for the conflict sweep: skip only when this crawl itself dispatched a
-// fix for the PR within the window. Bot comments are deliberately ignored: a
-// failed agent run leaves its own "conflict" comment behind, and that must not
-// suppress the retry. (`botComments` is accepted for compatibility, unused.)
-function shouldDispatchConflictFix({ key, state, now = Date.now() }) {
+// Dedupe for the conflict sweep and the mergeability watcher: skip only when
+// one of them already dispatched a fix for the same PR *head* (and base, when
+// both sides know it) within the window. A newer head or base push is a new
+// conflict and is not suppressed; a record or caller without a sha (older
+// state) matches any. Bot comments are deliberately ignored: a failed agent
+// run leaves its own "conflict" comment behind, and that must not suppress
+// the retry. (`botComments` is accepted for compatibility, unused.)
+function shouldDispatchConflictFix({ key, state, now = Date.now(), headSha = null, baseSha = null }) {
   const previous = state.conflicts?.[key];
-  if (previous?.dispatchedAt && now - Date.parse(previous.dispatchedAt) < CONFLICT_DEDUPE_MS) {
-    return { dispatch: false, reason: `conflict fix already dispatched at ${previous.dispatchedAt}` };
+  if (!previous?.dispatchedAt || now - Date.parse(previous.dispatchedAt) >= CONFLICT_DEDUPE_MS) {
+    return { dispatch: true, reason: null };
   }
-  return { dispatch: true, reason: null };
+  const same = (a, b) => !a || !b || String(a).toLowerCase() === String(b).toLowerCase();
+  if (!same(previous.headSha, headSha) || !same(previous.baseSha, baseSha)) {
+    return { dispatch: true, reason: null };
+  }
+  return { dispatch: false, reason: `conflict fix already dispatched at ${previous.dispatchedAt}` };
 }
 
-function markConflictDispatched(state, key, now = Date.now()) {
-  return {
-    ...state,
-    conflicts: { ...state.conflicts, [key]: { dispatchedAt: new Date(now).toISOString() } },
-  };
+function markConflictDispatched(state, key, now = Date.now(), { headSha = null, baseSha = null } = {}) {
+  const entry = { dispatchedAt: new Date(now).toISOString() };
+  if (headSha) entry.headSha = headSha;
+  if (baseSha) entry.baseSha = baseSha;
+  return { ...state, conflicts: { ...state.conflicts, [key]: entry } };
 }
 
 // ------------------------------------------------------- bot PR CI failures

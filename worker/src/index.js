@@ -17,6 +17,7 @@ import {
   headBranchMatches,
   parseDuration,
 } from './agentic.generated.js';
+import { verifyActionsOidc } from './oidc.js';
 
 // agentic.yaml, re-validated once per isolate (fail closed: an invalid spec
 // means every routed request answers 500 and nothing is dispatched).
@@ -78,6 +79,87 @@ async function rateLimitKey(env, resolved) {
   return { key, exceeded: count >= limit, count };
 }
 
+// POST /runs: lets Actions-side senders (scripts/mergeability-watch.js) share
+// the worker's max_runs_per_hour counter, so worker and watcher dispatches of
+// the same agent count against one cap. Body is JSON
+// { op: 'reserve' | 'release', ts: <ms epoch>, event_type: 'merge_conflict', raw },
+// at most RUNS_MAX_SKEW_MS old, authenticated with a GitHub Actions OIDC token
+// (`Authorization: Bearer <jwt>`, verified in ./oidc.js: this repo's
+// mergeability-watch.yml on main only). The agent is routed here from `raw`,
+// never taken from the caller. reserve answers { allowed, agent, count, limit }
+// and counts the run when allowed; release undoes that run's reserve when its
+// dispatch failed. Same approximate (non-atomic KV) semantics as the worker's
+// own cap.
+//
+// Per Actions run (run_id + run_attempt) the worker allows one reserve and one
+// release of it, recorded in KV, so a leaked token can't drain or refund slots
+// while it is still valid. The release refunds the agent/hour recorded at
+// reserve time.
+const RUNS_MAX_SKEW_MS = 5 * 60 * 1000;
+const RUNS_EVENT_TYPES = new Set(['merge_conflict']);
+const RUNS_RECORD_TTL_S = 6 * 3600;
+
+async function handleRunReservation(request, env) {
+  let claims;
+  try {
+    claims = await verifyActionsOidc(request.headers.get('Authorization'));
+  } catch (err) {
+    console.log(`runs: rejected token: ${err.message}`);
+    return new Response('unauthorized', { status: 401 });
+  }
+  const body = await request.text();
+  let req;
+  try {
+    req = JSON.parse(body);
+  } catch {
+    return new Response('bad request: invalid JSON', { status: 400 });
+  }
+  if (!['reserve', 'release'].includes(req?.op)) return new Response('bad request: op', { status: 400 });
+  if (!Number.isFinite(req.ts) || Math.abs(Date.now() - req.ts) > RUNS_MAX_SKEW_MS) {
+    return new Response('bad request: stale or missing ts', { status: 400 });
+  }
+  if (!RUNS_EVENT_TYPES.has(req.event_type) || !req.raw || typeof req.raw !== 'object') {
+    return new Response('bad request: event', { status: 400 });
+  }
+  const routed = routeEvent(env, eventFromSystem(req.event_type, req.raw), req.event_type);
+  if (routed.response) {
+    if (routed.response.status !== 200) return routed.response;
+    return Response.json({ allowed: false, agent: null, reason: 'not routed' });
+  }
+  const agent = routed.hit.name;
+  const limit = await rateLimitKey(env, routed.resolved);
+  const max = routed.resolved.limits?.max_runs_per_hour ?? null;
+  // Fail closed: a configured cap that cannot be checked must not allow a run.
+  if (max && !env.CI_FAILURE_DEDUP) return misconfigured('CI_FAILURE_DEDUP');
+  if (!limit.key) return Response.json({ allowed: true, agent, count: null, limit: max });
+
+  const runKey = `runs-run:${claims.run_id}:${claims.run_attempt ?? '1'}`;
+  let record = null;
+  try {
+    record = JSON.parse((await env.CI_FAILURE_DEDUP.get(runKey)) || 'null');
+  } catch {
+    record = { corrupt: true };
+  }
+  const bucket = Math.floor(Date.now() / 3600000);
+  if (req.op === 'release') {
+    if (!record?.counted || record.released) return new Response('conflict: nothing to release for this run', { status: 409 });
+    const relKey = `runs:${record.agent}:${record.bucket}`;
+    const current = Number(await env.CI_FAILURE_DEDUP.get(relKey)) || 0;
+    const count = Math.max(0, current - 1);
+    await env.CI_FAILURE_DEDUP.put(relKey, String(count), { expirationTtl: 2 * 3600 });
+    await env.CI_FAILURE_DEDUP.put(runKey, JSON.stringify({ ...record, released: true }), { expirationTtl: RUNS_RECORD_TTL_S });
+    return Response.json({ released: true, agent: record.agent, count, limit: max });
+  }
+  if (record) return new Response('conflict: this run already reserved', { status: 409 });
+  if (limit.exceeded) {
+    await env.CI_FAILURE_DEDUP.put(runKey, JSON.stringify({ agent, bucket, counted: false }), { expirationTtl: RUNS_RECORD_TTL_S });
+    return Response.json({ allowed: false, agent, count: limit.count, limit: max, reason: 'rate limit (max_runs_per_hour)' });
+  }
+  await env.CI_FAILURE_DEDUP.put(runKey, JSON.stringify({ agent, bucket, counted: true }), { expirationTtl: RUNS_RECORD_TTL_S });
+  await countRun(env, limit);
+  return Response.json({ allowed: true, agent, count: (limit.count || 0) + 1, limit: max, bucket });
+}
+
 // One line per skipped ci_failure / merge_conflict event, so "why did nothing
 // happen" is answerable from the worker logs.
 function logSkip(kind, target, reason) {
@@ -104,6 +186,9 @@ export default {
     const url = new URL(request.url);
     if (url.pathname === '/telegram') {
       return handleTelegram(request, env);
+    }
+    if (url.pathname === '/runs') {
+      return handleRunReservation(request, env);
     }
     return handleGitHub(request, env);
   },
@@ -676,9 +761,10 @@ async function handleDefaultBranchFailure(payload, env) {
 // leaves an open bot-authored PR unmergeable. GitHub has no webhook for "PR
 // became unmergeable" — mergeable_state is computed asynchronously and only
 // exposed by polling GET /pulls/{n}, which can return null mid-computation
-// (see pollMergeableState). No dedup/KV: a push only fires this once per PR
-// per push (unlike handleCheckSuite's push+pull_request double check-suite),
-// and a PR that's still dirty on the next push just re-dispatches, which is
+// (see pollMergeableState); PRs still unknown after the short poll go to the
+// mergeability-watch.yml Actions watcher (issue #419). No dedup/KV: a push
+// only fires this once per PR per push (unlike handleCheckSuite's
+// push+pull_request double check-suite), and a PR that's still dirty on the next push just re-dispatches, which is
 // the intended retry-until-fixed behavior. A failed agent run is not retried
 // here (no push, no event); the nightly crawl re-dispatches PRs still dirty.
 async function handlePush(payload, env, deliveryId = '') {
@@ -751,7 +837,10 @@ async function handlePush(payload, env, deliveryId = '') {
     );
 
     let dispatched = 0;
-    for (const { number, user: listedUser } of botPulls) {
+    let watching = 0;
+    const fullName = `${sourceOwner}/${sourceRepo}`;
+    for (const listed of botPulls) {
+      const { number, user: listedUser } = listed;
       const polled = await pollMergeableState(
         sourceOwner,
         sourceRepo,
@@ -760,8 +849,36 @@ async function handlePush(payload, env, deliveryId = '') {
         pollAttempts,
         pollDelayMs
       );
-      if (!polled || polled.mergeable_state !== 'dirty') {
-        logSkip('merge_conflict', `${sourceOwner}/${sourceRepo}#${number}`, `not dirty (${polled?.mergeable_state ?? 'unknown'})`);
+      if (!polled) {
+        logSkip('merge_conflict', `${fullName}#${number}`, 'PR fetch failed');
+        continue;
+      }
+      // Unsettled: still computing after the poll, or only transient 5xx
+      // responses. Either way the watcher keeps trying.
+      if (
+        polled.mergeable === null ||
+        polled.mergeable === undefined ||
+        (polled.mergeable === false && polled.mergeable_state !== 'dirty')
+      ) {
+        // Still computing after the short poll: an Actions watcher keeps
+        // polling (30 s x 10 min by default) and dispatches if it turns dirty.
+        const watchRes = await dispatchMergeabilityWatch(env, token, {
+          fullName,
+          pr: { ...listed, ...polled, head: polled.head || listed.head },
+          baseRef: pushedBranch,
+          baseSha: payload.after,
+        });
+        if (!watchRes.ok) {
+          // Best effort: the nightly crawl still covers this PR.
+          logSkip('merge_conflict', `${fullName}#${number}`, `unknown, watcher dispatch failed (${watchRes.status})`);
+          continue;
+        }
+        logSkip('merge_conflict', `${fullName}#${number}`, 'unknown → watching');
+        watching++;
+        continue;
+      }
+      if (polled.mergeable_state !== 'dirty') {
+        logSkip('merge_conflict', `${fullName}#${number}`, `clean (${polled.mergeable_state ?? 'unknown'})`);
         continue;
       }
       // The author the pre-filter matched on (the list entry) is authoritative.
@@ -799,12 +916,12 @@ async function handlePush(payload, env, deliveryId = '') {
     }
 
     if (dispatched > 0) {
-      return new Response('ok', { status: 200 });
+      return new Response(watching > 0 ? `ok (watching ${watching})` : 'ok', { status: 200 });
     }
-    return new Response(
-      dispatched > 0 ? 'ok' : 'ignored: no bot-authored pull requests became unmergeable',
-      { status: 200 }
-    );
+    if (watching > 0) {
+      return new Response(`ok: watching ${watching} pull request(s) with unknown mergeability`, { status: 200 });
+    }
+    return new Response('ignored: no bot-authored pull requests became unmergeable', { status: 200 });
   } catch (err) {
     return new Response(`internal error: ${err.message}`, { status: 500 });
   }
@@ -993,9 +1110,12 @@ function normalizeKey(key) {
 // Polls GET /pulls/{n} for mergeable, retrying past a null response (GitHub
 // still computing it) with a short fixed backoff. mergeable_state can turn
 // non-null before mergeable finishes computing, so mergeable is the signal
-// that the computation actually settled. Gives up and returns null after the
-// attempt cap, rather than treating a still-null state as a conflict.
+// that the computation actually settled. After the attempt cap it returns the
+// last (still-unsettled, mergeable: null) PR rather than treating it as a
+// conflict; handlePush hands those to the Actions watcher. null = the PR
+// could not be fetched at all.
 async function pollMergeableState(owner, repo, number, token, attempts, delayMs) {
+  let last = null;
   for (let attempt = 0; attempt < attempts; attempt++) {
     const prRes = await fetch(`https://api.github.com/repos/${owner}/${repo}/pulls/${number}`, {
       headers: {
@@ -1004,16 +1124,52 @@ async function pollMergeableState(owner, repo, number, token, attempts, delayMs)
         'User-Agent': 'the-intern-bot-relay',
       },
     });
-    if (!prRes.ok) return null;
+    if (!prRes.ok) {
+      // 4xx (deleted/forbidden PR) is permanent: give up. 5xx is transient.
+      if (prRes.status < 500) return null;
+      if (attempt < attempts - 1) {
+        await new Promise(resolve => setTimeout(resolve, delayMs));
+        continue;
+      }
+      return last || { mergeable: null };
+    }
     const pullRequest = await prRes.json();
     if (pullRequest.mergeable !== null && pullRequest.mergeable !== undefined) {
       return pullRequest;
     }
+    last = { ...pullRequest, mergeable: null };
     if (attempt < attempts - 1) {
       await new Promise(resolve => setTimeout(resolve, delayMs));
     }
   }
-  return null;
+  return last;
+}
+
+// Opaque id for (repo, PR): the mergeability-watch.yml concurrency group and
+// its public log label, so private repo names stay out of the Actions UI.
+// Must match scripts/mergeability-watch.js watchKey.
+function watchKey(fullName, number) {
+  return crypto.createHash('sha256').update(`${fullName.toLowerCase()}#${number}`).digest('hex').slice(0, 16);
+}
+
+// Hands a PR whose mergeability is still unknown to
+// .github/workflows/mergeability-watch.yml (issue #419). Not an agent run, so
+// no routing or rate limit here: the watcher's eventual merge_conflict
+// dispatch goes through dispatcher.yml's routing like the nightly crawl's.
+async function dispatchMergeabilityWatch(env, token, { fullName, pr, baseRef, baseSha }) {
+  // Never throws: a network failure must not abort the caller's PR loop.
+  try {
+    return await postRepositoryDispatch(env, token, 'mergeability_watch', {
+      repo: fullName,
+      pr: pr.number,
+      watch_key: watchKey(fullName, pr.number),
+      head_sha: pr.head?.sha || '',
+      base_ref: baseRef,
+      base_sha: baseSha || '',
+    });
+  } catch {
+    return { ok: false, status: 'network error' };
+  }
 }
 
 // Extracts the rel="next" URL from a GitHub Link header, or null if there's

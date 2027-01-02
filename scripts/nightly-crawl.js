@@ -25,6 +25,7 @@ const { postReportComment } = require('./send-report.js');
 const { jobSettings } = require('./lib/job-settings.js');
 const nudge = require('./lib/stale-pr-nudge.js');
 const { withHeader } = require('./lib/comment-header.js');
+const { prRaw, mergeConflictRaw } = require('./lib/merge-conflict-dispatch.js');
 const { readAgentFile } = require('./lib/agent-file.js');
 
 const GH_API = 'https://api.github.com';
@@ -232,33 +233,13 @@ async function listOpenAlerts(token, repo, deps) {
   }
 }
 
-function prRaw(repo, pr, installationId, defaultBranch) {
-  return {
-    repository: {
-      full_name: repo,
-      name: repo.split('/')[1],
-      owner: { login: repo.split('/')[0] },
-      default_branch: defaultBranch || pr.base?.ref,
-    },
-    pull_request: {
-      number: pr.number,
-      title: pr.title,
-      html_url: pr.html_url,
-      user: { login: pr.user?.login },
-      head: { ref: pr.head?.ref, sha: pr.head?.sha },
-      base: { ref: pr.base?.ref },
-      mergeable_state: pr.mergeable_state,
-    },
-    installation: { id: installationId },
-    nightly_crawl: true,
-  };
+// What a conflict dispatch is deduped on (shared with the mergeability watcher).
+function conflictIdentity(pr) {
+  return { headSha: pr.head?.sha || null, baseSha: pr.base?.sha || null };
 }
 
 async function dispatchMergeConflict(env, { repo, pr, installationId, defaultBranch }, deps) {
-  const raw = {
-    ...prRaw(repo, pr, installationId, defaultBranch),
-    merge_conflict: { mergeable_state: pr.mergeable_state, base_ref: pr.base?.ref },
-  };
+  const raw = mergeConflictRaw(repo, pr, installationId, defaultBranch);
   await ghRequest(env.GH_TOKEN || env.GITHUB_TOKEN, `/repos/${env.GITHUB_REPOSITORY}/dispatches`, {
     method: 'POST',
     body: { event_type: 'merge_conflict', client_payload: { raw } },
@@ -423,12 +404,12 @@ async function plan(env = process.env, deps = {}) {
             console.log(`${key}: CI still failing after ~24h${dryRun ? ' (dry run, not dispatched)' : ', dispatched ci_failure'}.`);
             continue;
           }
-          const decision = store.shouldDispatchConflictFix({ key, state, now });
+          const decision = store.shouldDispatchConflictFix({ key, state, now, ...conflictIdentity(detail) });
           const entry = { key, url: pr.html_url, dispatched: false, reason: decision.reason };
           if (decision.dispatch) {
             if (!dryRun) {
               await dispatchMergeConflict(env, { repo, pr: detail, installationId, defaultBranch }, d);
-              dispatchedKeys.push(key);
+              dispatchedKeys.push({ key, ...conflictIdentity(detail) });
             }
             entry.dispatched = !dryRun;
             entry.reason = dryRun ? 'dry run: would dispatch' : null;
@@ -486,7 +467,7 @@ async function plan(env = process.env, deps = {}) {
   if (dispatchedKeys.length > 0 || ciDispatched.length > 0 || ciRetriggerMarks.length > 0 || actionMutations.length > 0) {
     await (deps.updateState || updateState)((current) => {
       let next = current;
-      for (const key of dispatchedKeys) next = store.markConflictDispatched(next, key, now);
+      for (const { key, ...id } of dispatchedKeys) next = store.markConflictDispatched(next, key, now, id);
       for (const c of ciDispatched) next = store.markBotCiDispatched(next, c.key, c.sha, now);
       for (const c of ciRetriggerMarks) next = store.markCiRetriggered(next, c.key, c.sha, now);
       for (const m of actionMutations) next = m(next);
