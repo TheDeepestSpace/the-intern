@@ -21,6 +21,21 @@ describe('run-devcontainer-poststart', () => {
     fs.writeFileSync(path.join(dir, 'devcontainer.json'), content);
   }
 
+  it('sources CONTAINER_ENV_FILE inside the user shell, not the su environment', () => {
+    writeDevcontainer(JSON.stringify({ postStartCommand: 'npm install' }));
+    const envFile = path.join(tmpDir, 'container-env.sh');
+    fs.writeFileSync(envFile, "export FOO='bar'\n");
+    const execFn = vi.fn();
+    vi.stubEnv('CONTAINER_ENV_FILE', envFile);
+
+    run({ targetDir: tmpDir, execFn, log: () => {}, warn: () => {} });
+    vi.unstubAllEnvs();
+
+    const [, args, options] = execFn.mock.calls[0];
+    expect(args[2]).toBe(`. '${envFile}'\nnpm install`);
+    expect(options.env).not.toHaveProperty('FOO');
+  });
+
   it('runs a string-form postStartCommand as the dev user via su', () => {
     writeDevcontainer(JSON.stringify({ postStartCommand: 'npm install' }));
     const execFn = vi.fn();

@@ -3,8 +3,8 @@
 // On success it clears (and pings) any queued usage-limit retry for this
 // key; on failure it detects a usage-limit stall and queues a retry instead
 // of (or in addition to, once exhausted) the generic failure notification.
-const fs = require('fs');
 const path = require('path');
+const { readAgentFileIfExists } = require('./lib/agent-file.js');
 const { execFileSync } = require('child_process');
 const { detectUsageLimit } = require('./detect-usage-limit');
 const { detectStalledWait } = require('./detect-stalled-wait');
@@ -15,14 +15,16 @@ const { saveCodexLog } = require('./manage-codex-log');
 // Mirrors extract-result.js's own extraction (data.result ?? data.output ?? data)
 // so detection sees the same text a human would in session_result.txt.
 function readResultText(resultFile) {
-  if (!resultFile || !fs.existsSync(resultFile)) return { isError: true, text: '' };
+  // Agent-written file read by root: plain regular files only. A missing or
+  // unsafe file is a failed session.
   let raw;
   try {
-    raw = fs.readFileSync(resultFile, 'utf8');
-  } catch {
+    raw = readAgentFileIfExists(resultFile);
+  } catch (err) {
+    console.warn(`::warning::${err.message}`);
     return { isError: true, text: '' };
   }
-  if (!raw.trim()) return { isError: true, text: '' };
+  if (!raw || !raw.trim()) return { isError: true, text: '' };
   try {
     const data = JSON.parse(raw);
     const value = data.result ?? data.output ?? data;

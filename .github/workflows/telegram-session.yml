@@ -12,21 +12,33 @@ permissions:
 jobs:
   parse-trigger:
     runs-on: ubuntu-latest
-    # Split out from `respond` so the backend is known before that job starts —
-    # a job's `concurrency:` group is resolved before any of its own steps run,
-    # so it can't reference a step output from within the same job.
+    # Split out from `respond` so the backend (and timeout) are known before
+    # that job starts — a job's `concurrency:` group is resolved before any of
+    # its own steps run, so it can't reference a step output from within the
+    # same job. Everything comes from agentic.yaml's `telegram` agent via
+    # resolve-agent.js (fail closed: invalid file or no match = no run).
     outputs:
+      agent: ${{ steps.parse.outputs.agent }}
       backend: ${{ steps.parse.outputs.backend }}
-      clean_text: ${{ steps.parse.outputs.clean_text }}
+      model: ${{ steps.parse.outputs.model }}
+      effort: ${{ steps.parse.outputs.effort }}
+      timeout_minutes: ${{ steps.parse.outputs.timeout_minutes }}
+      access: ${{ steps.parse.outputs.access }}
+      prompt_repo: ${{ steps.parse.outputs.prompt_repo }}
+      prompt_ref: ${{ steps.parse.outputs.prompt_ref }}
+      prompt_path: ${{ steps.parse.outputs.prompt_path }}
     steps:
       - name: Checkout agent-infra
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - name: Parse backend from Telegram message
+      - name: Install script dependencies
+        run: npm ci --omit=dev --include=prod --no-audit --no-fund
+
+      - name: Resolve agent from agentic.yaml
         id: parse
-        run: node scripts/parse-telegram-trigger.js
+        run: node scripts/resolve-agent.js
 
   respond:
     needs: parse-trigger
@@ -34,10 +46,10 @@ jobs:
     # `data_token` (the-intern-data reach, issue #141) expires after 1 hour,
     # non-configurably, and — unlike `token` above, which the background
     # refresher in the "Run agent" step now keeps valid past that cap
-    # (issue #145) — has no equivalent refresh yet. Bound this job below that
-    # so a stuck agent run fails fast instead of limping on with an expired
-    # data_token for the rest of the default 6-hour job timeout.
-    timeout-minutes: 45
+    # (issue #145) — has no equivalent refresh yet. The `telegram` agent's
+    # timeout in agentic.yaml (45m) stays below that so a stuck agent run
+    # fails fast instead of limping on with an expired data_token.
+    timeout-minutes: ${{ fromJSON(needs.parse-trigger.outputs.timeout_minutes) }}
     # codex-backend runs need global serialization across the whole repo (not just
     # per-chat): codex proactively rotates its own refresh token in place, and
     # rotated refresh tokens are typically single-use, so an overlapping codex run
@@ -61,12 +73,25 @@ jobs:
       image: ghcr.io/thedeepestspace/the-intern-dev:latest
       options: --user root
     env:
-      CODEX_HOME: /home/dev/.codex
+      # The isolated, sudo-less user the agent CLI runs as (issue #421) —
+      # created by scripts/setup-agent-isolation.sh with a uid that owns
+      # neither the workspace nor the runner's command files.
+      AGENT_USER: agent
+      AGENT_HOME: /home/agent
+      CODEX_HOME: /home/agent/.codex
+      # Root-owned snapshot of scripts/ (+ node_modules) taken before the
+      # agent runs; every root step after that point executes from it.
+      TRUSTED_DIR: /opt/the-intern/trusted
+      # Root-owned dir for root-written, agent-read run files — never /tmp,
+      # where the agent user could pre-create them as symlinks.
+      RUN_DIR: /opt/the-intern/run
       # Every `run:` step below redirects its own stdout/stderr into this file
       # instead of streaming to the public Actions log (issue #224); the
-      # "Upload run log on failure" step at the end of the job is the only
-      # thing that ever reads it back out, and only when the job failed.
-      LOG_FILE: /tmp/run.log
+      # "Upload run log" step at the end of the job is the only
+      # thing that ever reads it back out (to private the-intern-data, #335).
+      # Root-owned location (not /tmp) so the agent user can't swap it for a
+      # symlink between root appends (issue #421).
+      LOG_FILE: /var/log/the-intern-run.log
     steps:
       - name: Checkout agent-infra
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -74,14 +99,12 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      # Deliberately NOT scoped to TARGET_REPO (unlike dispatcher.yml's mint
-      # step) — a live Telegram chat session needs to act across every repo
-      # the App installation covers (the-intern, svsch, the-intern-testing,
-      # the-intern-data), e.g. commenting/reacting/dispatching on issues in
-      # other repos mid-conversation. This is a deliberate, user-requested
-      # reach vs. safety tradeoff for this workflow only; dispatcher.yml
-      # stays scoped to targetRepo since it only ever needs to act on the
-      # repo it was dispatched for.
+      # Scoped by the `telegram` agent's access list in agentic.yaml, which is
+      # deliberately `*` (every repo the App installation covers: the-intern,
+      # svsch, the-intern-testing, the-intern-data) — a live chat session
+      # comments/reacts/dispatches on issues in other repos mid-conversation.
+      # This is a deliberate, user-requested reach vs. safety tradeoff for
+      # this agent only; issue agents stay scoped to their own repo.
       - name: Mint installation token
         id: token
         run: |
@@ -91,7 +114,21 @@ jobs:
           APP_ID: ${{ secrets.APP_ID }}
           APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
           TARGET_REPO: ${{ github.repository }}
-          SCOPE_TO_REPO: 'false'
+          ACCESS: ${{ needs.parse-trigger.outputs.access }}
+
+      # The agent's `prompt_file` (instructions/telegram.md in this repo; the
+      # resolved sha is logged). Read with the unscoped token above.
+      - name: Fetch prompt file
+        if: needs.parse-trigger.outputs.prompt_repo != ''
+        run: |
+          exec >> "$LOG_FILE" 2>&1
+          node scripts/fetch-prompt-file.js
+        env:
+          GH_TOKEN: ${{ steps.token.outputs.token }}
+          PROMPT_REPO: ${{ needs.parse-trigger.outputs.prompt_repo }}
+          PROMPT_REF: ${{ needs.parse-trigger.outputs.prompt_ref }}
+          PROMPT_PATH: ${{ needs.parse-trigger.outputs.prompt_path }}
+          OUT_FILE: prompt_file.txt
 
       # Gives the agent shell (issue #141) short-lived, single-repo-scoped
       # read/write reach into the-intern-data, without exposing the
@@ -120,7 +157,7 @@ jobs:
           exec >> "$LOG_FILE" 2>&1
           REPO_URL="https://github.com/TheDeepestSpace/the-intern-data.git"
           git config --global user.name "the-intern-bot[bot]"
-          git config --global user.email "the-intern-bot[bot]@users.noreply.github.com"
+          git config --global user.email "308992161+the-intern-bot[bot]@users.noreply.github.com"
           git config --global --add safe.directory "*"
           git config --global credential.helper '!f() { echo "username=x-access-token"; echo "password=$GH_TOKEN"; }; f'
 
@@ -158,19 +195,35 @@ jobs:
         env:
           CODEX_AUTH_JSON: ${{ secrets.CODEX_AUTH_JSON }}
 
-      # Re-parses the same triggering event (rather than consuming
-      # needs.parse-trigger.outputs.clean_text directly below) and writes the
-      # message text straight to a file instead of a step `env:` key (issue
-      # #226) — a step-level `env:` mapping referencing this content gets
-      # auto-echoed by the Actions runner as plaintext before the step's
-      # script ever runs, regardless of any stdout/stderr redirect the script
-      # itself does.
-      - name: Write clean message text to file for agent step
+      # Re-resolves the same triggering event (rather than passing the message
+      # text through a job output) and writes it straight to a file instead of
+      # a step `env:` key (issue #226) — a step-level `env:` mapping
+      # referencing this content gets auto-echoed by the Actions runner as
+      # plaintext before the step's script ever runs, regardless of any
+      # stdout/stderr redirect the script itself does.
+      - name: Write clean message text and resolved agent to files for agent step
         run: |
           exec >> "$LOG_FILE" 2>&1
-          node scripts/parse-telegram-trigger.js
+          npm ci --omit=dev --include=prod --no-audit --no-fund
+          node scripts/resolve-agent.js
         env:
-          CLEAN_TEXT_FILE: clean_text.txt
+          CLEAN_PROMPT_FILE: clean_text.txt
+          AGENT_FILE: agent.json
+
+      # Creates the isolated agent user, revokes every sudo path, snapshots
+      # scripts/ (+ node_modules, just installed above) into the root-owned
+      # $TRUSTED_DIR and fails closed if the agent user could still sudo or
+      # write runner-controlled paths (issue #421). Runs before the agent —
+      # the only untrusted code in this job. Also hands the tg-state checkout
+      # (and the restored Codex home, if any) to the agent user.
+      - name: Set up agent user isolation and workspace ownership
+        run: |
+          exec >> "$LOG_FILE" 2>&1
+          bash "$GITHUB_WORKSPACE/scripts/setup-agent-isolation.sh"
+          chown -R "$AGENT_USER:$AGENT_USER" tg-state
+          if [ -d "$CODEX_HOME" ]; then
+            chown -R "$AGENT_USER:$AGENT_USER" "$CODEX_HOME" || echo "::warning::Failed to chown Codex home to the agent user; codex exec will fail to read/write it"
+          fi
 
       - name: Run agent (fresh session with convo.md context)
         working-directory: tg-state
@@ -182,14 +235,18 @@ jobs:
           GH_TOKEN: ${{ steps.token.outputs.token }}
           GITHUB_TOKEN: ${{ steps.token.outputs.token }}
           # Let the background token refresher below (issue #145) re-mint with
-          # the same scoping the initial "Mint installation token" step above
-          # used (unscoped, since this session can act across every repo the
-          # App installation covers), once that token expires past its fixed
-          # 1hr cap.
+          # the same ACCESS scoping the initial "Mint installation token" step
+          # above used (unscoped, since this session can act across every repo
+          # the App installation covers), once that token expires past its
+          # fixed 1hr cap.
           APP_ID: ${{ secrets.APP_ID }}
           APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
           TARGET_REPO: ${{ github.repository }}
-          SCOPE_TO_REPO: 'false'
+          ACCESS: ${{ needs.parse-trigger.outputs.access }}
+          # Resolved from agentic.yaml; model/effort are not yet wired into the
+          # CLI invocations below.
+          MODEL: ${{ needs.parse-trigger.outputs.model }}
+          EFFORT: ${{ needs.parse-trigger.outputs.effort }}
           RETRY_SOURCE: telegram
           WORKFLOW_FILE: telegram-session.yml
           DISPATCH_REF: ${{ github.ref_name }}
@@ -261,11 +318,15 @@ jobs:
 
           node -e '
             const fs = require("fs");
-            let instructions = "";
-            try {
-              instructions = fs.readFileSync("../instructions/telegram.md", "utf8");
-            } catch (err) {
-              if (err.code !== "ENOENT") throw err;
+            // The agent prompt: its prompt_file (fetched above) plus the
+            // prompt_append snippets, both from agentic.yaml via agent.json.
+            const agent = JSON.parse(fs.readFileSync("../agent.json", "utf8"));
+            let instructions = agent.prompt || "";
+            if (agent.prompt_file) {
+              instructions = fs.readFileSync("../prompt_file.txt", "utf8");
+            }
+            for (const snippet of agent.prompt_append || []) {
+              instructions += `\n\n${snippet}`;
             }
 
             let style = "";
@@ -320,7 +381,8 @@ jobs:
             const replyFileNote = fileNote(process.env.REPLY_FILE_PATH || "", "The replied-to message had a file attached");
             const promptConvo = truncateForPrompt(convo);
             const prompt = `${instructions}\n\n${style}\n\nPrior Conversation Summary (from convo.md):\n${promptConvo}\n\nNew Telegram Message:\n${msg}${replyNote}${photoNote}${fileAttachNote}${replyFileNote}`;
-            fs.writeFileSync("/tmp/prompt.txt", prompt);
+            // Root-owned $RUN_DIR, not /tmp (issue #421).
+            fs.writeFileSync((process.env.RUN_DIR || "/opt/the-intern/run") + "/prompt.txt", prompt);
           '
 
           # codex exec has no --output-format json like claude; instead it streams
@@ -339,27 +401,29 @@ jobs:
               "const isError = exitCode !== \"0\" || !finalMessage.trim();",
               "fs.writeFileSync(\"/tmp/result.json\", JSON.stringify({ result: finalMessage, is_error: isError }, null, 2));",
             ];
-            fs.writeFileSync("/tmp/normalize-codex-result.js", lines.join("\n"));
+            fs.writeFileSync((process.env.RUN_DIR || "/opt/the-intern/run") + "/normalize-codex-result.js", lines.join("\n"));
           '
 
-          id -u dev >/dev/null 2>&1 || (useradd -m -s /bin/bash dev && echo '%sudo ALL=(ALL) NOPASSWD:ALL' >> /etc/sudoers)
-          chown -R dev:dev . /home/dev /tmp/prompt.txt /tmp/normalize-codex-result.js 2>/dev/null || true
+          # Agent user creation, sudo revocation and tg-state ownership
+          # happened in "Set up agent user isolation" above (issue #421).
+          # Files the agent must read live in root-owned $RUN_DIR; files the
+          # agent writes (downloads, result.json) live in its own cwd or /tmp.
 
-          # Authenticate the dev user's gh/git credential store once with the
+          # Authenticate the agent user's gh/git credential store once with the
           # token minted above (issue #145), then re-mint and rewrite it every
-          # ~45min for the duration of the agent run below — see
+          # ~30min for the duration of the agent run below — see
           # dispatcher.yml's matching steps for the full rationale. GH_TOKEN/
           # GITHUB_TOKEN are stripped from the agent's own env further down
           # (`env -u`) so its gh/git calls fall through to this refreshed
           # on-disk store instead of a stale env var (gh prefers env vars over
           # stored credentials, which would otherwise shadow every refresh).
           if command -v gh >/dev/null 2>&1; then
-            INIT_TOKEN="$GH_TOKEN" env -u GH_TOKEN -u GITHUB_TOKEN su dev -c 'echo "$INIT_TOKEN" | gh auth login --with-token && gh auth setup-git'
+            printf '%s\n' "$GH_TOKEN" | env -i PATH="$PATH" su "$AGENT_USER" -c 'gh auth login --with-token && gh auth setup-git'
           fi
 
-          # Seed the dev user's own global git identity — distinct from the
+          # Seed the agent user's own global git identity — distinct from the
           # root-owned /root/.gitconfig set for the tg-state clone earlier in
-          # this job, which the agent below (running as dev via su) never
+          # this job, which the agent below (running via su) never
           # sees. Unlike dispatcher.yml's single-target-repo runs, this
           # session isn't scoped to one repo it can set local config on, so
           # it needs a global default for any repo it clones/commits to
@@ -367,7 +431,7 @@ jobs:
           # to a session improvising one, producing a commit author
           # (missing the required [bot] suffix) GitHub couldn't resolve to
           # the bot's account.
-          su dev -c 'git config --global user.name "the-intern-bot[bot]" && git config --global user.email "the-intern-bot[bot]@users.noreply.github.com"'
+          env -i PATH="$PATH" su "$AGENT_USER" -c 'git config --global user.name "the-intern-bot[bot]" && git config --global user.email "308992161+the-intern-bot[bot]@users.noreply.github.com"'
 
           # Reset the safety-net sentinel send-telegram.js writes on a
           # successful send (issue #201) — the fallback check below only
@@ -375,32 +439,33 @@ jobs:
           # set it fresh, not a leftover from something earlier in the job.
           rm -f /tmp/telegram-sent
 
-          # Runs as this step's own (root) user, not as dev, so
-          # APP_ID/APP_PRIVATE_KEY never reach the dev user — the same
-          # untrusted context the agent CLI runs in. Killed by PID as soon as
-          # the agent process exits, before any always() cleanup steps.
-          node "$GITHUB_WORKSPACE/scripts/refresh-gh-token.js" &
+          # Runs as this step's own (root) user, not as the agent user, so
+          # APP_ID/APP_PRIVATE_KEY never reach the agent — the same
+          # untrusted context the agent CLI runs in. Started from $TRUSTED_DIR
+          # (issue #421): it keeps running while the agent does. Killed by PID
+          # as soon as the agent process exits, before any always() cleanup steps.
+          REFRESH_LOG_FILE=/var/log/gh-token-refresh.log node "$TRUSTED_DIR/scripts/refresh-gh-token.js" &
           REFRESHER_PID=$!
-          # su dev -c below runs under this step's default set -e, so a
+          # su "$AGENT_USER" -c below runs under this step's default set -e, so a
           # non-zero exit (e.g. the agent CLI failing) would skip straight
           # past the kill/wait further down and leak the refresher process.
           trap 'kill "$REFRESHER_PID" 2>/dev/null || true; wait "$REFRESHER_PID" 2>/dev/null || true' EXIT
 
-          env -u APP_ID -u APP_PRIVATE_KEY -u GH_TOKEN -u GITHUB_TOKEN su dev -c '
+          env -u APP_ID -u APP_PRIVATE_KEY -u GH_TOKEN -u GITHUB_TOKEN su "$AGENT_USER" -c '
             export CLAUDE_CODE_OAUTH_TOKEN="$CLAUDE_CODE_OAUTH_TOKEN"
             export TG_BOT_TOKEN="$TG_BOT_TOKEN"
             export CHAT_ID="$CHAT_ID"
             export REPLY_TO_MESSAGE_ID="$REPLY_TO_MESSAGE_ID"
             export BACKEND="$BACKEND"
             export DATA_REPO_TOKEN="$DATA_REPO_TOKEN"
-            export HOME="/home/dev"
+            export HOME="$AGENT_HOME"
             cd "$(pwd)"
 
-            PROMPT="$(cat /tmp/prompt.txt)"
+            PROMPT="$(cat "$RUN_DIR/prompt.txt")"
             if [ "$BACKEND" = "codex" ]; then
               codex exec --dangerously-bypass-approvals-and-sandbox --json --output-last-message /tmp/codex-final.txt "$PROMPT" > /tmp/codex-events.jsonl 2>&1
               CODEX_EXIT=$?
-              node /tmp/normalize-codex-result.js "$CODEX_EXIT" || true
+              node "$RUN_DIR/normalize-codex-result.js" "$CODEX_EXIT" || true
               cp /tmp/result.json result.json 2>/dev/null || true
             else
               claude -p "$PROMPT" --append-system-prompt "This is a one-shot headless run: no later turn will ever re-invoke you. Any background or async tool result you need must be polled to completion within this same turn, or it and the original request are permanently lost." --disallowedTools "Monitor,ScheduleWakeup,CronCreate,CronList,CronDelete" --output-format json --dangerously-skip-permissions > result.json 2>&1 || true
@@ -411,6 +476,10 @@ jobs:
           wait "$REFRESHER_PID" 2>/dev/null || true
           trap - EXIT
 
+          # Nothing the agent started may outlive its step: the root steps
+          # below carry secrets in their env (issue #421). Fails closed.
+          bash "$TRUSTED_DIR/scripts/kill-agent-processes.sh"
+
           # Safety net for a session that computed a full answer but forgot
           # (or failed) to call send-telegram.js itself before its turn ended
           # (issue #201) — that leaves the job exiting 0 with nothing ever
@@ -419,12 +488,18 @@ jobs:
           # its absence here means no send happened at all this run. Deliberately
           # not trying to tell "sent something, but not the final answer" apart
           # from "sent nothing" — any prior send is treated as sufficient.
-          if [ ! -f /tmp/telegram-sent ] && [ -n "$CHAT_ID" ]; then
-            IS_ERROR="$(jq -r 'if .is_error then "true" else "false" end' result.json 2>/dev/null || echo true)"
-            RESULT_TEXT="$(jq -r '.result // empty' result.json 2>/dev/null || true)"
+          # result.json and /tmp/telegram-sent are agent-written: root reads
+          # them only through read-agent-file.js, which accepts nothing but a
+          # plain regular file (no symlink, FIFO or device).
+          if ! node "$TRUSTED_DIR/scripts/read-agent-file.js" --exists /tmp/telegram-sent && [ -n "$CHAT_ID" ]; then
+            RESULT_JSON="$(node "$TRUSTED_DIR/scripts/read-agent-file.js" result.json 2>/dev/null || true)"
+            IS_ERROR="$(printf '%s' "$RESULT_JSON" | jq -r 'if .is_error then "true" else "false" end' 2>/dev/null || echo true)"
+            [ -n "$IS_ERROR" ] || IS_ERROR=true
+            RESULT_TEXT="$(printf '%s' "$RESULT_JSON" | jq -r '.result // empty' 2>/dev/null || true)"
             if [ "$IS_ERROR" = "false" ] && [ -n "$RESULT_TEXT" ]; then
               echo "::warning::No Telegram send detected during the session; sending its final answer as a fallback."
-              MESSAGE_TEXT="$RESULT_TEXT" node "$GITHUB_WORKSPACE/scripts/send-telegram.js" || echo "::warning::Fallback Telegram send failed."
+              rm -f /tmp/telegram-sent # may be an agent-planted symlink
+              MESSAGE_TEXT="$RESULT_TEXT" node "$TRUSTED_DIR/scripts/send-telegram.js" || echo "::warning::Fallback Telegram send failed."
             fi
           fi
 
@@ -435,17 +510,30 @@ jobs:
             echo "::warning::CHAT_ID is empty; skipping usage-limit retry handling to avoid a shared RETRY_KEY."
           else
             RESULT_FILE=result.json RETRY_KEY="telegram:${CHAT_ID}" RETRY_CHAT_ID="$CHAT_ID" \
-              node "$GITHUB_WORKSPACE/scripts/handle-agent-outcome.js"
+              node "$TRUSTED_DIR/scripts/handle-agent-outcome.js"
           fi
+
+      # Backstop for the in-step kill above: even when "Run agent" died
+      # mid-way, no agent-user process may survive into the secret-holding
+      # steps below (issue #421). Fails the job if something survives SIGKILL.
+      - name: Terminate surviving agent-user processes
+        id: kill_agent
+        if: always()
+        run: |
+          exec >> "$LOG_FILE" 2>&1
+          KILLER="$TRUSTED_DIR/scripts/kill-agent-processes.sh"
+          [ -f "$KILLER" ] || KILLER="$GITHUB_WORKSPACE/scripts/kill-agent-processes.sh"
+          [ -f "$KILLER" ] || exit 0
+          bash "$KILLER"
 
       # Runs even if the step above failed — see dispatcher.yml's matching step for
       # why a mid-run failure can still leave a rotated, single-use refresh token
       # on disk that needs writing back regardless of outcome.
       - name: Persist refreshed Codex auth.json to secret
-        if: always() && needs.parse-trigger.outputs.backend == 'codex'
+        if: always() && needs.parse-trigger.outputs.backend == 'codex' && steps.kill_agent.outcome == 'success'
         run: |
           exec >> "$LOG_FILE" 2>&1
-          node scripts/rotate-codex-auth.js persist
+          node "$TRUSTED_DIR/scripts/rotate-codex-auth.js" persist
         env:
           APP_ID: ${{ secrets.APP_ID }}
           APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
@@ -456,8 +544,19 @@ jobs:
           GH_TOKEN: ${{ secrets.DATA_REPO_TOKEN }}
         run: |
           exec >> "$LOG_FILE" 2>&1
+          # The agent owned this checkout: neutralize its .git/config and
+          # hooks before any root git command runs in it (issue #421).
+          bash "$TRUSTED_DIR/scripts/harden-git-checkout.sh" "$(pwd)"
+          # Voice calls append to the same convo.md outside this job's
+          # concurrency group (issue #427): merge it with git's union driver so
+          # a rebase keeps both sides' lines instead of conflicting. Written to
+          # .git/info/attributes (outranks any agent-planted .gitattributes)
+          # after replacing whatever the agent left at .git/info.
+          rm -rf .git/info
+          mkdir .git/info
+          printf '/convo.md merge=union\n' > .git/info/attributes
           git config user.name "the-intern-bot[bot]"
-          git config user.email "the-intern-bot[bot]@users.noreply.github.com"
+          git config user.email "308992161+the-intern-bot[bot]@users.noreply.github.com"
           git add convo.md
           if git diff --cached --quiet; then
             echo "nothing to commit"
@@ -466,36 +565,61 @@ jobs:
           git commit -m "telegram: update convo.md $(date -u +%FT%TZ)"
 
           # The concurrency group above serializes all runs of this job, but the
-          # shared `telegram` branch can still be pushed to from elsewhere (e.g. a
-          # manual push). Fetch, rebase onto the latest tip, and retry instead of
-          # losing this update to a non-fast-forward rejection.
+          # shared `telegram` branch is also pushed by voice calls and manual
+          # pushes. Fetch, rebase onto the latest tip (union-merging convo.md),
+          # and retry instead of losing this update to a non-fast-forward
+          # rejection. A rebase that still fails is aborted, never left half-done.
           for attempt in 1 2 3 4 5; do
             if git push origin telegram; then
               exit 0
             fi
             echo "::warning::Push rejected (attempt $attempt/5); fetching and rebasing before retry."
             git fetch origin telegram
-            git rebase origin/telegram
+            if ! git rebase origin/telegram; then
+              git rebase --abort || true
+              echo "::error::Rebase onto origin/telegram failed; aborted it."
+              exit 1
+            fi
           done
           echo "::error::Failed to push convo.md to telegram branch after retries."
           exit 1
 
       # Pushes whatever accumulated in $LOG_FILE (issue #224) to the-intern-data
       # (private) so a post-mortem is possible after the public log was silenced
-      # above — only runs when something in this job actually failed (failure()
-      # is true if any prior step failed and wasn't continue-on-error'd), so a
-      # successful run uploads nothing and the public log stays empty. No
+      # above — runs on every outcome (always()), redacted, never echoed to the
+      # public log, an artifact or a step summary (issue #335). No
       # natural per-repo/issue scoping here (unlike dispatcher.yml, a Telegram
       # session isn't tied to one target repo), so the run id alone keys the
       # log path.
-      - name: Upload run log on failure
-        if: failure()
+      # Best-effort by construction (issue #354): the step always exits 0 and
+      # reports its own exit code and redacted stderr to the public Actions
+      # log — a crash here used to hide its cause inside $LOG_FILE, the very
+      # file it then failed to upload.
+      - name: Upload run log
+        if: always() && steps.kill_agent.outcome == 'success'
         continue-on-error: true
         run: |
-          exec >> "$LOG_FILE" 2>&1
-          node "$GITHUB_WORKSPACE/scripts/manage-run-log.js"
+          set +e
+          : "${LOG_FILE:=/var/log/the-intern-run.log}"
+          STDERR_FILE="$(mktemp)"
+          # Setup never ran = no target code ran: the workspace copy is safe.
+          LOGGER="$TRUSTED_DIR/scripts/manage-run-log.js"
+          [ -f "$LOGGER" ] || LOGGER="$GITHUB_WORKSPACE/scripts/manage-run-log.js"
+          node "$LOGGER" >> "$LOG_FILE" 2> "$STDERR_FILE"
+          CODE=$?
+          if [ "$CODE" -ne 0 ]; then
+            echo "::warning::manage-run-log.js exited with code $CODE; the run log may not have been saved."
+          fi
+          # Only the script's own diagnostics reach the public log — $LOG_FILE
+          # itself stays private (issue #335). The sed is belt-and-braces for
+          # anything the script could not redact itself (e.g. raw stderr after
+          # node crashed outright).
+          sed -E -e 's#://[^/@[:space:]]+@#://***@#g' \
+                 -e 's#\b(gh[pousr]_|github_pat_)[A-Za-z0-9_]+#***#g' "$STDERR_FILE"
+          exit 0
         env:
-          RUN_LOG_PREFIX: telegram-session
+          RUN_LOG_TARGET: telegram-session
+          RUN_LOG_STATUS: ${{ job.status }}
           # Lets manage-run-log.js authenticate to the-intern-data (issue
           # #124), same pattern as manage-summaries.js/manage-workspace-backup.js.
           DATA_REPO_TOKEN: ${{ secrets.DATA_REPO_TOKEN }}

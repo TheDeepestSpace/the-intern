@@ -1,11 +1,12 @@
-// Nightly maintenance (issue #161): the-intern-data accumulates two branches
-// per dispatched issue/PR forever — summaries/<repo-slug>/<n> (written by
+// Nightly maintenance (issues #161, #413): the-intern-data accumulates two
+// branches per dispatched issue/PR — summaries/<repo-slug>/<n> (written by
 // manage-summaries.js) and workspace/<repo-slug>/<n> (written by
-// manage-workspace-backup.js) — and nothing ever prunes them. Once the PR
-// they were scaffolding is merged, that state has no further purpose: an
-// open or closed-but-unmerged PR (or a plain tracking issue, which never had
-// branches worth touching) may still be re-dispatched and needs its
-// resumable summary/workspace state, so only merged PRs are safe to clean up.
+// manage-workspace-backup.js). Once the target issue or PR is closed (any
+// reason: merged, closed-unmerged, or a closed issue) that state has no
+// further purpose, so both branches are deleted. Open targets are kept.
+// Anything that can't be positively resolved to "closed" (404, API error,
+// unmintable token, unmappable slug) is skipped and logged, never deleted.
+// Set DRY_RUN=1 (or pass --dry-run) to log what would be deleted.
 const { execSync } = require('child_process');
 const { resolveDataRepoRemoteUrl, redactUrl } = require('./data-repo-remote.js');
 const { getInstallationToken, getPrivateKey } = require('./mint-installation-token.js');
@@ -78,21 +79,23 @@ function authHeaders(token) {
   };
 }
 
-// A 404 means this issue number was never a PR (or the PR/repo is gone) —
-// that's a normal skip, not an error, per issue #161. Any other non-2xx is a
-// real problem the caller should surface instead of silently treating as
-// "not merged".
-async function isMergedPr(targetRepo, issueNumber, token, fetchImpl = fetch) {
-  const res = await fetchImpl(`https://api.github.com/repos/${targetRepo}/pulls/${issueNumber}`, {
+// Uses the issues endpoint, which resolves both issues and PRs (a merged PR
+// is state "closed"). Returns 'open' | 'closed' | 'not-found'; 404 (deleted
+// repo/target, other repo) is a normal skip. Any other non-2xx throws so the
+// caller never deletes on an API error.
+async function getTargetState(targetRepo, issueNumber, token, fetchImpl = fetch) {
+  const res = await fetchImpl(`https://api.github.com/repos/${targetRepo}/issues/${issueNumber}`, {
     headers: authHeaders(token),
     signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
   });
-  if (res.status === 404) return false;
+  if (res.status === 404) return 'not-found';
   if (!res.ok) {
     throw new Error(`GitHub API error checking ${targetRepo}#${issueNumber} (${res.status}): ${await res.text()}`);
   }
   const data = await res.json();
-  return data.merged === true;
+  if (data.state === 'closed') return 'closed';
+  if (data.state === 'open') return 'open';
+  throw new Error(`Unexpected state ${JSON.stringify(data.state)} for ${targetRepo}#${issueNumber}`);
 }
 
 // Returns true if the branch was actually deleted, false if it was already
@@ -121,7 +124,7 @@ async function getTokenForRepo(targetRepo, env, cache, mintFn = getInstallationT
       appId: env.APP_ID,
       privateKey: getPrivateKey(env),
       targetRepo,
-      permissions: { pull_requests: 'read' },
+      permissions: { issues: 'read', pull_requests: 'read' },
     });
   } catch (err) {
     console.warn(`::warning::Could not mint an installation token for ${targetRepo}, leaving its branches untouched: ${err.message}`);
@@ -130,12 +133,13 @@ async function getTokenForRepo(targetRepo, env, cache, mintFn = getInstallationT
   return token;
 }
 
-async function main(env = process.env, deps = {}) {
+async function main(env = process.env, deps = {}, argv = process.argv.slice(2)) {
   const {
-    isMergedPrFn = isMergedPr,
+    getTargetStateFn = getTargetState,
     deleteBranchFn = deleteBranch,
     getTokenForRepoFn = getTokenForRepo,
   } = deps;
+  const dryRun = argv.includes('--dry-run') || /^(1|true)$/i.test(env.DRY_RUN || '');
 
   let remoteUrl;
   try {
@@ -151,7 +155,7 @@ async function main(env = process.env, deps = {}) {
     return;
   }
   if (!env.APP_ID || !getPrivateKey(env)) {
-    console.error('::error::APP_ID/APP_PRIVATE_KEY secrets are required to check PR merge state.');
+    console.error('::error::APP_ID/APP_PRIVATE_KEY secrets are required to check issue/PR state.');
     process.exitCode = 1;
     return;
   }
@@ -171,36 +175,52 @@ async function main(env = process.env, deps = {}) {
   if (skippedSlugs.length > 0) {
     console.warn(`::warning::Could not recover owner/repo for ${skippedSlugs.length} branch slug(s), left untouched: ${skippedSlugs.join(', ')}`);
   }
-  console.log(`Found ${candidates.length} summaries/workspace branch group(s) across ${new Set(candidates.map((c) => c.targetRepo)).size} repo(s).`);
+  console.log(`Found ${candidates.length} summaries/workspace branch group(s) across ${new Set(candidates.map((c) => c.targetRepo)).size} repo(s).${dryRun ? ' [dry run]' : ''}`);
 
   const tokenCache = new Map();
-  let deletedBranchCount = 0;
-  let mergedPrCount = 0;
+  const counts = { closed: 0, open: 0, notFound: 0, skipped: 0, branches: 0 };
 
   for (const candidate of candidates) {
     const { targetRepo, issueNumber, branches } = candidate;
 
     const token = await getTokenForRepoFn(targetRepo, env, tokenCache);
-    if (!token) continue;
-
-    let merged;
-    try {
-      merged = await isMergedPrFn(targetRepo, issueNumber, token);
-    } catch (err) {
-      console.warn(`::warning::Could not check merge state for ${targetRepo}#${issueNumber}, leaving its branches untouched: ${err.message}`);
+    if (!token) {
+      counts.skipped++;
       continue;
     }
-    if (!merged) continue;
 
-    mergedPrCount++;
+    let state;
+    try {
+      state = await getTargetStateFn(targetRepo, issueNumber, token);
+    } catch (err) {
+      console.warn(`::warning::Could not check state for ${targetRepo}#${issueNumber}, leaving its branches untouched: ${err.message}`);
+      counts.skipped++;
+      continue;
+    }
+    if (state === 'not-found') {
+      console.log(`${targetRepo}#${issueNumber}: not found (404), leaving its branches untouched`);
+      counts.notFound++;
+      continue;
+    }
+    if (state !== 'closed') {
+      counts.open++;
+      continue;
+    }
+
+    counts.closed++;
     const deleted = [];
     for (const kind of BRANCH_KINDS) {
       const branchName = branches[kind];
       if (!branchName) continue;
+      if (dryRun) {
+        deleted.push(branchName);
+        counts.branches++;
+        continue;
+      }
       try {
         if (await deleteBranchFn(remoteUrl, branchName)) {
           deleted.push(branchName);
-          deletedBranchCount++;
+          counts.branches++;
         }
       } catch (err) {
         console.error(`::error::Failed to delete ${branchName}: ${redactUrl(err.message)}`);
@@ -208,11 +228,14 @@ async function main(env = process.env, deps = {}) {
       }
     }
     if (deleted.length > 0) {
-      console.log(`Merged PR ${targetRepo}#${issueNumber}: deleted ${deleted.join(', ')}`);
+      console.log(`Closed ${targetRepo}#${issueNumber}: ${dryRun ? 'would delete' : 'deleted'} ${deleted.join(', ')}`);
     }
   }
 
-  console.log(`Done. Deleted ${deletedBranchCount} branch(es) for ${mergedPrCount} merged PR(s).`);
+  console.log(
+    `Done${dryRun ? ' (dry run)' : ''}. ${dryRun ? 'Would delete' : 'Deleted'} ${counts.branches} branch(es) for ${counts.closed} closed target(s); ` +
+      `kept ${counts.open} open, ${counts.notFound} not found, ${counts.skipped} skipped (token/API error).`
+  );
 }
 
 if (require.main === module) {
@@ -222,4 +245,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { slugToOwnerRepo, parseCandidates, isMergedPr, deleteBranch, getTokenForRepo, main };
+module.exports = { slugToOwnerRepo, parseCandidates, getTargetState, deleteBranch, getTokenForRepo, main };

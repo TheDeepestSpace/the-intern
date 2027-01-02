@@ -5,6 +5,7 @@
 // nightly-crawl.js (driver) and manage-nightly-crawl-state.js (persistence) —
 // so every rule below can be unit tested directly.
 const crypto = require('crypto');
+const YAML = require('yaml');
 
 const DEPENDABOT_LOGIN = 'dependabot[bot]';
 const BOT_LOGIN = 'the-intern-bot[bot]';
@@ -15,9 +16,21 @@ const DAY_MS = 24 * 60 * 60 * 1000;
 // safe" for at least this long — gives upstream a window to yank a bad
 // release before it lands here.
 const CONFIRMATION_DELAY_MS = 2 * DAY_MS;
-// A conflict-fix dispatch for the same PR is not repeated within this window.
-const CONFLICT_DEDUPE_MS = DAY_MS;
+// A conflict-fix / CI-fix dispatch for the same PR (and head sha) is not
+// repeated within this window, and a failing head is only retried by the crawl
+// once it has been red this long. Slightly under 24h so a daily cron whose run
+// starts a few seconds earlier than the last one still counts as "a day later".
+const CONFLICT_DEDUPE_MS = 20 * 60 * 60 * 1000;
+const STALE_FAILURE_MS = CONFLICT_DEDUPE_MS;
+// Lifetime cap on crawl-originated ci_failure dispatches per PR (matches the
+// worker's MAX_CI_ATTEMPTS_PER_PR); persisted in state.botCi[key].attempts.
+const MAX_BOT_CI_ATTEMPTS = 10;
 const STATE_VERSION = 1;
+// Dependabot maintenance nudges (rebase request / CI-fix dispatch): at most
+// this many per PR, and a rebase request is not repeated within the window.
+const MAX_REBASE_ATTEMPTS = 3;
+const MAX_CI_FIX_ATTEMPTS = 3;
+const REBASE_DEDUPE_MS = DAY_MS;
 
 // Marker embedded in every comment the crawl posts, so a later run can tell
 // its own comments apart from the agent's / humans' without parsing prose.
@@ -28,7 +41,7 @@ function prKey(repo, number) {
 }
 
 function emptyState() {
-  return { version: STATE_VERSION, conflicts: {}, dependabot: {} };
+  return { version: STATE_VERSION, conflicts: {}, botCi: {}, dependabot: {}, depActions: {}, ciRetrigger: {} };
 }
 
 // Never falls back to an empty state on malformed input: the caller would
@@ -47,7 +60,10 @@ function parseState(raw) {
   return {
     version: STATE_VERSION,
     conflicts: parsed.conflicts && typeof parsed.conflicts === 'object' ? parsed.conflicts : {},
+    botCi: parsed.botCi && typeof parsed.botCi === 'object' ? parsed.botCi : {},
     dependabot: parsed.dependabot && typeof parsed.dependabot === 'object' ? parsed.dependabot : {},
+    depActions: parsed.depActions && typeof parsed.depActions === 'object' ? parsed.depActions : {},
+    ciRetrigger: parsed.ciRetrigger && typeof parsed.ciRetrigger === 'object' ? parsed.ciRetrigger : {},
   };
 }
 
@@ -68,23 +84,14 @@ function isConflicting(pr) {
 
 // ---------------------------------------------------------------- conflicts
 
-// Dedupe for the conflict sweep: skip when this crawl already dispatched a
-// fix for the PR in the last ~24h, or when the bot itself posted a
-// conflict-related comment in that window (the normal merge_conflict path
-// or a prior dispatch is already on it — the dispatcher's per-issue
-// concurrency queue serializes anything that still overlaps).
-function shouldDispatchConflictFix({ key, state, botComments = [], now = Date.now() }) {
+// Dedupe for the conflict sweep: skip only when this crawl itself dispatched a
+// fix for the PR within the window. Bot comments are deliberately ignored: a
+// failed agent run leaves its own "conflict" comment behind, and that must not
+// suppress the retry. (`botComments` is accepted for compatibility, unused.)
+function shouldDispatchConflictFix({ key, state, now = Date.now() }) {
   const previous = state.conflicts?.[key];
   if (previous?.dispatchedAt && now - Date.parse(previous.dispatchedAt) < CONFLICT_DEDUPE_MS) {
     return { dispatch: false, reason: `conflict fix already dispatched at ${previous.dispatchedAt}` };
-  }
-  const recent = botComments.find(
-    (c) => (c.user?.login || '').toLowerCase() === BOT_LOGIN
-      && now - Date.parse(c.created_at) < CONFLICT_DEDUPE_MS
-      && /conflict/i.test(c.body || '')
-  );
-  if (recent) {
-    return { dispatch: false, reason: `bot already commented about conflicts at ${recent.created_at}` };
   }
   return { dispatch: true, reason: null };
 }
@@ -94,6 +101,110 @@ function markConflictDispatched(state, key, now = Date.now()) {
     ...state,
     conflicts: { ...state.conflicts, [key]: { dispatchedAt: new Date(now).toISOString() } },
   };
+}
+
+// ------------------------------------------------------- bot PR CI failures
+
+/**
+ * Safety net for a bot PR whose head has been red for a while: the worker's
+ * check_suite dispatch fires once per failure, so if that agent run died the
+ * PR would stay red forever. Re-dispatch when the head commit is older than
+ * STALE_FAILURE_MS. No per-sha dedup: every crawl re-dispatches a still-red
+ * stale head, bounded by MAX_BOT_CI_ATTEMPTS per PR (persisted in state, so
+ * it survives crawl runs). Bot comments are ignored, same as for conflicts.
+ */
+function shouldDispatchBotCiFix({ key, state, headSha, headDate, now = Date.now() }) {
+  const t = Date.parse(headDate || '');
+  if (!Number.isFinite(t) || now - t < STALE_FAILURE_MS) {
+    return { dispatch: false, reason: 'head commit is recent; the worker path owns it' };
+  }
+  const attempts = Number(state.botCi?.[key]?.attempts) || 0;
+  if (attempts >= MAX_BOT_CI_ATTEMPTS) {
+    return { dispatch: false, reason: `attempt cap (${MAX_BOT_CI_ATTEMPTS} crawl dispatches for this PR) reached` };
+  }
+  return { dispatch: true, reason: null };
+}
+
+function markBotCiDispatched(state, key, headSha, now = Date.now()) {
+  const attempts = (Number(state.botCi?.[key]?.attempts) || 0) + 1;
+  return { ...state, botCi: { ...state.botCi, [key]: { sha: headSha, dispatchedAt: new Date(now).toISOString(), attempts } } };
+}
+
+// ------------------------------------------------- CI never started (#388)
+
+// Converts a GitHub Actions `paths` glob to a RegExp: `**` spans directories,
+// `*` stays within a path segment, `?` is one non-slash char.
+function globToRegExp(glob) {
+  let re = '';
+  for (let i = 0; i < glob.length; i++) {
+    const c = glob[i];
+    if (c === '*') {
+      if (glob[i + 1] === '*') {
+        i++;
+        if (glob[i + 1] === '/') { i++; re += '(?:.*/)?'; } else re += '.*';
+      } else re += '[^/]*';
+    } else if (c === '?') re += '[^/]';
+    else re += c.replace(/[.+^${}()|[\]\\]/g, '\\$&');
+  }
+  return new RegExp(`^${re}$`);
+}
+
+// GitHub semantics: patterns are evaluated in order; a `!` pattern un-matches.
+function matchesPathFilter(file, patterns) {
+  let matched = false;
+  for (const pat of patterns) {
+    const negated = pat.startsWith('!');
+    if (globToRegExp(negated ? pat.slice(1) : pat).test(file)) matched = !negated;
+  }
+  return matched;
+}
+
+/**
+ * Reads a workflow's `pull_request` trigger. Returns null when the workflow
+ * doesn't run on pull_request; otherwise `{ paths, pathsIgnore }` (null when
+ * absent). Unparseable YAML is treated as "might run" (paths: null) so a
+ * parse problem never hides a missing-CI PR.
+ */
+function parsePullRequestTrigger(yamlText) {
+  let doc;
+  try { doc = YAML.parse(yamlText); } catch { return { paths: null, pathsIgnore: null }; }
+  // YAML 1.1 parsers may read the bare key `on` as boolean true.
+  const on = doc?.on ?? doc?.[true];
+  if (on === 'pull_request') return { paths: null, pathsIgnore: null };
+  if (Array.isArray(on)) return on.includes('pull_request') ? { paths: null, pathsIgnore: null } : null;
+  if (!on || typeof on !== 'object' || !('pull_request' in on)) return null;
+  const pr = on.pull_request || {};
+  const list = (v) => (Array.isArray(v) ? v.map(String) : typeof v === 'string' ? [v] : null);
+  return { paths: list(pr.paths), pathsIgnore: list(pr['paths-ignore']) };
+}
+
+/** Would a pull_request workflow with this trigger run for a PR touching `files`? */
+function triggerCoversFiles(trigger, files) {
+  if (!trigger) return false;
+  if (trigger.paths) return files.some((f) => matchesPathFilter(f, trigger.paths));
+  if (trigger.pathsIgnore) return files.some((f) => !matchesPathFilter(f, trigger.pathsIgnore));
+  return true;
+}
+
+/** True when at least one of `triggers` (from parsePullRequestTrigger) covers `files`. */
+function anyWorkflowCovers(triggers, files) {
+  return triggers.some((t) => triggerCoversFiles(t, files));
+}
+
+/**
+ * Decides what to do about a bot PR whose head has no workflow runs at all.
+ * `covered` = some PR-triggered workflow's path filter matches the changed
+ * files. Retriggers at most once per head sha.
+ */
+function decideCiRetrigger({ key, state, headSha, covered }) {
+  if (!covered) return { action: 'no-ci-expected' };
+  const prev = state.ciRetrigger?.[key];
+  if (prev?.sha === headSha) return { action: 'never-started', retriggeredAt: prev.at };
+  return { action: 'retrigger' };
+}
+
+function markCiRetriggered(state, key, headSha, now = Date.now()) {
+  return { ...state, ciRetrigger: { ...state.ciRetrigger, [key]: { sha: headSha, at: new Date(now).toISOString() } } };
 }
 
 // --------------------------------------------------------------- dependabot
@@ -226,6 +337,11 @@ function isCiGreen({ checkRuns = [], combinedStatus = null } = {}) {
   return { green: true, reason: null };
 }
 
+// No check runs and no commit statuses at all: distinct from green/pending.
+function hasNoCi({ checkRuns = [], combinedStatus = null } = {}) {
+  return checkRuns.length === 0 && !(combinedStatus?.total_count > 0);
+}
+
 // True only for a definite failure on the head commit. Running checks, or no
 // checks at all, are not failures: there is nothing to investigate yet.
 function isCiFailing({ checkRuns = [], combinedStatus = null } = {}) {
@@ -235,14 +351,101 @@ function isCiFailing({ checkRuns = [], combinedStatus = null } = {}) {
 
 const CI_FAILURE_MARKER = '<!-- the-intern-nightly-crawl:ci-failure -->';
 
-function ciFailureComment() {
-  return `${CI_FAILURE_MARKER}\n@the-intern-bot CI is failing on this Dependabot PR. Please investigate and resolve if possible.`;
+// Conclusions that say "the run didn't give a verdict" (infra, timeout,
+// cancelled, needs approval) rather than "the code is broken": a rerun is the
+// remedy, so they never dispatch the agent.
+const RERUNNABLE_CONCLUSIONS = new Set(['timed_out', 'cancelled', 'startup_failure', 'stale', 'action_required']);
+
+/**
+ * Splits the head commit's failures into `failing` (a definite failure an
+ * agent could fix) and `rerunnable` (infra/flaky-looking). Legacy commit
+ * statuses in failure/error state count as failing.
+ */
+function classifyCiFailures({ checkRuns = [], combinedStatus = null } = {}) {
+  const done = checkRuns.filter((c) => c.status === 'completed');
+  const failing = done.filter((c) => c.conclusion === 'failure').map((c) => c.name);
+  const rerunnable = done.filter((c) => RERUNNABLE_CONCLUSIONS.has(c.conclusion)).map((c) => c.name);
+  if (combinedStatus?.total_count > 0) {
+    for (const st of combinedStatus.statuses || []) {
+      if (st.state === 'failure' || st.state === 'error') failing.push(st.context);
+    }
+    if ((combinedStatus.state === 'failure' || combinedStatus.state === 'error') && !(combinedStatus.statuses || []).length) {
+      failing.push('commit status');
+    }
+  }
+  return { failing, rerunnable };
 }
 
-// Asked at most once per PR, ever: any earlier comment carrying the marker
-// means the investigation was already requested.
+/** Builds the comment body asking the bot to fix the listed failing checks on `sha`. */
+function ciFailureComment({ checks = [], sha = '' } = {}) {
+  const names = checks.length ? ` Failing check${checks.length === 1 ? '' : 's'}: ${checks.map((c) => `\`${c}\``).join(', ')}.` : '';
+  const at = sha ? ` (head ${sha.slice(0, 7)})` : '';
+  return `${CI_FAILURE_MARKER}\n@the-intern-bot CI is failing on this Dependabot PR${at}.${names} Please investigate the failure and push a fix to this branch if it is caused by the dependency update.`;
+}
+
+// Kept for callers that only want to know whether the crawl ever asked.
 function hasCiFailureRequest(comments = []) {
   return comments.some((c) => (c.body || '').includes(CI_FAILURE_MARKER));
+}
+
+/** True if the PR needs Dependabot to rebase it: behind base or conflicting. */
+function needsRebase(pr) {
+  return pr.mergeable_state === 'behind' || isConflicting(pr);
+}
+
+const REBASE_COMMENT = '@dependabot rebase';
+
+/**
+ * `action` is the PR's depActions record: { rebaseAttempts, lastRebaseAt }.
+ */
+function shouldRequestRebase({ action = {}, now = Date.now() }) {
+  const attempts = action.rebaseAttempts || 0;
+  if (attempts >= MAX_REBASE_ATTEMPTS) return { request: false, reason: `rebase attempt cap reached (${attempts})` };
+  if (action.lastRebaseAt && now - Date.parse(action.lastRebaseAt) < REBASE_DEDUPE_MS) {
+    return { request: false, reason: `rebase already requested at ${action.lastRebaseAt}` };
+  }
+  return { request: true, reason: null };
+}
+
+/**
+ * At most MAX_CI_FIX_ATTEMPTS in total per PR (no per-sha dedup). `action`
+ * holds { ciFixAttempts, ciFixShas: [...] }.
+ */
+function shouldDispatchCiFix({ action = {}, headSha, now = Date.now() }) {
+  if ((action.ciFixAttempts || 0) >= MAX_CI_FIX_ATTEMPTS) return { dispatch: false, reason: `CI-fix attempt cap reached (${action.ciFixAttempts})` };
+  return { dispatch: true, reason: null };
+}
+
+/** Returns a new state with `depActions[key]` replaced by `fn(existing)`. */
+function patchAction(state, key, fn) {
+  const existing = state.depActions?.[key] || {};
+  return { ...state, depActions: { ...state.depActions, [key]: fn(existing) } };
+}
+
+/** Records a rebase request (attempt count and timestamp) for the PR `key`. */
+function markRebaseRequested(state, key, now = Date.now()) {
+  return patchAction(state, key, (a) => ({ ...a, rebaseAttempts: (a.rebaseAttempts || 0) + 1, lastRebaseAt: new Date(now).toISOString() }));
+}
+
+/**
+ * The PR no longer needs a rebase: forget the attempts so a later conflict
+ * starts with a fresh budget.
+ */
+function clearRebaseState(state, key) {
+  const existing = state.depActions?.[key];
+  if (!existing || (!existing.rebaseAttempts && !existing.lastRebaseAt)) return state;
+  const { rebaseAttempts, lastRebaseAt, ...rest } = existing;
+  return { ...state, depActions: { ...state.depActions, [key]: rest } };
+}
+
+/** Records a CI-fix dispatch for `headSha` against the PR `key`. */
+function markCiFixDispatched(state, key, headSha, now = Date.now()) {
+  return patchAction(state, key, (a) => ({
+    ...a,
+    ciFixAttempts: (a.ciFixAttempts || 0) + 1,
+    ciFixShas: [...(a.ciFixShas || []), headSha],
+    lastCiFixAt: new Date(now).toISOString(),
+  }));
 }
 
 const MERGEABLE_STATES_OK = new Set(['clean', 'has_hooks']);
@@ -335,7 +538,7 @@ function pruneState(state, openKeys, crawledRepos) {
   const filter = (obj) => Object.fromEntries(
     Object.entries(obj || {}).filter(([k]) => keep.has(k) || !crawled.has(repoOf(k)))
   );
-  return { ...state, conflicts: filter(state.conflicts), dependabot: filter(state.dependabot) };
+  return { ...state, conflicts: filter(state.conflicts), botCi: filter(state.botCi), dependabot: filter(state.dependabot), depActions: filter(state.depActions), ciRetrigger: filter(state.ciRetrigger) };
 }
 
 // ------------------------------------------------------------------- report
@@ -366,15 +569,24 @@ function buildReport(events, { runUrl = '', date = new Date() } = {}) {
   const pending = events.pending || [];
   const errors = events.errors || [];
   const conflicts = events.conflicts || [];
+  const rebases = events.rebases || [];
+  const ciFixes = events.ciFixes || [];
+  const ciRetriggered = events.ciRetriggered || [];
+  const ciNeverStarted = events.ciNeverStarted || [];
+  const noCiExpected = events.noCiExpected || [];
   const dateLabel = new Date(date).toISOString().slice(0, 10);
-  const shouldSend = merged.length + flagged.length + confirmed.length + conflicts.length > 0;
-  const flagOnly = flagged.length > 0 && merged.length + confirmed.length + conflicts.length === 0;
+  const shouldSend = merged.length + flagged.length + confirmed.length + conflicts.length + rebases.length + ciFixes.length + ciRetriggered.length + ciNeverStarted.length > 0;
+  const flagOnly = flagged.length > 0 && merged.length + confirmed.length + conflicts.length + rebases.length + ciFixes.length + ciRetriggered.length + ciNeverStarted.length === 0;
 
   const subjectParts = [];
   if (merged.length) subjectParts.push(`${merged.length} merged`);
   if (flagged.length) subjectParts.push(`${flagged.length} suspicious`);
   if (confirmed.length) subjectParts.push(`${confirmed.length} confirmed`);
   if (conflicts.length) subjectParts.push(`${conflicts.length} conflict fix${conflicts.length === 1 ? '' : 'es'}`);
+  if (rebases.length) subjectParts.push(`${rebases.length} rebase${rebases.length === 1 ? '' : 's'} requested`);
+  if (ciFixes.length) subjectParts.push(`${ciFixes.length} CI fix${ciFixes.length === 1 ? '' : 'es'} dispatched`);
+  if (ciRetriggered.length) subjectParts.push(`${ciRetriggered.length} CI retrigger${ciRetriggered.length === 1 ? '' : 's'}`);
+  if (ciNeverStarted.length) subjectParts.push(`${ciNeverStarted.length} CI never started`);
   const subject = `[the-intern] nightly crawl ${dateLabel}: ${subjectParts.join(', ') || 'nothing to report'}`;
 
   const sections = [];
@@ -389,6 +601,22 @@ function buildReport(events, { runUrl = '', date = new Date() } = {}) {
   }
   if (conflicts.length) {
     sections.push(`🔧 Conflict fixes dispatched (${conflicts.length})\n${conflicts.map((c) => `- ${c.key}\n  ${c.url}`).join('\n')}`);
+  }
+  if (rebases.length) {
+    sections.push(`🔁 @dependabot rebase requested (${rebases.length})\n${rebases.map((c) => `- ${c.key} (${c.reason})\n  ${c.url}`).join('\n')}`);
+  }
+  if (ciFixes.length) {
+    sections.push(`🩹 CI failure dispatched to the-intern (${ciFixes.length})\n${ciFixes.map((c) => `- ${c.key}: ${(c.checks || []).join(', ') || 'failing checks'}\n  ${c.url}`).join('\n')}`);
+  }
+  const ciLine = (c) => `- ${c.key}${c.sha ? ` (${c.sha.slice(0, 7)})` : ''}${c.openedBy ? ` opened by ${c.openedBy}` : ''}${c.headCommitter ? `, head by ${c.headCommitter}` : ''}\n  ${c.url}`;
+  if (ciRetriggered.length) {
+    sections.push(`♻️ CI retriggered via close/reopen (${ciRetriggered.length})\n${ciRetriggered.map(ciLine).join('\n')}`);
+  }
+  if (ciNeverStarted.length) {
+    sections.push(`🚨 CI never started after retrigger (${ciNeverStarted.length})\n${ciNeverStarted.map(ciLine).join('\n')}`);
+  }
+  if (noCiExpected.length) {
+    sections.push(`no CI expected (path-filtered) (${noCiExpected.length})\n${noCiExpected.map((c) => `- ${c.key}\n  ${c.url}`).join('\n')}`);
   }
   if (pending.length) {
     sections.push(`⏳ Waiting (${pending.length})\n${pending.map((i) => `- ${i.key}: ${describeUpdate(i)} — ${i.reason}`).join('\n')}`);
@@ -405,6 +633,10 @@ function buildReport(events, { runUrl = '', date = new Date() } = {}) {
     flagged.length ? `⚠️ suspicious: ${flagged.map((i) => `${i.key} (${describeUpdate(i)})`).join(', ')}` : null,
     confirmed.length ? `🕑 confirmed: ${confirmed.map((i) => i.key).join(', ')}` : null,
     conflicts.length ? `🔧 conflict fixes: ${conflicts.map((c) => c.key).join(', ')}` : null,
+    rebases.length ? `🔁 rebase requested: ${rebases.map((c) => c.key).join(', ')}` : null,
+    ciFixes.length ? `🩹 CI fix dispatched: ${ciFixes.map((c) => c.key).join(', ')}` : null,
+    ciRetriggered.length ? `♻️ CI retriggered: ${ciRetriggered.map((c) => c.key).join(', ')}` : null,
+    ciNeverStarted.length ? `🚨 CI never started after retrigger: ${ciNeverStarted.map((c) => c.key).join(', ')}` : null,
     errors.length ? `❌ errors: ${errors.length}` : null,
     runUrl ? `Run: ${runUrl}` : null,
   ].filter(Boolean).join('\n');
@@ -445,13 +677,35 @@ module.exports = {
   isConflicting,
   shouldDispatchConflictFix,
   markConflictDispatched,
+  shouldDispatchBotCiFix,
+  markBotCiDispatched,
+  globToRegExp,
+  matchesPathFilter,
+  parsePullRequestTrigger,
+  triggerCoversFiles,
+  anyWorkflowCovers,
+  decideCiRetrigger,
+  markCiRetriggered,
+  STALE_FAILURE_MS,
+  MAX_BOT_CI_ATTEMPTS,
   parseDependabotTitle,
   classifyDependabotPr,
   computeDiffHash,
   needsReview,
   parseVerdict,
   isCiGreen,
+  hasNoCi,
   isCiFailing,
+  classifyCiFailures,
+  needsRebase,
+  REBASE_COMMENT,
+  MAX_REBASE_ATTEMPTS,
+  MAX_CI_FIX_ATTEMPTS,
+  shouldRequestRebase,
+  shouldDispatchCiFix,
+  markRebaseRequested,
+  clearRebaseState,
+  markCiFixDispatched,
   CI_FAILURE_MARKER,
   ciFailureComment,
   hasCiFailureRequest,

@@ -176,14 +176,14 @@ describe('main (orchestration)', () => {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   });
 
-  it('errors out up front when ANTHROPIC_API_KEY is missing', async () => {
+  it('errors out up front when ANTHROPIC_ACCESS_TOKEN is missing', async () => {
     await main({}, {});
     expect(process.exitCode).toBe(1);
   });
 
   it('errors out up front when the-intern-data remote is not configured', async () => {
     delete process.env.DATA_REPO_REMOTE_URL;
-    await main({ ANTHROPIC_API_KEY: 'key' }, {});
+    await main({ ANTHROPIC_ACCESS_TOKEN: 'key' }, {});
     expect(process.exitCode).toBe(1);
   });
 
@@ -193,7 +193,7 @@ describe('main (orchestration)', () => {
       throw new Error('network blip');
     });
 
-    await main({ ANTHROPIC_API_KEY: 'key' }, { fetchModelsFn });
+    await main({ ANTHROPIC_ACCESS_TOKEN: 'key' }, { fetchModelsFn });
 
     expect(process.exitCode).toBe(1);
     const check = path.join(tmpRoot, 'check');
@@ -204,14 +204,14 @@ describe('main (orchestration)', () => {
 
   it('fails loudly on an empty models list instead of writing an empty table', async () => {
     seedRemote(dataRemoteDir, tmpRoot, 'seed', '# the-intern-data\n');
-    await main({ ANTHROPIC_API_KEY: 'key' }, { fetchModelsFn: fakeFetchModelsFn([]) });
+    await main({ ANTHROPIC_ACCESS_TOKEN: 'key' }, { fetchModelsFn: fakeFetchModelsFn([]) });
     expect(process.exitCode).toBe(1);
   });
 
   it('pushes the update directly to the default branch when it is unprotected', async () => {
     seedRemote(dataRemoteDir, tmpRoot, 'seed', '# the-intern-data\n\nOne line description.\n');
 
-    await main({ ANTHROPIC_API_KEY: 'key' }, { fetchModelsFn: fakeFetchModelsFn() });
+    await main({ ANTHROPIC_ACCESS_TOKEN: 'key' }, { fetchModelsFn: fakeFetchModelsFn() });
 
     expect(process.exitCode).toBe(0);
     const check = path.join(tmpRoot, 'check');
@@ -232,10 +232,10 @@ describe('main (orchestration)', () => {
   it('is a true no-op on a second run with no upstream model changes', async () => {
     seedRemote(dataRemoteDir, tmpRoot, 'seed', '# the-intern-data\n');
 
-    await main({ ANTHROPIC_API_KEY: 'key' }, { fetchModelsFn: fakeFetchModelsFn() });
+    await main({ ANTHROPIC_ACCESS_TOKEN: 'key' }, { fetchModelsFn: fakeFetchModelsFn() });
     const shaAfterFirst = sh('git rev-parse main', dataRemoteDir);
 
-    await main({ ANTHROPIC_API_KEY: 'key' }, { fetchModelsFn: fakeFetchModelsFn() });
+    await main({ ANTHROPIC_ACCESS_TOKEN: 'key' }, { fetchModelsFn: fakeFetchModelsFn() });
     const shaAfterSecond = sh('git rev-parse main', dataRemoteDir);
 
     expect(process.exitCode).toBe(0);
@@ -261,7 +261,7 @@ describe('main (orchestration)', () => {
     });
 
     await main(
-      { ANTHROPIC_API_KEY: 'key', DATA_REPO_TOKEN: 'tok' },
+      { ANTHROPIC_ACCESS_TOKEN: 'key', DATA_REPO_TOKEN: 'tok' },
       { fetchModelsFn: fakeFetchModelsFn(), createPullRequestFn, mergePullRequestFn }
     );
 
@@ -291,7 +291,7 @@ describe('main (orchestration)', () => {
     });
 
     await main(
-      { ANTHROPIC_API_KEY: 'key', DATA_REPO_TOKEN: 'tok' },
+      { ANTHROPIC_ACCESS_TOKEN: 'key', DATA_REPO_TOKEN: 'tok' },
       { fetchModelsFn: fakeFetchModelsFn(), createPullRequestFn, mergePullRequestFn }
     );
 
@@ -305,7 +305,7 @@ describe('main (orchestration)', () => {
     protectBranch(dataRemoteDir, 'main');
     delete process.env.DATA_REPO_TOKEN;
 
-    await main({ ANTHROPIC_API_KEY: 'key' }, { fetchModelsFn: fakeFetchModelsFn() });
+    await main({ ANTHROPIC_ACCESS_TOKEN: 'key' }, { fetchModelsFn: fakeFetchModelsFn() });
 
     expect(process.exitCode).toBe(1);
   });

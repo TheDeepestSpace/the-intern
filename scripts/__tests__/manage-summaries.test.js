@@ -285,6 +285,56 @@ describe('manage-summaries', () => {
       expect(latest).toContain('result B');
     });
 
+    it('never mutates the caller\'s checkout: files, branch and index stay intact (regression for #359)', async () => {
+      // The dispatcher runs `manage-summaries.js save` at the workspace root —
+      // the agent-infra checkout whose scripts/ the later "Upload run log"
+      // step still needs. An in-place `checkout --orphan` + `git rm -rf .`
+      // used to delete every tracked file there, so manage-run-log.js was
+      // gone (MODULE_NOT_FOUND) by the time that step ran.
+      const work = newWorkDir('work-save-untouched');
+      process.chdir(work);
+
+      await saveSummary('acme/widgets', '21', 'first prompt', 'first result');
+      expect(process.exitCode).toBe(0);
+      // A second save from the same checkout also exercises the retry path
+      // (non-fast-forward against the branch the first save pushed).
+      await saveSummary('acme/widgets', '21', 'second prompt', 'second result');
+      expect(process.exitCode).toBe(0);
+
+      expect(sh('git rev-parse --abbrev-ref HEAD', work)).toBe('main');
+      expect(fs.existsSync(path.join(work, 'README.md'))).toBe(true);
+      expect(fs.existsSync(path.join(work, 'summaries'))).toBe(false);
+      expect(sh('git status --porcelain', work)).toBe('');
+      // No stray worktree or local summaries branch left behind either.
+      expect(sh('git worktree list', work).split('\n')).toHaveLength(1);
+      expect(sh('git branch --list "summaries/*"', work)).toBe('');
+    });
+
+    it('leaves the checkout intact when the branch was already fetched locally (dispatcher fetch-then-save order)', async () => {
+      // The dispatcher's "Fetch prior session summary context" step creates the
+      // local summaries branch before "Commit session summary" runs, which used
+      // to make the save take the plain `git checkout <branch>` path — swapping
+      // the workspace tree out just as destructively as the orphan path.
+      const seeder = newWorkDir('work-save-seed');
+      process.chdir(seeder);
+      await saveSummary('acme/widgets', '22', 'seed prompt', 'seed result');
+      expect(process.exitCode).toBe(0);
+
+      const work = newWorkDir('work-fetch-then-save');
+      process.chdir(work);
+      expect(await fetchSummary('acme/widgets', '22')).toContain('seed result');
+      await saveSummary('acme/widgets', '22', 'second prompt', 'second result');
+      expect(process.exitCode).toBe(0);
+
+      expect(sh('git rev-parse --abbrev-ref HEAD', work)).toBe('main');
+      expect(fs.existsSync(path.join(work, 'README.md'))).toBe(true);
+      expect(fs.existsSync(path.join(work, 'summaries'))).toBe(false);
+      expect(sh('git status --porcelain', work)).toBe('');
+
+      const files = sh('git ls-tree -r --name-only summaries/acme-widgets/22', dataRemoteDir);
+      expect(files.split('\n').filter(f => f.endsWith('.md'))).toHaveLength(2);
+    });
+
     it('surfaces a genuine push failure (not non-fast-forward) instead of retrying forever', async () => {
       const work = newWorkDir('work-save-bad-remote');
       process.chdir(work);

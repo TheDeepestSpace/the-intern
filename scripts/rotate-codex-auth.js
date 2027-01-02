@@ -1,6 +1,7 @@
 const fs = require('fs');
 const path = require('path');
 const { getInstallationToken, getPrivateKey } = require('./mint-installation-token.js');
+const { readAgentFileIfExists } = require('./lib/agent-file.js');
 
 // Codex CLI (personal-account login) rewrites access_token/refresh_token into
 // auth.json on every proactive refresh (~every 8 days) and on any 401. Our
@@ -57,7 +58,18 @@ function restore() {
 
 async function persist() {
   const authPath = getAuthPath();
-  if (!fs.existsSync(authPath)) {
+  // Root reads this from an agent-owned directory: a symlink (the file or any
+  // parent) could point the upload at a root-only file. Read once, up front,
+  // through the shared guard.
+  let raw;
+  try {
+    raw = readAgentFileIfExists(authPath, { maxBytes: 1024 * 1024 });
+  } catch (err) {
+    console.error(`${authPath} is not a plain file; refusing to persist it (${err.message}).`);
+    process.exitCode = 1;
+    return;
+  }
+  if (raw === null) {
     console.log(`No auth.json at ${authPath}; nothing to persist (restore likely failed).`);
     return;
   }
@@ -86,7 +98,6 @@ async function persist() {
   }
   console.log(`::add-mask::${token}`);
 
-  const raw = fs.readFileSync(authPath, 'utf8');
   let parsed;
   try {
     parsed = JSON.parse(raw);
