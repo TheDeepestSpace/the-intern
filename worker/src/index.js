@@ -8,6 +8,7 @@ import {
   route,
   resolveAgent,
   eventFromWebhook,
+  isReplayedComment,
   matchRelays,
   explainRelays,
   eventFromTelegram,
@@ -192,6 +193,12 @@ async function handleGitHub(request, env) {
   // Likewise, a push has no comment author.
   if (eventType === 'push') {
     return handlePush(payload, env, request.headers.get('X-GitHub-Delivery') || '');
+  }
+
+  // Ahead of every comment/review flow (system reviewers included): only a new
+  // one from its own author may start a run.
+  if (isReplayedComment(eventType, payload)) {
+    return new Response('ignored: not a new comment or review from its author', { status: 200 });
   }
 
   // Likewise, a review by a reviewer some `review` trigger names (CodeRabbit)

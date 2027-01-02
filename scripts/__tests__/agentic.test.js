@@ -386,14 +386,26 @@ describe('cutover behaviours (issue #273)', () => {
     expect(() => resolveAction(spec, 'specage_reviewer', match, 'dispatch agent to implement issue', {})).toThrow(/no action/);
   });
 
+  it('drops replayed or third-party comment and review events', () => {
+    const item = { user: { login: 'a' }, body: '@the-intern-bot x' };
+    for (const [type, fresh, stale] of [['issue_comment', 'created', 'edited'], ['pull_request_review_comment', 'created', 'deleted'], ['pull_request_review', 'submitted', 'dismissed']]) {
+      const send = (action, sender) => eventFromWebhook(spec, type, { action, sender: { login: sender }, comment: item, review: item });
+      expect(send(fresh, 'a')).not.toBeNull();
+      expect(send(stale, 'a')).toBeNull();
+      expect(send(fresh, 'b')).toBeNull();
+    }
+  });
+
   it('normalizes GitHub webhook payloads consistently for the worker and the workflows', () => {
     const bot = 'the-intern-bot[bot]';
     const ic = eventFromWebhook(spec, 'issue_comment', {
+      action: 'created', sender: { login: 'alice' },
       repository: { full_name: 'A/b' }, comment: { user: { login: 'alice' }, body: 'hi' }, issue: { number: 4, user: { login: bot }, pull_request: {} },
     });
     expect(ic).toMatchObject({ kind: 'comment', repo: 'A/b', author: 'alice', on: 'pr', issue_number: 4, body: 'hi', implicit: true });
-    expect(eventFromWebhook(spec, 'issue_comment', { comment: { user: { login: bot }, body: 'x' }, issue: { number: 4, user: { login: bot } } }).implicit).toBe(false);
+    expect(eventFromWebhook(spec, 'issue_comment', { action: 'created', sender: { login: bot }, comment: { user: { login: bot }, body: 'x' }, issue: { number: 4, user: { login: bot } } }).implicit).toBe(false);
     expect(eventFromWebhook(spec, 'pull_request_review_comment', {
+      action: 'created', sender: { login: 'a' },
       repository: { full_name: 'A/b' }, comment: { id: 9, user: { login: 'a' }, body: 'x' }, pull_request: { number: 2, user: { login: 'z' } },
     })).toMatchObject({ on: 'review_thread', comment_id: 9, issue_number: 2, implicit: false });
     expect(eventFromWebhook(spec, 'push', {
@@ -488,9 +500,9 @@ describe('comment trigger: head_branch route', () => {
   });
   it('eventFromWebhook takes the head ref from the payload or the worker-fetched one', () => {
     const s = spec2();
-    const review = { action: 'submitted', review: { user: { login: 'a' }, body: '', state: 'CHANGES_REQUESTED' }, pull_request: { number: 3, user: { login: 'b' }, head: { ref: 'specage/y' } }, repository: { full_name: 'Acme/proj' } };
+    const review = { action: 'submitted', sender: { login: 'a' }, review: { user: { login: 'a' }, body: '', state: 'CHANGES_REQUESTED' }, pull_request: { number: 3, user: { login: 'b' }, head: { ref: 'specage/y' } }, repository: { full_name: 'Acme/proj' } };
     expect(eventFromWebhook(s, 'pull_request_review', review)).toMatchObject({ head_ref: 'specage/y', review_state: 'changes_requested' });
-    const ic = { comment: { user: { login: 'a' }, body: 'x' }, issue: { number: 3, pull_request: {} }, repository: { full_name: 'Acme/proj' } };
+    const ic = { action: 'created', sender: { login: 'a' }, comment: { user: { login: 'a' }, body: 'x' }, issue: { number: 3, pull_request: {} }, repository: { full_name: 'Acme/proj' } };
     expect(eventFromWebhook(s, 'issue_comment', ic, { head_ref: 'specage/z' }).head_ref).toBe('specage/z');
   });
 });
