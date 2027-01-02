@@ -16,7 +16,10 @@ import {
   headBranchRoutes,
   headBranchMatches,
   parseDuration,
+  flyOrgForRepo,
+  flyRepoRegistered,
 } from './agentic.generated.js';
+import { handleFlyRegister, handleFlyRequest } from './fly.js';
 
 // agentic.yaml, re-validated once per isolate (fail closed: an invalid spec
 // means every routed request answers 500 and nothing is dispatched).
@@ -104,6 +107,23 @@ export default {
     const url = new URL(request.url);
     if (url.pathname === '/telegram') {
       return handleTelegram(request, env);
+    }
+    // Fly.io broker for dispatched agents (worker/src/fly.js, issue #433).
+    if (url.pathname === '/fly/register' || url.pathname === '/fly') {
+      let spec;
+      try {
+        spec = getSpec(env);
+      } catch (err) {
+        return new Response(`agentic spec unavailable: ${err.message}`, { status: 500 });
+      }
+      const deps = {
+        spec,
+        flyOrgForRepo,
+        flyRepoRegistered,
+        appJwt: () => mintAppJwt(env.APP_ID, normalizeKey(getPrivateKey(env))),
+        now: () => Date.now(),
+      };
+      return url.pathname === '/fly/register' ? handleFlyRegister(request, env, deps) : handleFlyRequest(request, env, deps);
     }
     return handleGitHub(request, env);
   },

@@ -11,11 +11,16 @@ pure), collector (`scripts/repo-schedules.js`), state branch I/O
 `github-actions[bot]` dispatch caller in `agentic.yaml`. Owner decisions on the
 original open questions are folded in below.
 
-## Schema: `.the-intern/schedules.yaml` (default branch only)
+## Schema: `schedules:` in `.the-intern/config.yaml` (default branch only)
+
+Jobs live under the `schedules:` key of the repo's unified config file
+([repo-config.md](repo-config.md)). The old standalone
+`.the-intern/schedules.yaml` (`version: 1` + `jobs:`) is still read, with a
+deprecation warning, when `config.yaml` is absent.
 
 ```yaml
 version: 1
-jobs:
+schedules:
   - name: daily-generator        # [a-z0-9_-], unique in the file
     cron: '0 3 * * *'            # 5-field UTC; must fire at most hourly
     prompt_file: .the-intern/prompts/daily-generator.md   # path in this repo
@@ -44,7 +49,8 @@ Per tick:
    owner/repo, no wildcards, default-deny; empty = nothing runs). Installing
    the app and adding a file is not enough. Archived repos are skipped.
 2. For each, with a read-only token scoped to that repo (contents only), read
-   `.the-intern/schedules.yaml` **at the default branch head**. Absent = skip
+   `.the-intern/config.yaml` (else the legacy `.the-intern/schedules.yaml`)
+   **at the default branch head**. Absent, or no `schedules:` key = skip
    silently. A repo that can't be read this tick keeps its state and is retried.
 3. `planTick()`: validate; compute due jobs; apply the per-tick cap (default 5; the rest
    stay due and go next tick).
@@ -122,10 +128,10 @@ session itself, though, should reuse `dispatcher.yml`'s `dispatch_agent` path
 
 ## Example (tbgwaf, doc only)
 
-`.the-intern/schedules.yaml`:
+`.the-intern/config.yaml`:
 ```yaml
 version: 1
-jobs:
+schedules:
   - name: urban-generator
     cron: '0 3 * * *'
     prompt_file: .the-intern/prompts/urban-generator.md

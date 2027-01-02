@@ -1,6 +1,7 @@
 // Hourly collector for cross-repo scheduled jobs (docs/repo-schedules.md).
 // Per tick: for each repo in agentic.yaml `repo_schedules.repos` (default-deny),
-// read .the-intern/schedules.yaml at its default branch, plan which jobs are due
+// read the `schedules:` key of .the-intern/config.yaml at its default branch
+// (falling back to the deprecated .the-intern/schedules.yaml), plan which jobs are due
 // (lib/repo-schedules.js, pure), persist job state to the orphan
 // `repo-schedules` branch of the-intern-data BEFORE dispatching (at-most-once),
 // then fire dispatcher.yml once per due job (dispatch_agent hop) and report
@@ -32,8 +33,8 @@ async function gh(token, url, { method = 'GET', body } = {}, fetchImpl = fetch) 
   return res;
 }
 
-// Reads one allowlisted repo: default branch, schedules file at that branch's
-// head. Never throws: a failure becomes { file: { error } }
+// Reads one allowlisted repo: default branch, config.yaml (else the legacy
+// schedules.yaml) at that branch's head. Never throws: a failure becomes { file: { error } }
 // so one broken repo cannot stop the tick.
 async function readRepo(repo, token, deps = {}) {
   const f = deps.fetchImpl || fetch;
@@ -43,12 +44,21 @@ async function readRepo(repo, token, deps = {}) {
     const meta = await info.json();
     if (meta.archived || meta.disabled) return { repo, defaultBranch: meta.default_branch, file: { absent: true } };
     const defaultBranch = meta.default_branch;
-    const res = await gh(token, `/repos/${repo}/contents/${rs.SCHEDULES_PATH}?ref=${encodeURIComponent(defaultBranch)}`,
-      {}, (u, o) => f(u, { ...o, headers: { ...o.headers, Accept: 'application/vnd.github.raw+json' } }));
-    if (res.status === 404 || res.status === 409) return { repo, defaultBranch, file: { absent: true } };
-    if (!res.ok) throw new Error(`${rs.SCHEDULES_PATH} -> ${res.status}`);
-    const text = await res.text();
-    return { repo, defaultBranch, file: { text } };
+    const raw = (u, o) => f(u, { ...o, headers: { ...o.headers, Accept: 'application/vnd.github.raw+json' } });
+    const read = async (p) => {
+      const res = await gh(token, `/repos/${repo}/contents/${p}?ref=${encodeURIComponent(defaultBranch)}`, {}, raw);
+      if (res.status === 404 || res.status === 409) return null;
+      if (!res.ok) throw new Error(`${p} -> ${res.status}`);
+      return res.text();
+    };
+    const text = await read(rs.CONFIG_PATH);
+    if (text !== null) return { repo, defaultBranch, file: { text } };
+    // Deprecated: the old standalone schedules file, read only when
+    // config.yaml is absent (config.yaml always wins).
+    const legacy = await read(rs.SCHEDULES_PATH);
+    if (legacy === null) return { repo, defaultBranch, file: { absent: true } };
+    (deps.warn || console.error)(`::warning::${repo}: ${rs.SCHEDULES_PATH} is deprecated; move its jobs under \`schedules:\` in ${rs.CONFIG_PATH}`);
+    return { repo, defaultBranch, file: { text: legacy, legacy: true } };
   } catch (err) {
     return { repo, defaultBranch: '', file: { error: err.message } };
   }

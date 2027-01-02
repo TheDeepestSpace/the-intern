@@ -141,6 +141,21 @@ list by `scripts/refresh-gh-token.js`):
   project = adding it to `repos:`); owners outside `repos:`/`allowed_owners`
   are refused. Any unresolvable entry fails the run — never a partial scope.
 
+### Per-repo config and Fly.io access
+
+Target repos configure the-intern in one file, `.the-intern/config.yaml`, read
+only from their default branch ([the-intern/docs/repo-config.md](the-intern/docs/repo-config.md)):
+`schedules:` (cross-repo scheduled jobs; replaces `.the-intern/schedules.yaml`)
+and `fly:` (Fly org for the Fly broker).
+
+Dispatched agents reach their repo's Fly.io org through `intern-fly`. This is a
+deterministic broker in the worker that holds the org tokens (agents never see
+them) and authenticates each run by its GitHub Actions OIDC token. Access is
+read-only by default. `fly=write` on a dispatch comment written by
+`fly.grant_user` themself allows write ops on apps named `<prefix>-pr-<N>*` for
+that run. Orgs are registered in `agentic.yaml` `fly.orgs`. Setup, scoping and
+audit: [the-intern/docs/fly-broker.md](the-intern/docs/fly-broker.md).
+
 ### Agent-user isolation
 
 Every agent-running job isolates the agent CLI and all target code (e.g.
@@ -365,6 +380,7 @@ when all are set.
 | `TG_WEBHOOK_SECRET` | Telegram `secret_token`, checked on `/telegram` |
 | `ALLOWED_TG_USER_ID` | Numeric Telegram user id allowed to message the bot |
 | `ALLOWED_TG_CHAT_ID` | Optional extra restriction to one chat id (leave unset to disable; a blank value fails closed) |
+| `FLY_TOKEN_<SLUG>` | Optional: Fly org token per `agentic.yaml` `fly.orgs` entry (`my-org` → `FLY_TOKEN_MY_ORG`), used only by the Fly broker |
 
 ### App permissions needed on target repos
 

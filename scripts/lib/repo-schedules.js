@@ -1,10 +1,12 @@
 'use strict';
 // Pure logic for cross-repo scheduled jobs (the-intern/docs/repo-schedules.md):
-// validate a repo's `.the-intern/schedules.yaml`, decide which jobs are due, and
-// plan one collector tick. No I/O: the collector feeds it file text and state.
+// validate the `schedules:` key of a repo's `.the-intern/config.yaml` (or the
+// legacy `.the-intern/schedules.yaml`), decide which jobs are due, and plan one
+// collector tick. No I/O: the collector feeds it file text and state.
 const YAML = require('yaml');
+const { CONFIG_PATH, LEGACY_SCHEDULES_PATH, parseRepoConfig } = require('./repo-config');
 
-const SCHEDULES_PATH = '.the-intern/schedules.yaml';
+const SCHEDULES_PATH = LEGACY_SCHEDULES_PATH;
 const BACKENDS = ['claude', 'codex', 'agy'];
 const NAME_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 const PROMPT_PATH_RE = /^(?!\/)(?!.*\.\.)[\w.\/-]+$/;
@@ -81,21 +83,15 @@ function minIntervalMinutes(cron) {
   return min;
 }
 
-// Returns { jobs: [normalised], errors: [string] }. Any error means the whole
-// file is rejected (fail closed) and reported to the owner.
-function parseSchedulesFile(text) {
-  const errors = [];
-  let doc;
-  try { doc = YAML.parse(text); } catch (e) { return { jobs: [], errors: [`invalid YAML: ${e.message.split('\n')[0]}`] }; }
-  if (!doc || typeof doc !== 'object' || Array.isArray(doc)) return { jobs: [], errors: ['top level must be a mapping'] };
-  for (const k of Object.keys(doc)) if (!['version', 'jobs'].includes(k)) errors.push(`unknown top-level key "${k}"`);
-  if (doc.version !== 1) errors.push('version must be 1');
-  if (!Array.isArray(doc.jobs) || doc.jobs.length === 0) { errors.push('jobs must be a non-empty list'); return { jobs: [], errors }; }
-  if (doc.jobs.length > MAX_JOBS_PER_REPO) errors.push(`at most ${MAX_JOBS_PER_REPO} jobs per repo`);
+// Validates a job list (`schedules:` in config.yaml, `jobs:` in the legacy
+// file), pushing to errors; `where` prefixes each error.
+function parseJobList(list, where, errors) {
+  if (!Array.isArray(list) || list.length === 0) { errors.push(`${where} must be a non-empty list`); return []; }
+  if (list.length > MAX_JOBS_PER_REPO) errors.push(`at most ${MAX_JOBS_PER_REPO} jobs per repo`);
   const seen = new Set();
   const jobs = [];
-  doc.jobs.forEach((j, i) => {
-    const w = `jobs[${i}]`;
+  list.forEach((j, i) => {
+    const w = `${where}[${i}]`;
     if (!j || typeof j !== 'object' || Array.isArray(j)) { errors.push(`${w}: must be a mapping`); return; }
     for (const k of Object.keys(j)) {
       if (!['name', 'cron', 'prompt_file', 'backend', 'model', 'timeout', 'access'].includes(k)) errors.push(`${w}: unknown key "${k}" (secrets and other repos cannot be declared)`);
@@ -121,7 +117,34 @@ function parseSchedulesFile(text) {
       timeoutMinutes: timeout, access: j.access || DEFAULT_ACCESS,
     });
   });
+  return jobs;
+}
+
+// Legacy `.the-intern/schedules.yaml` ({version: 1, jobs: [...]}). Returns
+// { jobs: [normalised], errors: [string] }. Any error means the whole file is
+// rejected (fail closed) and reported to the owner.
+function parseSchedulesFile(text) {
+  const errors = [];
+  let doc;
+  try { doc = YAML.parse(text); } catch (e) { return { jobs: [], errors: [`invalid YAML: ${e.message.split('\n')[0]}`] }; }
+  if (!doc || typeof doc !== 'object' || Array.isArray(doc)) return { jobs: [], errors: ['top level must be a mapping'] };
+  for (const k of Object.keys(doc)) if (!['version', 'jobs'].includes(k)) errors.push(`unknown top-level key "${k}"`);
+  if (doc.version !== 1) errors.push('version must be 1');
+  const jobs = parseJobList(doc.jobs, 'jobs', errors);
   return errors.length ? { jobs: [], errors } : { jobs, errors: [] };
+}
+
+// `.the-intern/config.yaml`: the `schedules:` key is the job list. Returns
+// { jobs, errors, absent } — absent (no `schedules:` key) means no jobs, the
+// same as a missing file. An invalid envelope (unknown key, bad version)
+// rejects the schedules too, fail closed.
+function parseConfigSchedules(text) {
+  const { config, errors } = parseRepoConfig(text);
+  if (errors.length) return { jobs: [], errors, absent: false };
+  if (config.schedules === undefined || config.schedules === null) return { jobs: [], errors: [], absent: true };
+  const errs = [];
+  const jobs = parseJobList(config.schedules, 'schedules', errs);
+  return errs.length ? { jobs: [], errors: errs, absent: false } : { jobs, errors: [], absent: false };
 }
 
 const jobKey = (repo, name) => `${repo}#${name}`;
@@ -141,7 +164,8 @@ function dueDecision(job, entry, now) {
   return { action: 'run', fire };
 }
 
-// repos: [{ repo, defaultBranch, file: {text}|{absent:true}|{error} }]
+// repos: [{ repo, defaultBranch, file: {text, legacy?}|{absent:true}|{error} }]
+// (`legacy: true` = the text is the old schedules.yaml, else config.yaml)
 // (only allowlisted repos: agentic.yaml repo_schedules.repos). Returns
 // { dispatches, state, reports } — state is a new object; reports are
 // owner-facing strings (invalid files, cap hits, missed runs).
@@ -158,14 +182,16 @@ function planTick({ repos, state = {}, now = Date.now(), maxJobsPerTick = 5 }) {
   };
   for (const r of repos) {
     if (!r.file || r.file.error) continue; // unreadable this tick: keep state, retry next tick
-    if (r.file.absent) { prune(r.repo, new Set()); delete invalid[r.repo]; continue; }
-    const { jobs, errors } = parseSchedulesFile(r.file.text);
+    const parsed = r.file.absent ? { absent: true, jobs: [], errors: [] }
+      : r.file.legacy ? parseSchedulesFile(r.file.text) : parseConfigSchedules(r.file.text);
+    if (parsed.absent) { prune(r.repo, new Set()); delete invalid[r.repo]; continue; }
+    const { jobs, errors } = parsed;
     if (errors.length) {
       // Once per distinct error set, not hourly.
       const sig = errors.join('; ');
       if (invalid[r.repo] !== sig) {
         invalid[r.repo] = sig;
-        reports.push(`${r.repo}: invalid ${SCHEDULES_PATH} on ${r.defaultBranch}: ${sig}`);
+        reports.push(`${r.repo}: invalid ${r.file.legacy ? SCHEDULES_PATH : CONFIG_PATH} on ${r.defaultBranch}: ${sig}`);
       }
       continue;
     }
@@ -200,6 +226,7 @@ function markDispatchFailed(state, key) {
 }
 
 module.exports = {
-  SCHEDULES_PATH, INVALID_KEY, parseCron, lastFireAt, minIntervalMinutes, parseSchedulesFile, dueDecision, planTick, jobKey,
+  SCHEDULES_PATH, CONFIG_PATH, INVALID_KEY, parseCron, lastFireAt, minIntervalMinutes, parseSchedulesFile, parseConfigSchedules,
+  dueDecision, planTick, jobKey,
   markDispatchFailed,
 };

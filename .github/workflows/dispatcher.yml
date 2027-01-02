@@ -320,8 +320,12 @@ jobs:
     # contents: write is no longer needed here — session summaries and
     # pending-retries both persist to the-intern-data via a static
     # DATA_REPO_TOKEN secret (issue #124), not this job's own GITHUB_TOKEN.
+    # id-token: write is for the Fly broker (issue #433, fly-broker.js): root
+    # steps mint this run's OIDC tokens; ACTIONS_ID_TOKEN_REQUEST_* is stripped
+    # from every agent-user environment (see "Run agent").
     permissions:
       contents: read
+      id-token: write
     # Per-issue serialization (queue: max) keeps a review and a follow-up comment on
     # the same PR from racing on checkout/push. codex-backend runs additionally need
     # global serialization: codex proactively rotates its own refresh token in place,
@@ -453,6 +457,26 @@ jobs:
           RUN_STATUS_MODEL: ${{ needs.detect-image.outputs.model }}
           GITHUB_TOKEN: ${{ github.token }}
           DATA_REPO_TOKEN: ${{ secrets.DATA_REPO_TOKEN }}
+
+      # Fly.io broker (issue #433, the-intern/docs/fly-broker.md): registers
+      # this run with the worker, which derives the Fly org (target repo's
+      # .the-intern/config.yaml on its default branch) and the access level
+      # (read; write only if the dispatch comment was the owner's own and says
+      # fly=write). Must run before any target code: the register audience is
+      # minted only here. Best effort — writes fly_status.json either way.
+      - name: Register run with the Fly broker
+        if: needs.detect-image.outputs.target_repo != '' && vars.FLY_BROKER_URL != ''
+        continue-on-error: true
+        run: |
+          exec >> "$LOG_FILE" 2>&1
+          node scripts/fly-broker.js register
+        env:
+          FLY_BROKER_URL: ${{ vars.FLY_BROKER_URL }}
+          TARGET_REPO: ${{ needs.detect-image.outputs.target_repo }}
+          ISSUE_NUMBER: ${{ needs.detect-image.outputs.issue_number }}
+          EVENT_TYPE: ${{ needs.detect-image.outputs.event_type }}
+          COMMENT_ID: ${{ needs.detect-image.outputs.comment_id }}
+          OUT_FILE: fly_status.json
 
       - name: Fetch prior session summary context
         id: summary_context
@@ -627,6 +651,7 @@ jobs:
           ISSUE_NUMBER: ${{ needs.detect-image.outputs.issue_number }}
           WORKSPACE_RESTORED: ${{ steps.workspace_restore.outputs.restored }}
           AGENT_ACTIONS_FILE: /tmp/agent-actions.jsonl
+          FLY_BROKER_URL: ${{ vars.FLY_BROKER_URL }}
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_ADMIN_CHAT_ID: ${{ secrets.TG_ADMIN_CHAT_ID }}
           RETRY_KEY: dispatcher:${{ needs.detect-image.outputs.target_repo }}${{ needs.detect-image.outputs.issue_number != '' && format('#{0}', needs.detect-image.outputs.issue_number) || '' }}
@@ -658,6 +683,7 @@ jobs:
           PROMPT_FILE_TEXT=../prompt_file.txt \
           STYLE_FILE=../instructions/shared-style.md \
           PRIOR_SUMMARY_FILE=../prior_summary.txt \
+          FLY_STATUS_FILE=../fly_status.json \
           SCRIPTS_DIR="$GITHUB_WORKSPACE/scripts" \
           OUT_FILE="$RUN_DIR/prompt.txt" MODEL_OUT_FILE="$RUN_DIR/model.txt" \
             node "$TRUSTED_DIR/scripts/assemble-prompt.js"
@@ -814,6 +840,8 @@ jobs:
               "date -u +%Y-%m-%dT%H:%M:%SZ > /tmp/stop_hook_session_start.txt 2>/dev/null || true",
               // gh shim (scripts/gh-wrapper.js) stamps the backend/model header on agent comments.
               `export PATH=${runDir}/gh/bin:$PATH`,
+              // intern-fly (Fly broker client, issue #433), when enabled for this run.
+              `if [ -x ${runDir}/fly/bin/intern-fly ]; then export PATH=${runDir}/fly/bin:$PATH; fi`,
               `PROMPT=\"$(cat ${runDir}/prompt.txt)\"`,
               ...(modelSetupLine ? [modelSetupLine] : []),
               "set +e",
@@ -854,7 +882,26 @@ jobs:
           # su "$AGENT_USER" -c below runs under this step's default set -e, so a
           # non-zero exit (e.g. the agent CLI failing) would skip straight
           # past the kill/wait further down and leak the refresher process.
-          trap '[ -n "$REFRESHER_PID" ] && { kill "$REFRESHER_PID" 2>/dev/null || true; wait "$REFRESHER_PID" 2>/dev/null || true; }' EXIT
+
+          # Fly broker (issue #433): when the worker enabled Fly for this run,
+          # install the intern-fly helper and keep a fresh agent-audience OIDC
+          # token in root-owned $RUN_DIR/fly (agent-readable, not writable).
+          # The refresher runs as root from $TRUSTED_DIR; the agent never gets
+          # ACTIONS_ID_TOKEN_REQUEST_* (stripped from the su env below).
+          FLY_REFRESHER_PID=""
+          if [ -f ../fly_status.json ] && node -e 'process.exit(JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).enabled ? 0 : 1)' ../fly_status.json 2>/dev/null; then
+            mkdir -p "$RUN_DIR/fly" && chmod 0755 "$RUN_DIR/fly"
+            install -m 0644 ../fly_status.json "$RUN_DIR/fly/status.json"
+            if node "$TRUSTED_DIR/scripts/intern-fly.js" --install "$RUN_DIR/fly" "$FLY_BROKER_URL" "$RUN_DIR/fly/token" "$RUN_DIR/fly/status.json" >/dev/null \
+              && TOKEN_FILE="$RUN_DIR/fly/token" node "$TRUSTED_DIR/scripts/fly-broker.js" once; then
+              TOKEN_FILE="$RUN_DIR/fly/token" node "$TRUSTED_DIR/scripts/fly-broker.js" refresh &
+              FLY_REFRESHER_PID=$!
+            else
+              echo "::warning::Fly broker helper setup failed; the agent runs without intern-fly"
+              rm -rf "$RUN_DIR/fly"
+            fi
+          fi
+          trap '[ -n "$REFRESHER_PID" ] && { kill "$REFRESHER_PID" 2>/dev/null || true; wait "$REFRESHER_PID" 2>/dev/null || true; }; [ -n "$FLY_REFRESHER_PID" ] && { kill "$FLY_REFRESHER_PID" 2>/dev/null || true; wait "$FLY_REFRESHER_PID" 2>/dev/null || true; }' EXIT
 
           # gh shim: every comment/review body the agent posts via gh gets the
           # backend/model header; the "Stamp headers" step below sweeps up the rest.
@@ -864,12 +911,19 @@ jobs:
           date -u +%Y-%m-%dT%H:%M:%SZ > "$RUN_DIR/sweep-since.txt"
           node "$TRUSTED_DIR/scripts/install-gh-wrapper.js" "$RUN_DIR/gh" >/dev/null
 
-          env -u TG_BOT_TOKEN -u TG_ADMIN_CHAT_ID -u DATA_REPO_TOKEN -u APP_ID -u APP_PRIVATE_KEY -u GH_TOKEN -u GITHUB_TOKEN su "$AGENT_USER" -c "$RUN_DIR/run-agent.sh"
+          env -u TG_BOT_TOKEN -u TG_ADMIN_CHAT_ID -u DATA_REPO_TOKEN -u APP_ID -u APP_PRIVATE_KEY -u GH_TOKEN -u GITHUB_TOKEN \
+            -u ACTIONS_ID_TOKEN_REQUEST_URL -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u FLY_BROKER_URL \
+            su "$AGENT_USER" -c "$RUN_DIR/run-agent.sh"
 
           if [ -n "$REFRESHER_PID" ]; then
             kill "$REFRESHER_PID" 2>/dev/null || true
             wait "$REFRESHER_PID" 2>/dev/null || true
           fi
+          if [ -n "$FLY_REFRESHER_PID" ]; then
+            kill "$FLY_REFRESHER_PID" 2>/dev/null || true
+            wait "$FLY_REFRESHER_PID" 2>/dev/null || true
+          fi
+          rm -f "$RUN_DIR/fly/token"
           trap - EXIT
 
           # Nothing the agent started may outlive its step: the root steps

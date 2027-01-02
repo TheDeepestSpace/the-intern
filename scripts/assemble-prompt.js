@@ -86,6 +86,23 @@ function actionsBlock(agent, env) {
   return `${lines.join('\n')}\n\n`;
 }
 
+// Fly.io broker note (the-intern/docs/fly-broker.md): only when the worker
+// enabled Fly for this run (FLY_STATUS_FILE, written by fly-broker.js register).
+function flyBlock(env) {
+  let st = null;
+  try { st = JSON.parse(readOr(env.FLY_STATUS_FILE, '') || 'null'); } catch { st = null; }
+  if (!st || !st.enabled) return '';
+  const lines = [
+    `Fly.io: this repo's Fly org (${st.org}) is reachable through the \`intern-fly\` command (run \`intern-fly help\`). Use it when debugging: \`intern-fly apps\`, \`status <app>\`, \`crash <app>\`, \`logs <app>\`, \`releases <app>\`. There is no Fly token and no flyctl login; don't look for one.`,
+  ];
+  if (st.level === 'write') {
+    lines.push(`You have write access for this run, limited to apps named ${st.write_prefix} or ${st.write_prefix}-<suffix> (create/destroy apps, create/start/stop/restart/scale/destroy machines; at most ${st.limits?.max_apps_per_pr} apps and ${st.limits?.max_machines_per_pr} machines). Production apps, secrets and volumes stay read-only. Destroy what you no longer need.`);
+  } else {
+    lines.push(`Your access is read-only. If the task needs a write (a test app/machine for this PR), don't work around it: comment on this issue/PR with what you need (op, app, why) and stop; the owner re-dispatches with \`fly=write\`.`);
+  }
+  return `${lines.join('\n')}\n\n`;
+}
+
 function assemble(env = process.env) {
   const agent = JSON.parse(readOr(env.AGENT_FILE, '') || 'null');
   if (!agent) throw new Error('AGENT_FILE is missing or empty');
@@ -115,6 +132,7 @@ function assemble(env = process.env) {
   }
   prompt += dispatchBlock(agent);
   prompt += actionsBlock(agent, env);
+  prompt += flyBlock(env);
   // Reviewers are read-only and report through the harness: the shared style
   // (open PRs, request reviews, post comments) and the author's prior-run
   // summary would only pull them off the task.
@@ -148,4 +166,4 @@ if (require.main === module) {
   }
 }
 
-module.exports = { assemble, specageBlock, accessLine, dispatchBlock, actionsBlock };
+module.exports = { assemble, specageBlock, accessLine, dispatchBlock, actionsBlock, flyBlock };

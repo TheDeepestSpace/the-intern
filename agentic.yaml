@@ -60,11 +60,25 @@ dispatch:
       prompts:
         - { repo: $target, paths: ['.the-intern/prompts/*'], refs: ['$default'] }
       inline_prompt: false
-# Repos whose `.the-intern/schedules.yaml` the hourly collector may read and run
+# Repos whose `.the-intern/config.yaml` `schedules:` the hourly collector may read and run
 # (default-deny: installing the app and adding a file is not enough). Entries
 # are aliases from `repos` or owner/repo; no wildcards. Onboarding = a PR here.
 repo_schedules:
   repos: [tbgwaf]
+# Fly.io broker (the-intern/docs/fly-broker.md): the worker holds one Fly
+# token per org below (worker secret FLY_TOKEN_<SLUG>, e.g. FLY_TOKEN_MY_ORG
+# for `my-org`) and runs a fixed menu of Fly operations for dispatched agents;
+# agents never see a token. A repo gets Fly access only if its
+# `.the-intern/config.yaml` (default branch) names an org listed here for it
+# (default-deny). Read-only by default; `fly=write` on a dispatch comment
+# written by `grant_user` themself (never a bot/app) raises that one run to
+# write access for apps under its PR's prefix. Onboarding = a PR here.
+fly:
+  grant_user: TheDeepestSpace
+  orgs: {}
+  # orgs:
+  #   <fly-org-slug>: { repos: [tbgwaf] }
+  limits: { max_apps_per_pr: 2, max_machines_per_pr: 4, requests_per_minute: 30, requests_per_run: 600 }
 # Relays: a push to a data repo touching `paths` fires workflow_dispatch on a
 # workflow elsewhere (inputs: repo, sha, project = the branch's @project
 # capture); all per-entry logic lives in that workflow. `author` is the
@@ -98,7 +112,7 @@ agents:
   # requests (CI failure, CodeRabbit review, merge conflict) and manual
   # workflow_dispatch runs of dispatcher.yml.
   # Grammar: optional backend keyword (claude|codex|agy) right after the
-  # mention, then a leading run of model=/effort=/backend= tokens, then
+  # mention, then a leading run of model=/effort=/backend=/fly= tokens, then
   # free-text request; free text can never name a repo. The prompt below is the
   # static preamble; the runtime-assembled parts live in
   # scripts/assemble-prompt.js (workspace-restore note, inline-review-thread
@@ -109,7 +123,7 @@ agents:
       comment:
         verb: '*'
         on: [issue, pr, review_thread]
-        params: { backend: string, model: string, effort: string }
+        params: { backend: string, model: string, effort: string, fly: string }
     access:
       repos:
         - { name: $trigger.comment.repo, scope: read/write }

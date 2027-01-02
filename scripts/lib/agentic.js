@@ -35,7 +35,7 @@ const AGENT_KEYS = ['trigger', 'access', 'prompt', 'prompt_file', 'prompt_append
   'effort', 'timeout', 'limits', 'actions', 'permissions', 'secrets', 'network', 'tools',
   'request', 'job', 'concurrency', 'settings', 'save_report'];
 const DEFAULT_KEYS = ['backend', 'model', 'effort', 'timeout', 'limits'];
-const TOP_KEYS = ['version', 'bot', 'defaults', 'repos', 'allowed_owners', 'prompt_repos', 'snippets', 'dispatch', 'repo_schedules', 'relays', 'review', 'agents'];
+const TOP_KEYS = ['version', 'bot', 'defaults', 'repos', 'allowed_owners', 'prompt_repos', 'snippets', 'dispatch', 'repo_schedules', 'fly', 'relays', 'review', 'agents'];
 const REPO_RE = /^[\w.-]+\/[\w.-]+$/;
 const VAR_RE = /\$([a-z_][a-z0-9_]*(?:\.[a-z_][a-z0-9_]*)*)/gi;
 const ONLY_VAR_RE = /^\$([a-z_][a-z0-9_]*(?:\.[a-z_][a-z0-9_]*)*)$/i;
@@ -707,7 +707,7 @@ function validateDispatch(spec, errors) {
 }
 
 // --- repo_schedules: allowlist for cross-repo scheduled jobs ----------------
-// Repos whose `.the-intern/schedules.yaml` the hourly collector may read and run
+// Repos whose `.the-intern/config.yaml` `schedules:` the hourly collector may read and run
 // (docs/repo-schedules.md). Default-deny: installing the app and adding a file
 // is not enough. Entries are aliases or owner/repo; no wildcards.
 function validateRepoSchedules(spec, errors) {
@@ -730,6 +730,82 @@ function repoScheduleRepos(spec) {
     if (!out.some(o => lc(o) === lc(full))) out.push(full);
   }
   return out;
+}
+
+// --- fly: registry for the Fly.io broker (the-intern/docs/fly-broker.md) ----
+// Which Fly orgs the worker holds a token for (worker secret
+// FLY_TOKEN_<SLUG>, see flyTokenSecretName) and which repos may use each. A
+// repo's `.the-intern/config.yaml` `fly.org` must name an org listed here for
+// that repo; anything else gets no Fly access (default-deny). `grant_user` is
+// the only GitHub user whose own dispatch comment can grant `fly=write`.
+const FLY_ORG_RE = /^[a-z0-9][a-z0-9-]{0,62}$/;
+const FLY_LIMIT_DEFAULTS = {
+  max_apps_per_pr: 2, max_machines_per_pr: 4, max_cpus: 2, max_memory_mb: 2048,
+  requests_per_minute: 30, requests_per_run: 600,
+};
+const FLY_LIMIT_MAX = {
+  max_apps_per_pr: 10, max_machines_per_pr: 20, max_cpus: 16, max_memory_mb: 32768,
+  requests_per_minute: 120, requests_per_run: 5000,
+};
+function validateFly(spec, errors) {
+  const f = spec.fly;
+  if (!isObj(f)) { errors.push('fly: must be a map'); spec.fly = {}; return; }
+  unknownKeys(f, ['grant_user', 'orgs', 'limits'], 'fly', errors);
+  if (f.grant_user !== undefined && (typeof f.grant_user !== 'string' || !/^[A-Za-z0-9-]+$/.test(f.grant_user))) {
+    errors.push('fly.grant_user: must be a GitHub user login (no bots/apps)');
+  }
+  if (f.orgs !== undefined) {
+    if (!isObj(f.orgs)) errors.push('fly.orgs: must be a map of org slug -> { repos }');
+    else for (const [org, o] of Object.entries(f.orgs)) {
+      const w = `fly.orgs.${org}`;
+      if (!FLY_ORG_RE.test(org)) errors.push(`${w}: org slug must be lowercase letters, digits or -`);
+      if (!isObj(o)) { errors.push(`${w}: must be a map`); continue; }
+      unknownKeys(o, ['repos'], w, errors);
+      if (!Array.isArray(o.repos) || !o.repos.length) { errors.push(`${w}.repos: must be a non-empty list`); continue; }
+      o.repos.forEach((r, i) => {
+        if (typeof r !== 'string' || !(r in spec.repos || REPO_RE.test(r))) errors.push(`${w}.repos[${i}]: undefined repo alias or owner/repo '${r}'`);
+        else if (!allowedOwners(spec).has(lc(String(spec.repos[r] || r).split('/')[0]))) errors.push(`${w}.repos[${i}]: owner of '${r}' is not allowlisted`);
+      });
+    }
+    if (isObj(f.orgs) && Object.keys(f.orgs).length && f.grant_user === undefined) errors.push('fly.grant_user: required when fly.orgs is set');
+  }
+  if (f.limits !== undefined) {
+    if (!isObj(f.limits)) errors.push('fly.limits: must be a map');
+    else {
+      unknownKeys(f.limits, Object.keys(FLY_LIMIT_DEFAULTS), 'fly.limits', errors);
+      for (const [k, v] of Object.entries(f.limits)) {
+        if (!(k in FLY_LIMIT_MAX)) continue;
+        if (!Number.isInteger(v) || v < 1 || v > FLY_LIMIT_MAX[k]) errors.push(`fly.limits.${k}: integer 1-${FLY_LIMIT_MAX[k]}`);
+      }
+    }
+  }
+}
+
+// The worker secret holding an org's Fly token: FLY_TOKEN_<SLUG upper, - -> _>.
+function flyTokenSecretName(org) {
+  return `FLY_TOKEN_${String(org).toUpperCase().replace(/[^A-Z0-9]/g, '_')}`;
+}
+
+// Registered Fly access for owner/repo claiming `org` (from its config.yaml),
+// or null when that org is not registered for that repo (default-deny).
+function flyOrgForRepo(spec, repo, org) {
+  const f = spec.fly || {};
+  if (typeof org !== 'string' || !isObj(f.orgs) || !Object.prototype.hasOwnProperty.call(f.orgs, org)) return null;
+  const repos = (f.orgs[org].repos || []).map(r => lc(spec.repos[r] || r));
+  if (!repos.includes(lc(repo))) return null;
+  return {
+    org,
+    grant_user: f.grant_user || null,
+    token_secret: flyTokenSecretName(org),
+    limits: { ...FLY_LIMIT_DEFAULTS, ...(f.limits || {}) },
+  };
+}
+
+// Whether any Fly org is registered for owner/repo (cheap pre-check).
+function flyRepoRegistered(spec, repo) {
+  const f = spec.fly || {};
+  if (!isObj(f.orgs)) return false;
+  return Object.keys(f.orgs).some(org => flyOrgForRepo(spec, repo, org));
 }
 
 // alias | owner/repo | owner/* against a concrete owner/repo.
@@ -925,6 +1001,7 @@ function loadSpecObject(raw) {
     snippets: raw.snippets || {},
     dispatch: raw.dispatch || {},
     repo_schedules: raw.repo_schedules || {},
+    fly: raw.fly || {},
     relays: raw.relays || {},
     review: raw.review || {},
     agents: raw.agents || {},
@@ -957,6 +1034,7 @@ function loadSpecObject(raw) {
   }
   validateDispatch(spec, errors);
   validateRepoSchedules(spec, errors);
+  validateFly(spec, errors);
   for (const [name, agent] of Object.entries(spec.agents)) validateAgent(name, agent, spec, errors);
   if (!errors.length) checkAmbiguity(spec, errors);
   return { spec: errors.length ? null : spec, errors };
@@ -1669,4 +1747,5 @@ function eventFromTelegram(message) {
 module.exports = {
   loadSpecObject, matchRelays, explainRelays, matchAgent, route, resolveAgent, resolveAction, explain, accessAllows, branchPattern,
   parseDuration, eventFromWebhook, eventFromTelegram, eventFromSystem, eventFromDispatch, normalizeDispatch, systemActors, headBranchRoutes, headBranchMatches, botLogin, ALL_REPOS, JOBS, repoScheduleRepos,
+  flyOrgForRepo, flyRepoRegistered, flyTokenSecretName, FLY_LIMIT_DEFAULTS,
 };
