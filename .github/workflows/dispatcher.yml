@@ -735,6 +735,7 @@ jobs:
             const {
               buildModelFlag,
               buildCodexModelFlag,
+              DEFAULT_CODEX_MODEL,
             } = require(path.join(agentInfraDir, "scripts", "build-model-flag.js"));
 
             let claudeModelFlag = "";
@@ -765,7 +766,7 @@ jobs:
             // never the effort (there is no effort= plumbing to backend=codex yet; this
             // keeps that a deliberate follow-up rather than an accidental side effect of
             // this change).
-            const codexModelFlags = `${codexModelFlag || "-c model=\\\"gpt-5.6-sol\\\""} -c model_reasoning_effort=\\\"xhigh\\\"`;
+            const codexModelFlags = `${codexModelFlag || `-c model=\\\"${DEFAULT_CODEX_MODEL}\\\"`} -c model_reasoning_effort=\\\"xhigh\\\"`;
 
             const runDir = process.env.RUN_DIR || "/opt/the-intern/run";
             const targetDir = JSON.stringify(process.env.TARGET_DIR);
@@ -1106,9 +1107,10 @@ jobs:
         env:
           USAGE_BACKEND: ${{ needs.detect-image.outputs.backend }}
           USAGE_MODEL: ${{ needs.detect-image.outputs.model }}
-          # handle-agent-outcome.js never fails the step, so a usage-limited
-          # run would otherwise be recorded as a plain success.
-          USAGE_STATUS: ${{ steps.run_agent.outputs.outcome == 'limited' && 'limited' || job.status }}
+          # handle-agent-outcome.js never fails the step, so a usage-limited or
+          # failed run would otherwise be recorded as a plain success (the
+          # job only fails at its last step).
+          USAGE_STATUS: ${{ steps.run_agent.outputs.outcome == 'limited' && 'limited' || steps.run_agent.outputs.outcome == 'failed' && 'failure' || job.status }}
           DATA_REPO_TOKEN: ${{ secrets.DATA_REPO_TOKEN }}
 
       # Removes this run from the live table on any outcome (issue #406); also
@@ -1167,12 +1169,23 @@ jobs:
           RUN_LOG_ISSUE: ${{ needs.detect-image.outputs.issue_number }}
           RUN_LOG_BACKEND: ${{ needs.detect-image.outputs.backend }}
           RUN_LOG_MODEL: ${{ needs.detect-image.outputs.model }}
-          # handle-agent-outcome.js never fails the step, so a usage-limited
-          # run would otherwise be recorded as a plain success.
-          RUN_LOG_STATUS: ${{ steps.run_agent.outputs.outcome == 'limited' && 'limited' || job.status }}
+          # handle-agent-outcome.js never fails the step, so a usage-limited or
+          # failed run would otherwise be recorded as a plain success (the
+          # job only fails at its last step).
+          RUN_LOG_STATUS: ${{ steps.run_agent.outputs.outcome == 'limited' && 'limited' || steps.run_agent.outputs.outcome == 'failed' && 'failure' || job.status }}
           # Lets manage-run-log.js authenticate to the-intern-data (issue
           # #124), same pattern as manage-summaries.js/manage-workspace-backup.js.
           DATA_REPO_TOKEN: ${{ secrets.DATA_REPO_TOKEN }}
+
+      # handle-agent-outcome.js never fails "Run agent" (so the cleanup and
+      # bookkeeping steps above still run); a failed session fails the job
+      # here instead, which triggers notify-failure (issue #438).
+      - name: Fail job if the agent session failed
+        if: always() && steps.run_agent.outputs.outcome == 'failed' && steps.kill_agent.outcome == 'success'
+        run: |
+          exec >> "$LOG_FILE" 2>&1
+          echo "::error::Agent session failed (no usable output or it reported an error); see the run log."
+          exit 1
 
   # Fires the callback requested through dispatch_agent, whatever happened
   # (success, failure, cancelled) so the caller's UI never stays "in progress".

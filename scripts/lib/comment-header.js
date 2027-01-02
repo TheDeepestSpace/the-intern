@@ -8,9 +8,10 @@ const SUB_RE = /<sub>[^\n]*<\/sub>/;
 const HEAD_RE = /^\s*<sub>[^\n]*<\/sub>\s*/;
 const FOOT_RE = /\s*<sub>[^\n]*<\/sub>\s*$/;
 
-// Model each backend's CLI runs when no model= override is given (keep in
-// sync with the codex flag in dispatcher.yml/specage.yml).
-const DEFAULT_MODELS = { claude: 'claude-sonnet-5-5', codex: 'gpt-5.6-sol' };
+// Model each backend runs when no model= override is given. Single source of
+// truth: the codex default is also what dispatcher.yml/specage.yml pass to
+// `codex exec` (via build-model-flag.js's DEFAULT_CODEX_MODEL).
+const DEFAULT_MODELS = { claude: 'claude-sonnet-5-5', codex: 'gpt-6.3-astra' };
 
 function resolveModel(backend, model) {
   const m = clean(model);
@@ -40,4 +41,4 @@ function withHeader(body, meta) {
   return stripHeader(body).trim() + buildHeader(meta);
 }
 
-module.exports = { buildHeader, withHeader, stripHeader, resolveModel };
+module.exports = { buildHeader, withHeader, stripHeader, resolveModel, DEFAULT_MODELS };

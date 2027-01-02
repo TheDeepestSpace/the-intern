@@ -428,6 +428,7 @@ jobs:
           CODEX_AUTH_JSON: ${{ secrets.CODEX_AUTH_JSON }}
 
       - name: Run agent (fresh session per trigger, as non-root user)
+        id: run_agent
         if: needs.detect-image.outputs.workspace_repo != ''
         working-directory: target
         env:
@@ -548,6 +549,7 @@ jobs:
             const {
               buildModelFlag,
               buildCodexModelFlag,
+              DEFAULT_CODEX_MODEL,
             } = require(path.join(agentInfraDir, "scripts", "build-model-flag.js"));
 
             let claudeModelFlag = "";
@@ -578,7 +580,7 @@ jobs:
             // never the effort (there is no effort= plumbing to backend=codex yet; this
             // keeps that a deliberate follow-up rather than an accidental side effect of
             // this change).
-            const codexModelFlags = `${codexModelFlag || "-c model=\\\"gpt-5.6-sol\\\""} -c model_reasoning_effort=\\\"xhigh\\\"`;
+            const codexModelFlags = `${codexModelFlag || `-c model=\\\"${DEFAULT_CODEX_MODEL}\\\"`} -c model_reasoning_effort=\\\"xhigh\\\"`;
 
             const runDir = process.env.RUN_DIR || "/opt/the-intern/run";
             const agentHome = process.env.AGENT_HOME || "/home/agent";
@@ -806,10 +808,20 @@ jobs:
           RUN_LOG_TARGET: ${{ needs.detect-image.outputs.workspace_repo }}
           RUN_LOG_BACKEND: ${{ needs.detect-image.outputs.backend }}
           RUN_LOG_MODEL: ${{ needs.detect-image.outputs.model }}
-          RUN_LOG_STATUS: ${{ job.status }}
+          RUN_LOG_STATUS: ${{ steps.run_agent.outputs.outcome == 'limited' && 'limited' || steps.run_agent.outputs.outcome == 'failed' && 'failure' || job.status }}
           # Lets manage-run-log.js authenticate to the-intern-data (issue
           # #124), same pattern as manage-summaries.js/manage-workspace-backup.js.
           DATA_REPO_TOKEN: ${{ secrets.DATA_REPO_TOKEN }}
+
+      # handle-agent-outcome.js never fails "Run agent" (so the cleanup and
+      # bookkeeping steps above still run); a failed session fails the job
+      # here instead, which triggers notify-failure (issue #438).
+      - name: Fail job if the agent session failed
+        if: always() && steps.run_agent.outputs.outcome == 'failed' && steps.kill_agent.outcome == 'success'
+        run: |
+          exec >> "$LOG_FILE" 2>&1
+          echo "::error::Agent session failed (no usable output or it reported an error); see the run log."
+          exit 1
 
   notify-failure:
     needs: [detect-image, ensure-agent-overlay, handle]

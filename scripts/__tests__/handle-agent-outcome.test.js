@@ -374,7 +374,7 @@ describe('main', () => {
     expect(d.sendTelegram.mock.calls[0][1]).toMatch(/queuing the auto-retry failed/);
   });
 
-  it('falls back to the generic failure notification when a stall has no dispatch payload', async () => {
+  it('reports failed (no retry, no in-script alert) when a stall has no dispatch payload', async () => {
     const d = deps({
       readResultText: vi.fn(() => ({ isError: true, text: 'usage limit reached' })),
       detectUsageLimit: vi.fn(() => ({ matchedText: 'usage limit reached', retryAfter: '2026-08-03T12:00:00.000Z' })),
@@ -383,18 +383,18 @@ describe('main', () => {
 
     await main(baseEnv, d);
 
-    expect(d.sendTelegram).toHaveBeenCalledTimes(1);
-    expect(d.sendTelegram.mock.calls[0][1]).toMatch(/ran into an error/);
+    expect(d.sendTelegram).not.toHaveBeenCalled();
+    expect(d.writeOutcome).toHaveBeenCalledWith(expect.anything(), 'failed');
     expect(d.updateEntries).not.toHaveBeenCalled();
   });
 
-  it('sends the generic failure notification for a non-stall failure', async () => {
+  it('reports a non-stall failure as failed, leaving the alert to notify-failure', async () => {
     const d = deps({ readResultText: vi.fn(() => ({ isError: true, text: 'some other crash' })) });
 
     await main(baseEnv, d);
 
-    expect(d.sendTelegram).toHaveBeenCalledTimes(1);
-    expect(d.sendTelegram.mock.calls[0][1]).toMatch(/ran into an error/);
+    expect(d.sendTelegram).not.toHaveBeenCalled();
+    expect(d.writeOutcome).toHaveBeenCalledWith(expect.anything(), 'failed');
     expect(d.updateEntries).not.toHaveBeenCalled();
   });
 
@@ -420,8 +420,7 @@ describe('main', () => {
       runId: '999',
       logFile: '/tmp/custom-codex-events.jsonl',
     });
-    expect(d.sendTelegram).toHaveBeenCalledTimes(1);
-    expect(d.sendTelegram.mock.calls[0][1]).not.toMatch(/some other crash/);
+    expect(d.sendTelegram).not.toHaveBeenCalled();
   });
 
   it('lets saveCodexLog fall back to its default log path when CODEX_EVENTS_FILE is unset', async () => {
@@ -497,7 +496,7 @@ describe('main', () => {
       expect(d.detectUsageLimit).toHaveBeenCalledWith('some other crash');
     });
 
-    it('falls back to the generic failure notification when the codex-events.jsonl tail has no error message either', async () => {
+    it('reports failed when the codex-events.jsonl tail has no error message either', async () => {
       const d = deps({
         readResultText: vi.fn(() => ({ isError: true, text: '' })),
         readCodexEventsTail: vi.fn(() => ''),
@@ -506,8 +505,8 @@ describe('main', () => {
       await main({ ...baseEnv, BACKEND: 'codex', GITHUB_RUN_ID: '999' }, d);
 
       expect(d.detectUsageLimit).toHaveBeenCalledWith('');
-      expect(d.sendTelegram).toHaveBeenCalledTimes(1);
-      expect(d.sendTelegram.mock.calls[0][1]).toMatch(/ran into an error/);
+      expect(d.sendTelegram).not.toHaveBeenCalled();
+      expect(d.writeOutcome).toHaveBeenCalledWith(expect.anything(), 'failed');
     });
 
     it('does not consult the codex-events.jsonl tail for a non-codex backend', async () => {
@@ -520,15 +519,15 @@ describe('main', () => {
     });
   });
 
-  it('still sends the generic failure notification when saving the codex log rejects', async () => {
+  it('still reports failed when saving the codex log rejects', async () => {
     const d = deps({
       readResultText: vi.fn(() => ({ isError: true, text: 'some other crash' })),
       saveCodexLog: vi.fn(() => Promise.reject(new Error('push rejected'))),
     });
 
     await expect(main({ ...baseEnv, BACKEND: 'codex' }, d)).resolves.not.toThrow();
-    expect(d.sendTelegram).toHaveBeenCalledTimes(1);
-    expect(d.sendTelegram.mock.calls[0][1]).toMatch(/ran into an error/);
+    expect(d.sendTelegram).not.toHaveBeenCalled();
+    expect(d.writeOutcome).toHaveBeenCalledWith(expect.anything(), 'failed');
   });
 
   it('exits with an error and does not call any deps when RETRY_KEY is missing', async () => {
@@ -717,6 +716,6 @@ describe('main: Codex usage-limit stalls from the 2027-01-02 dispatcher runs', (
 
     expect(t.outcome()).toBe('outcome=failed\n');
     expect(t.entries()).toEqual([]);
-    expect(t.sendTelegram.mock.calls[0][1]).toMatch(/ran into an error/);
+    expect(t.sendTelegram).not.toHaveBeenCalled();
   });
 });
