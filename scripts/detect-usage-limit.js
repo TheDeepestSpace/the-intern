@@ -39,15 +39,20 @@
 // more credits or try again at 2:00 AM." Codex's phrasing doesn't qualify the
 // limit with 5-hour/session/weekly/monthly, so it needs its own entry rather
 // than reusing the claude-code alternation above.
+//
+// Apostrophes: every contraction/possessive accepts both ' and the curly
+// U+2019. Codex's live message renders "You’ve" (dispatcher runs
+// 53237150469, 53237272017, 53241482571 on 2027-01-02), which a
+// straight-quote-only pattern silently missed.
 const USAGE_LIMIT_PATTERNS = [
   /\busage[\s-]?(?:limit|credit limit|cap)s?\s+(?:reached|exceeded)\b/i,
   /reached\s+(?:your\s+)?(?:specified[\w\s-]*?)?usage\s+limits?\b/i,
   /\b(?:5-hour|five-hour|session|weekly|monthly)\s+limit\s+reached\b/i,
   /\busage_cap_reached\b/i,
-  /org'?s monthly usage limit/i,
-  /group'?s usage limit is set to \$0/i,
-  /you'?ve hit your (?:5-hour|five-hour|session|weekly|monthly) limit\b/i,
-  /you'?ve hit your usage limit\b/i,
+  /org['\u2019]?s monthly usage limit/i,
+  /group['\u2019]?s usage limit is set to \$0/i,
+  /you['\u2019]?ve hit your (?:5-hour|five-hour|session|weekly|monthly) limit\b/i,
+  /you['\u2019]?ve hit your usage limit\b/i,
 ];
 
 const DEFAULT_RETRY_DELAY_MS = 60 * 60 * 1000; // 1 hour fallback when no reset time can be parsed.

@@ -604,6 +604,7 @@ jobs:
           echo "started=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
 
       - name: Run agent (fresh session per trigger, as non-root user)
+        id: run_agent
         working-directory: target
         env:
           AGENT: ${{ needs.detect-image.outputs.agent }}
@@ -1105,7 +1106,9 @@ jobs:
         env:
           USAGE_BACKEND: ${{ needs.detect-image.outputs.backend }}
           USAGE_MODEL: ${{ needs.detect-image.outputs.model }}
-          USAGE_STATUS: ${{ job.status }}
+          # handle-agent-outcome.js never fails the step, so a usage-limited
+          # run would otherwise be recorded as a plain success.
+          USAGE_STATUS: ${{ steps.run_agent.outputs.outcome == 'limited' && 'limited' || job.status }}
           DATA_REPO_TOKEN: ${{ secrets.DATA_REPO_TOKEN }}
 
       # Removes this run from the live table on any outcome (issue #406); also
@@ -1164,7 +1167,9 @@ jobs:
           RUN_LOG_ISSUE: ${{ needs.detect-image.outputs.issue_number }}
           RUN_LOG_BACKEND: ${{ needs.detect-image.outputs.backend }}
           RUN_LOG_MODEL: ${{ needs.detect-image.outputs.model }}
-          RUN_LOG_STATUS: ${{ job.status }}
+          # handle-agent-outcome.js never fails the step, so a usage-limited
+          # run would otherwise be recorded as a plain success.
+          RUN_LOG_STATUS: ${{ steps.run_agent.outputs.outcome == 'limited' && 'limited' || job.status }}
           # Lets manage-run-log.js authenticate to the-intern-data (issue
           # #124), same pattern as manage-summaries.js/manage-workspace-backup.js.
           DATA_REPO_TOKEN: ${{ secrets.DATA_REPO_TOKEN }}

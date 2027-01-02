@@ -55,6 +55,25 @@ describe('detectUsageLimit', () => {
     expect(result.matchedText.toLowerCase()).toBe("you've hit your usage limit");
   });
 
+  it('matches Codex\'s live message with a curly apostrophe (run 53237150469)', () => {
+    const message =
+      'You\u2019ve hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), visit https://chatgpt.com/codex/settings/usage to purchase more credits or try again at 4:04 AM.';
+    const now = new Date(2027, 0, 2, 3, 29).getTime();
+    const result = detectUsageLimit(message, now);
+    expect(result).not.toBeNull();
+    expect(result.matchedText).toBe('You\u2019ve hit your usage limit');
+    const retryAt = new Date(result.retryAfter);
+    expect(retryAt.getHours()).toBe(4);
+    expect(retryAt.getMinutes()).toBe(4);
+    expect(retryAt.getDate()).toBe(2);
+  });
+
+  it('accepts a curly apostrophe in every contraction/possessive pattern', () => {
+    expect(detectUsageLimit('You\u2019ve hit your session limit \u00b7 resets 6:20pm (UTC)')).not.toBeNull();
+    expect(detectUsageLimit('Your org\u2019s monthly usage limit has been hit')).not.toBeNull();
+    expect(detectUsageLimit('Your group\u2019s usage limit is set to $0')).not.toBeNull();
+  });
+
   it('does not match a plain rate_limit_error (already retried by the SDK)', () => {
     expect(detectUsageLimit('API Error: 429 {"type":"error","error":{"type":"rate_limit_error"}}')).toBeNull();
   });

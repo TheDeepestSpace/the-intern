@@ -3,8 +3,9 @@
 // On success it clears (and pings) any queued usage-limit retry for this
 // key; on failure it detects a usage-limit stall and queues a retry instead
 // of (or in addition to, once exhausted) the generic failure notification.
+const fs = require('fs');
 const path = require('path');
-const { readAgentFileIfExists } = require('./lib/agent-file.js');
+const { readAgentFileIfExists, readAgentFileTail } = require('./lib/agent-file.js');
 const { execFileSync } = require('child_process');
 const { detectUsageLimit } = require('./detect-usage-limit');
 const { detectStalledWait } = require('./detect-stalled-wait');
@@ -35,34 +36,56 @@ function readResultText(resultFile) {
   }
 }
 
-// Codex's own crash text never reaches result.json (normalize-codex-result.js
-// only has an `agent_message` to work with, so a turn that ends on `error`/
-// `turn.failed` instead produces `{ result: "", is_error: true }` — see issue
-// #205). The raw JSONL event stream saveCodexLog just pushed to
-// the-intern-data still has it, so this re-reads the same on-disk file (not
-// the already-uploaded copy) and scans backward for the last `error` or
-// `turn.failed` event's message — that's the literal usage-limit text (or
-// any other terminal error) detectUsageLimit needs to see.
+// Codex's own crash text never reaches result.json reliably:
+// normalize-codex-result.js only has `--output-last-message` to work with, so
+// a turn that ends on `error`/`turn.failed` either leaves it empty (issue
+// #205) or — when the limit hits mid-rework — still holds an earlier, unrelated
+// agent message. The raw JSONL event stream is the one place the literal
+// usage-limit text always lands, so this scans it backward for the last
+// `error` / `turn.failed` message. A later `turn.completed` means the session
+// recovered past that error, so the scan stops there and reports nothing.
+//
+// Agent-written file read by root: goes through readAgentFileTail (no
+// symlinks/FIFOs, bounded read) like every other agent file here.
+const CODEX_EVENTS_TAIL_BYTES = 256 * 1024;
+
 function readCodexEventsTail(logFile) {
-  if (!logFile || !fs.existsSync(logFile)) return '';
-  let raw;
+  if (!logFile) return '';
+  let tail;
   try {
-    raw = fs.readFileSync(logFile, 'utf8');
-  } catch {
+    tail = readAgentFileTail(logFile, CODEX_EVENTS_TAIL_BYTES);
+  } catch (err) {
+    if (err.code !== 'ENOENT') console.warn(`::warning::${err.message}`);
     return '';
   }
-  const lines = raw.split('\n').filter((line) => line.trim());
+  const lines = tail.data.split('\n');
+  // A truncated read starts mid-line; that fragment is never valid JSON.
+  if (tail.truncated) lines.shift();
   for (let i = lines.length - 1; i >= 0; i--) {
+    if (!lines[i].trim()) continue;
     let event;
     try {
       event = JSON.parse(lines[i]);
     } catch {
       continue;
     }
-    if (event.type === 'error' && typeof event.message === 'string') return event.message;
-    if (event.type === 'turn.failed' && typeof event.error?.message === 'string') return event.error.message;
+    if (event?.type === 'turn.completed') return '';
+    if (event?.type === 'error' && typeof event.message === 'string') return event.message;
+    if (event?.type === 'turn.failed' && typeof event.error?.message === 'string') return event.error.message;
   }
   return '';
+}
+
+// Lets later workflow steps (usage stats) see what this run actually was
+// instead of the job status, which stays "success" for a limited run because
+// this script deliberately never fails the step.
+function writeOutcome(env, outcome) {
+  if (!env.GITHUB_OUTPUT) return;
+  try {
+    fs.appendFileSync(env.GITHUB_OUTPUT, `outcome=${outcome}\n`);
+  } catch (err) {
+    console.warn(`::warning::Could not write outcome to GITHUB_OUTPUT: ${err.message}`);
+  }
 }
 
 function sendTelegram(chatId, text) {
@@ -98,6 +121,7 @@ async function main(env = process.env, deps = {}) {
     readResultText: readResultTextFn = readResultText,
     readCodexEventsTail: readCodexEventsTailFn = readCodexEventsTail,
     saveCodexLog: saveCodexLogFn = saveCodexLog,
+    writeOutcome: writeOutcomeFn = writeOutcome,
   } = deps;
 
   const workspace = env.GITHUB_WORKSPACE || process.cwd();
@@ -122,7 +146,21 @@ async function main(env = process.env, deps = {}) {
       ? `telegram chat ${retryChatId}`
       : retryKey;
 
-  const { isError, text } = readResultTextFn(env.RESULT_FILE);
+  const result = readResultTextFn(env.RESULT_FILE);
+  const { text } = result;
+  let { isError } = result;
+
+  // Codex can hit its usage limit after already writing an agent message
+  // (limit hit mid-rework), so result.json alone can look like a clean run.
+  // The event stream's terminal error is authoritative for that.
+  const codexTail = env.BACKEND === 'codex'
+    ? readCodexEventsTailFn(env.CODEX_EVENTS_FILE || '/tmp/codex-events.jsonl')
+    : '';
+  const codexStall = codexTail ? detectUsageLimitFn(codexTail) : null;
+  if (!isError && codexStall) {
+    console.log(`::warning::result.json looked successful, but codex-events.jsonl ends on a usage-limit error ("${codexStall.matchedText}").`);
+    isError = true;
+  }
 
   // Pending-retries.json lives on a branch of this repo (agent-infra), not
   // whatever arbitrary repo TARGET_REPO points at — git ops below must run
@@ -141,6 +179,7 @@ async function main(env = process.env, deps = {}) {
       // stalled-wait check below.
       console.error(`::error::Could not clear the queued usage-limit retry: ${err.message}`);
     }
+    writeOutcomeFn(env, 'success');
     if (removed) {
       console.log(`Resolved queued retry for ${retryKey} (had used ${removed.retryCount}/${removed.maxRetries} retries).`);
       sendTelegramFn(
@@ -174,8 +213,6 @@ async function main(env = process.env, deps = {}) {
   // the-intern-data (private) before the container tears down, regardless of
   // whether this turns out to be a usage-limit stall or a generic failure —
   // never send any of it to Telegram or a shared-visibility artifact.
-  let detectionText = text;
-
   // telegram-session.yml calls never set ISSUE_NUMBER (there's no issue/PR a
   // live chat session is tied to), which used to make saveCodexLog's own
   // `issueNumber` guard skip the upload entirely — silently losing the only
@@ -194,21 +231,14 @@ async function main(env = process.env, deps = {}) {
     } catch (err) {
       console.error(`::warning::Unexpected error saving codex log: ${err.message}`);
     }
-
-    // normalize-codex-result.js only writes result.json's text from an
-    // `agent_message` — a turn that ends on `error`/`turn.failed` (e.g. a
-    // usage-limit stall) leaves it empty, so detectUsageLimit would otherwise
-    // never see the actual error text (issue #205).
-    if (!text.trim()) {
-      const codexTail = readCodexEventsTailFn(env.CODEX_EVENTS_FILE || '/tmp/codex-events.jsonl');
-      if (codexTail) {
-        console.log('result.json was empty; falling back to the codex-events.jsonl tail for usage-limit detection.');
-        detectionText = codexTail;
-      }
-    }
   }
 
-  const stall = detectUsageLimitFn(detectionText);
+  // Prefer the codex event's own error text: it's the literal limit message
+  // (with its "try again at" time), whereas result.json may hold an earlier,
+  // unrelated agent message.
+  if (codexStall) console.log('Detected the usage limit from the codex-events.jsonl tail.');
+  const stall = codexStall || detectUsageLimitFn(text);
+  writeOutcomeFn(env, stall ? 'limited' : 'failed');
   const dispatch = stall
     ? buildDispatchPayloadFn({
         eventName: env.GITHUB_EVENT_NAME,
@@ -276,4 +306,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { readResultText, readCodexEventsTail, main };
+module.exports = { readResultText, readCodexEventsTail, writeOutcome, main };
