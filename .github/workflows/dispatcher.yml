@@ -1028,13 +1028,22 @@ jobs:
         if: always() && needs.detect-image.outputs.target_repo != '' && needs.detect-image.outputs.issue_number != '' && needs.detect-image.outputs.is_review != 'true' && steps.kill_agent.outcome == 'success'
         continue-on-error: true
         working-directory: target
+        shell: bash
         run: |
           exec >> "$LOG_FILE" 2>&1
           # The agent owned this checkout: neutralize its .git/config and
           # hooks before any root git command runs in it (issue #421).
           bash "$TRUSTED_DIR/scripts/harden-git-checkout.sh" "$(pwd)"
-          node "$TRUSTED_DIR/scripts/manage-workspace-backup.js" backup
+          # Also tee into a dedicated file so the failure alert below can
+          # quote the cause (issue #369); LOG_FILE is uploaded to action-logs
+          # by the always() "Upload run log" step.
+          set -o pipefail
+          node "$TRUSTED_DIR/scripts/manage-workspace-backup.js" backup 2>&1 | tee "$BACKUP_ERROR_LOG"
         env:
+          # Root-owned $RUN_DIR, not /tmp: notify-failure reads this with the
+          # Telegram token in scope. (Not runner.temp, which expands to the
+          # host path inside a container job.)
+          BACKUP_ERROR_LOG: ${{ env.RUN_DIR }}/workspace-backup.log
           TARGET_REPO: ${{ needs.detect-image.outputs.target_repo }}
           ISSUE_NUMBER: ${{ needs.detect-image.outputs.issue_number }}
           # Lets manage-workspace-backup.js authenticate to the-intern-data
@@ -1056,6 +1065,7 @@ jobs:
           TARGET_REPO: ${{ needs.detect-image.outputs.target_repo }}
           ISSUE_NUMBER: ${{ needs.detect-image.outputs.issue_number }}
           FAILED_JOBS: workspace-backup
+          ERROR_LOG_FILE: ${{ env.RUN_DIR }}/workspace-backup.log
 
       # Runs even if the step above failed: OpenAI's CI/CD guidance for this flow is
       # to write back whatever codex left on disk regardless of run outcome, since a

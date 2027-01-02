@@ -17,7 +17,7 @@ const { getInstallationToken, getPrivateKey } = require('./mint-installation-tok
 // hyphens in either the org or repo name — don't swap in a hyphen-split
 // shortcut, that's what would actually break if TARGET_ORG ever gets one.
 const TARGET_ORG = 'TheDeepestSpace';
-const BRANCH_KINDS = ['summaries', 'workspace'];
+const BRANCH_KINDS = ['summaries', 'workspace', 'workspace-commits'];
 const FETCH_TIMEOUT_MS = 30_000;
 
 function runGit(cmd, options = {}) {
@@ -52,9 +52,12 @@ function parseCandidates(lsRemoteOutput, org = TARGET_ORG) {
   const skippedSlugs = new Set();
 
   for (const line of lsRemoteOutput.split('\n')) {
-    const match = line.match(/refs\/heads\/(summaries|workspace)\/(.+)\/([^/]+)$/);
+    const match = line.match(/refs\/heads\/(summaries|workspace|workspace-commits)\/(.+)\/([^/]+)$/);
     if (!match) continue;
-    const [, kind, slug, issueNumber] = match;
+    const [, kind, slug, leaf] = match;
+    // manage-workspace-backup.js adds a `-<sha>` (or timestamp) suffix when a
+    // recovery ref diverges; it belongs to the same issue/PR.
+    const issueNumber = kind === 'workspace-commits' ? leaf.replace(/-[0-9a-f]{12,13}$/, '') : leaf;
 
     const targetRepo = slugToOwnerRepo(slug, org);
     if (!targetRepo) {
@@ -64,7 +67,9 @@ function parseCandidates(lsRemoteOutput, org = TARGET_ORG) {
 
     const key = `${targetRepo}#${issueNumber}`;
     const entry = candidates.get(key) || { targetRepo, issueNumber, branches: {} };
-    entry.branches[kind] = `${kind}/${slug}/${issueNumber}`;
+    const branchName = `${kind}/${slug}/${leaf}`;
+    if (leaf === issueNumber) entry.branches[kind] = branchName;
+    else (entry.recoveryBranches ||= []).push(branchName);
     candidates.set(key, entry);
   }
 
@@ -209,9 +214,8 @@ async function main(env = process.env, deps = {}, argv = process.argv.slice(2)) 
 
     counts.closed++;
     const deleted = [];
-    for (const kind of BRANCH_KINDS) {
-      const branchName = branches[kind];
-      if (!branchName) continue;
+    const branchNames = [...BRANCH_KINDS.map((kind) => branches[kind]).filter(Boolean), ...(candidate.recoveryBranches || [])];
+    for (const branchName of branchNames) {
       if (dryRun) {
         deleted.push(branchName);
         counts.branches++;

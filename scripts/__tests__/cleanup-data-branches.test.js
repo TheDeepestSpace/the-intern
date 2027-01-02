@@ -74,6 +74,30 @@ describe('parseCandidates', () => {
     expect(skippedSlugs).toEqual([]);
   });
 
+  it('groups workspace-commits branches with the same repo/issue', () => {
+    const { candidates } = parseCandidates('ccc\trefs/heads/workspace-commits/TheDeepestSpace-svsch/5');
+    expect(candidates).toEqual([
+      { targetRepo: 'TheDeepestSpace/svsch', issueNumber: '5', branches: { 'workspace-commits': 'workspace-commits/TheDeepestSpace-svsch/5' } },
+    ]);
+  });
+
+  it('attributes suffixed recovery refs to their issue', () => {
+    const { candidates } = parseCandidates(
+      [
+        'aaa\trefs/heads/workspace-commits/TheDeepestSpace-svsch/5',
+        'bbb\trefs/heads/workspace-commits/TheDeepestSpace-svsch/5-0123456789ab',
+      ].join('\n')
+    );
+    expect(candidates).toEqual([
+      {
+        targetRepo: 'TheDeepestSpace/svsch',
+        issueNumber: '5',
+        branches: { 'workspace-commits': 'workspace-commits/TheDeepestSpace-svsch/5' },
+        recoveryBranches: ['workspace-commits/TheDeepestSpace-svsch/5-0123456789ab'],
+      },
+    ]);
+  });
+
   it('keeps a candidate with only one of the two branch kinds', () => {
     const output = 'aaa\trefs/heads/summaries/TheDeepestSpace-svsch/7';
     const { candidates } = parseCandidates(output);
