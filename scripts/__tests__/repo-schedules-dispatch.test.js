@@ -3,7 +3,7 @@ import { createRequire } from 'node:module';
 import { loadSpecFile, loadSpec, explain, eventFromDispatch, repoScheduleRepos } from '../lib/agentic-yaml.js';
 import fs from 'node:fs';
 const require = createRequire(import.meta.url);
-const { main, buildRequest } = require('../repo-schedules.js');
+const { main, buildRequest, readRepo } = require('../repo-schedules.js');
 const rs = require('../lib/repo-schedules.js');
 
 const spec = loadSpecFile();
@@ -70,7 +70,7 @@ describe('repo_schedules allowlist', () => {
 
 describe('collector', () => {
   const T = Date.parse('2026-01-02T03:20:00Z');
-  const FILE = `version: 1\njobs:\n  - name: gen\n    cron: '0 3 * * *'\n    prompt_file: .the-intern/prompts/gen.md\n    access: read/write\n    timeout: 2h\n`;
+  const FILE = `version: 1\nschedules:\n  - name: gen\n    cron: '0 3 * * *'\n    prompt_file: .the-intern/prompts/gen.md\n    access: read/write\n    timeout: 2h\n`;
   const memStore = (init = {}) => {
     const s = { state: init, writes: 0 };
     s.readState = async () => s.state;
@@ -104,6 +104,39 @@ describe('collector', () => {
     fireDispatch.mockClear();
     await main(env, deps(store, { fireDispatch }));
     expect(fireDispatch).not.toHaveBeenCalled();
+  });
+  it('reads config.yaml at the default branch, not schedules.yaml', async () => {
+    const urls = [];
+    const f = async (url) => {
+      urls.push(String(url));
+      if (String(url).includes('/contents/')) return { ok: true, status: 200, text: async () => FILE };
+      return { ok: true, status: 200, json: async () => ({ default_branch: 'trunk' }) };
+    };
+    const r = await readRepo(REPO, 't', { fetchImpl: f });
+    expect(r.file).toEqual({ text: FILE });
+    expect(urls.filter((u) => u.includes('/contents/'))).toEqual([
+      `https://api.github.com/repos/${REPO}/contents/.the-intern/config.yaml?ref=trunk`,
+    ]);
+  });
+  it('falls back to the deprecated schedules.yaml with a warning when config.yaml is absent', async () => {
+    const LEGACY = FILE.replace('schedules:', 'jobs:');
+    const warn = vi.fn();
+    const f = async (url) => {
+      const u = String(url);
+      if (u.includes('config.yaml')) return { ok: false, status: 404, text: async () => '' };
+      if (u.includes('schedules.yaml')) return { ok: true, status: 200, text: async () => LEGACY };
+      return { ok: true, status: 200, json: async () => ({ default_branch: 'main' }) };
+    };
+    const r = await readRepo(REPO, 't', { fetchImpl: f, warn });
+    expect(r.file).toEqual({ text: LEGACY, legacy: true });
+    expect(warn.mock.calls[0][0]).toMatch(/deprecated/);
+    expect(rs.planTick({ repos: [r], now: T }).dispatches).toHaveLength(1);
+  });
+  it('treats a repo with neither file as absent', async () => {
+    const f = async (url) => (String(url).includes('/contents/')
+      ? { ok: false, status: 404, text: async () => '' }
+      : { ok: true, status: 200, json: async () => ({ default_branch: 'main' }) });
+    expect((await readRepo(REPO, 't', { fetchImpl: f })).file).toEqual({ absent: true });
   });
   it('does nothing when the allowlist is empty', async () => {
     const store = memStore();

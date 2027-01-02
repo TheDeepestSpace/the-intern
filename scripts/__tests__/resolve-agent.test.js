@@ -55,13 +55,13 @@ describe('comment trigger (issue_comment)', () => {
         installation: { id: 4242 },
         repository: { full_name: INTERN },
         issue: { number: 7, user: { login: 'bob' } },
-        comment: { user: { login: 'alice' }, body: '@the-intern-bot backend=codex model=gpt-x please help' },
+        comment: { id: 11, user: { login: 'alice' }, body: '@the-intern-bot backend=codex model=gpt-x please help' },
       },
     }));
     expect(outputs).toMatchObject({
       agent: 'default', target_repo: INTERN, issue_number: '7', installation_id: '4242', backend: 'codex',
       backend_explicit: 'true', model: 'gpt-x', effort: 'default', timeout_minutes: 360, event_type: 'issue_comment',
-      comment_id: '', prompt_repo: '', actions_count: 0,
+      comment_id: '11', prompt_repo: '', actions_count: 0,
     });
     expect(JSON.parse(outputs.access)).toEqual([{ repo: INTERN, scope: 'read/write' }]);
     expect(text).toBe('please help');

@@ -1,12 +1,13 @@
 import { describe, it, expect } from 'vitest';
 import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
-const { parseCron, lastFireAt, parseSchedulesFile, planTick, minIntervalMinutes, markDispatchFailed } = require('../lib/repo-schedules.js');
+const { parseCron, lastFireAt, parseSchedulesFile, parseConfigSchedules, planTick, minIntervalMinutes, markDispatchFailed } = require('../lib/repo-schedules.js');
 
 const T = (s) => Date.parse(s);
 const file = (jobs) => `version: 1\njobs:\n${jobs}`;
+const config = (jobs, extra = '') => `version: 1\n${extra}schedules:\n${jobs}`;
 const JOB = `  - name: daily\n    cron: '0 3 * * *'\n    prompt_file: .the-intern/daily.md\n`;
-const repo = (text, extra = {}) => ({ repo: 'o/r', defaultBranch: 'main', file: { text }, ...extra });
+const repo = (text, extra = {}) => ({ repo: 'o/r', defaultBranch: 'main', file: { text, legacy: text.includes('\njobs:') }, ...extra });
 
 describe('cron', () => {
   it('finds latest fire', () => {
@@ -48,6 +49,31 @@ describe('parseSchedulesFile', () => {
   it('rejects non-YAML and wrong version', () => {
     expect(parseSchedulesFile(': : :\n  - [').errors.length).toBe(1);
     expect(parseSchedulesFile('version: 2\njobs: []').errors.length).toBeGreaterThan(0);
+  });
+});
+
+describe('parseConfigSchedules (.the-intern/config.yaml)', () => {
+  it('reads jobs from the schedules key', () => {
+    const r = parseConfigSchedules(config(JOB, 'fly:\n  org: my-org\n'));
+    expect(r).toMatchObject({ errors: [], absent: false });
+    expect(r.jobs[0]).toMatchObject({ name: 'daily', access: 'read' });
+  });
+  it('treats a config without schedules as no jobs', () => {
+    expect(parseConfigSchedules('version: 1\nfly:\n  org: x\n')).toEqual({ jobs: [], errors: [], absent: true });
+  });
+  it('rejects unknown top-level keys, a bad version and invalid jobs', () => {
+    expect(parseConfigSchedules(config(JOB, 'jobs: []\n')).errors.join()).toMatch(/unknown top-level key "jobs"/);
+    expect(parseConfigSchedules(config(JOB).replace('version: 1', 'version: 2')).errors.join()).toMatch(/version/);
+    expect(parseConfigSchedules(config(JOB + '    secrets: [X]\n')).errors.join()).toMatch(/schedules\[0\]: unknown key "secrets"/);
+    expect(parseConfigSchedules('version: 1\nschedules: []\n').errors.join()).toMatch(/non-empty/);
+  });
+  it('plans from config.yaml and reports its path when invalid', () => {
+    const now = T('2026-01-02T03:20:00Z');
+    expect(planTick({ repos: [{ repo: 'o/r', defaultBranch: 'main', file: { text: config(JOB) } }], now }).dispatches).toHaveLength(1);
+    const bad = planTick({ repos: [{ repo: 'o/r', defaultBranch: 'main', file: { text: 'version: 1\nschedules: 3\n' } }], now });
+    expect(bad.reports[0]).toMatch(/invalid \.the-intern\/config\.yaml on main/);
+    const none = planTick({ repos: [{ repo: 'o/r', defaultBranch: 'main', file: { text: 'version: 1\n' } }], now });
+    expect(none).toMatchObject({ dispatches: [], reports: [] });
   });
 });
 
