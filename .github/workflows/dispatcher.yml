@@ -322,6 +322,11 @@ jobs:
     # DATA_REPO_TOKEN secret (issue #124), not this job's own GITHUB_TOKEN.
     permissions:
       contents: read
+      # Live monitor only (scripts/live-monitor.js, issue #415): an OIDC token
+      # proves this run to the dashboard ingest. Both ACTIONS_ID_TOKEN_REQUEST_*
+      # vars are stripped from every `su` to the agent user below so the agent can never mint
+      # OIDC tokens itself (enforced by live-monitor-wiring.test.js).
+      id-token: write
     # Per-issue serialization (queue: max) keeps a review and a follow-up comment on
     # the same PR from racing on checkout/push. codex-backend runs additionally need
     # global serialization: codex proactively rotates its own refresh token in place,
@@ -492,7 +497,7 @@ jobs:
             echo "::error::chown failed to grant the agent user write access to the target checkout"
             exit 1
           fi
-          if ! su "$AGENT_USER" -c "test -w '$TARGET_DIR/.git'"; then
+          if ! env -u ACTIONS_ID_TOKEN_REQUEST_URL -u ACTIONS_ID_TOKEN_REQUEST_TOKEN su "$AGENT_USER" -c "test -w '$TARGET_DIR/.git'"; then
             echo "::error::agent user still lacks write access to $TARGET_DIR/.git after chown; aborting before git config"
             ls -la "$TARGET_DIR/.git" 2>&1 || true
             exit 1
@@ -640,6 +645,10 @@ jobs:
           # to the-intern-data (issue #124) — pending-retries.json now lives
           # solely on the-intern-data.
           DATA_REPO_TOKEN: ${{ secrets.DATA_REPO_TOKEN }}
+          # Live monitor (issue #415, docs/live-monitor.md). Unset = no-op.
+          DASHBOARD_INGEST_URL: ${{ vars.DASHBOARD_INGEST_URL }}
+          DASHBOARD_OIDC_AUDIENCE: ${{ vars.DASHBOARD_OIDC_AUDIENCE }}
+          LIVE_MONITOR_LOCAL: ${{ vars.LIVE_MONITOR_LOCAL }}
         run: |
           exec >> "$LOG_FILE" 2>&1
           export TARGET_DIR="$(pwd)"
@@ -765,7 +774,9 @@ jobs:
             // never the effort (there is no effort= plumbing to backend=codex yet; this
             // keeps that a deliberate follow-up rather than an accidental side effect of
             // this change).
-            const codexModelFlags = `${codexModelFlag || "-c model=\\\"gpt-5.6-sol\\\""} -c model_reasoning_effort=\\\"xhigh\\\"`;
+            // model_reasoning_summary=auto makes `reasoning` items appear in the
+            // --json stream, which the live monitor (issue #415) shows.
+            const codexModelFlags = `${codexModelFlag || "-c model=\\\"gpt-5.6-sol\\\""} -c model_reasoning_effort=\\\"xhigh\\\" -c model_reasoning_summary=\\\"auto\\\"`;
 
             const runDir = process.env.RUN_DIR || "/opt/the-intern/run";
             const targetDir = JSON.stringify(process.env.TARGET_DIR);
@@ -855,7 +866,21 @@ jobs:
           # su "$AGENT_USER" -c below runs under this step's default set -e, so a
           # non-zero exit (e.g. the agent CLI failing) would skip straight
           # past the kill/wait further down and leak the refresher process.
-          trap '[ -n "$REFRESHER_PID" ] && { kill "$REFRESHER_PID" 2>/dev/null || true; wait "$REFRESHER_PID" 2>/dev/null || true; }' EXIT
+          # Live activity stream to the Actions dashboard (issue #415). Root,
+          # background, no-op when DASHBOARD_INGEST_URL is unset; SIGTERM makes
+          # it do one final read + flush (self-capped at ~10s).
+          node "$TRUSTED_DIR/scripts/live-monitor.js" &
+          MONITOR_PID=$!
+          stop_bg() {
+            # Only the monitor above needs the OIDC request vars. The runner
+            # injects them into every script step, so each later step in this
+            # job unsets them again (GITHUB_ENV cannot override them).
+            unset ACTIONS_ID_TOKEN_REQUEST_URL ACTIONS_ID_TOKEN_REQUEST_TOKEN
+            [ -n "$REFRESHER_PID" ] && { kill "$REFRESHER_PID" 2>/dev/null || true; wait "$REFRESHER_PID" 2>/dev/null || true; }
+            [ -n "$MONITOR_PID" ] && { kill "$MONITOR_PID" 2>/dev/null || true; wait "$MONITOR_PID" 2>/dev/null || true; }
+            REFRESHER_PID= MONITOR_PID=
+          }
+          trap stop_bg EXIT
 
           # gh shim: every comment/review body the agent posts via gh gets the
           # backend/model header; the "Stamp headers" step below sweeps up the rest.
@@ -865,12 +890,9 @@ jobs:
           date -u +%Y-%m-%dT%H:%M:%SZ > "$RUN_DIR/sweep-since.txt"
           node "$TRUSTED_DIR/scripts/install-gh-wrapper.js" "$RUN_DIR/gh" >/dev/null
 
-          env -u TG_BOT_TOKEN -u TG_ADMIN_CHAT_ID -u DATA_REPO_TOKEN -u APP_ID -u APP_PRIVATE_KEY -u GH_TOKEN -u GITHUB_TOKEN su "$AGENT_USER" -c "$RUN_DIR/run-agent.sh"
+          env -u TG_BOT_TOKEN -u TG_ADMIN_CHAT_ID -u DATA_REPO_TOKEN -u APP_ID -u APP_PRIVATE_KEY -u GH_TOKEN -u GITHUB_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u GITHUB_ENV -u GITHUB_PATH su "$AGENT_USER" -c "$RUN_DIR/run-agent.sh"
 
-          if [ -n "$REFRESHER_PID" ]; then
-            kill "$REFRESHER_PID" 2>/dev/null || true
-            wait "$REFRESHER_PID" 2>/dev/null || true
-          fi
+          stop_bg
           trap - EXIT
 
           # Nothing the agent started may outlive its step: the root steps
@@ -894,6 +916,7 @@ jobs:
         if: always()
         run: |
           exec >> "$LOG_FILE" 2>&1
+          unset ACTIONS_ID_TOKEN_REQUEST_URL ACTIONS_ID_TOKEN_REQUEST_TOKEN
           KILLER="$TRUSTED_DIR/scripts/kill-agent-processes.sh"
           [ -f "$KILLER" ] || KILLER="$GITHUB_WORKSPACE/scripts/kill-agent-processes.sh"
           [ -f "$KILLER" ] || exit 0
@@ -907,6 +930,7 @@ jobs:
         continue-on-error: true
         run: |
           exec >> "$LOG_FILE" 2>&1
+          unset ACTIONS_ID_TOKEN_REQUEST_URL ACTIONS_ID_TOKEN_REQUEST_TOKEN
           node "$TRUSTED_DIR/scripts/mint-installation-token.js"
         env:
           APP_ID: ${{ secrets.APP_ID }}
@@ -924,6 +948,7 @@ jobs:
         continue-on-error: true
         run: |
           exec >> "$LOG_FILE" 2>&1
+          unset ACTIONS_ID_TOKEN_REQUEST_URL ACTIONS_ID_TOKEN_REQUEST_TOKEN
           node "$TRUSTED_DIR/scripts/trigger-pr-review.js"
         env:
           APP_ID: ${{ secrets.APP_ID }}
@@ -946,6 +971,7 @@ jobs:
         if: always() && needs.detect-image.outputs.is_review == 'true' && steps.review_token.outputs.token != '' && steps.kill_agent.outcome == 'success'
         run: |
           exec >> "$LOG_FILE" 2>&1
+          unset ACTIONS_ID_TOKEN_REQUEST_URL ACTIONS_ID_TOKEN_REQUEST_TOKEN
           node "$TRUSTED_DIR/scripts/post-review.js"
         env:
           GH_TOKEN: ${{ steps.review_token.outputs.token }}
@@ -967,6 +993,7 @@ jobs:
         continue-on-error: true
         run: |
           exec >> "$LOG_FILE" 2>&1
+          unset ACTIONS_ID_TOKEN_REQUEST_URL ACTIONS_ID_TOKEN_REQUEST_TOKEN
           node "$TRUSTED_DIR/scripts/mint-installation-token.js"
         env:
           APP_ID: ${{ secrets.APP_ID }}
@@ -980,6 +1007,7 @@ jobs:
         continue-on-error: true
         run: |
           exec >> "$LOG_FILE" 2>&1
+          unset ACTIONS_ID_TOKEN_REQUEST_URL ACTIONS_ID_TOKEN_REQUEST_TOKEN
           [ -f "$RUN_DIR/sweep-since.txt" ] || exit 0
           SWEEP_SINCE="$(cat "$RUN_DIR/sweep-since.txt")" node "$TRUSTED_DIR/scripts/sweep-comment-headers.js"
         env:
@@ -998,6 +1026,7 @@ jobs:
         if: needs.detect-image.outputs.target_repo != '' && needs.detect-image.outputs.actions_count != '0'
         run: |
           exec >> "$LOG_FILE" 2>&1
+          unset ACTIONS_ID_TOKEN_REQUEST_URL ACTIONS_ID_TOKEN_REQUEST_TOKEN
           node "$TRUSTED_DIR/scripts/execute-actions.js"
         env:
           APP_ID: ${{ secrets.APP_ID }}
@@ -1030,6 +1059,7 @@ jobs:
         working-directory: target
         run: |
           exec >> "$LOG_FILE" 2>&1
+          unset ACTIONS_ID_TOKEN_REQUEST_URL ACTIONS_ID_TOKEN_REQUEST_TOKEN
           # The agent owned this checkout: neutralize its .git/config and
           # hooks before any root git command runs in it (issue #421).
           bash "$TRUSTED_DIR/scripts/harden-git-checkout.sh" "$(pwd)"
@@ -1046,6 +1076,7 @@ jobs:
         continue-on-error: true
         run: |
           exec >> "$LOG_FILE" 2>&1
+          unset ACTIONS_ID_TOKEN_REQUEST_URL ACTIONS_ID_TOKEN_REQUEST_TOKEN
           node "$TRUSTED_DIR/scripts/notify-failure.js"
         env:
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
@@ -1073,6 +1104,7 @@ jobs:
         if: always() && needs.detect-image.outputs.target_repo != '' && needs.detect-image.outputs.backend == 'codex' && steps.kill_agent.outcome == 'success'
         run: |
           exec >> "$LOG_FILE" 2>&1
+          unset ACTIONS_ID_TOKEN_REQUEST_URL ACTIONS_ID_TOKEN_REQUEST_TOKEN
           node "$TRUSTED_DIR/scripts/rotate-codex-auth.js" persist
         env:
           APP_ID: ${{ secrets.APP_ID }}
@@ -1084,6 +1116,7 @@ jobs:
         if: needs.detect-image.outputs.target_repo != '' && needs.detect-image.outputs.issue_number != '' && needs.detect-image.outputs.is_review != 'true'
         run: |
           exec >> "$LOG_FILE" 2>&1
+          unset ACTIONS_ID_TOKEN_REQUEST_URL ACTIONS_ID_TOKEN_REQUEST_TOKEN
           node "$TRUSTED_DIR/scripts/manage-summaries.js" save
         env:
           TARGET_REPO: ${{ needs.detect-image.outputs.target_repo }}
@@ -1102,6 +1135,7 @@ jobs:
         continue-on-error: true
         run: |
           exec >> "$LOG_FILE" 2>&1
+          unset ACTIONS_ID_TOKEN_REQUEST_URL ACTIONS_ID_TOKEN_REQUEST_TOKEN
           node "$TRUSTED_DIR/scripts/manage-usage-stats.js" || true
         env:
           USAGE_BACKEND: ${{ needs.detect-image.outputs.backend }}
@@ -1118,6 +1152,7 @@ jobs:
         continue-on-error: true
         run: |
           exec >> "$LOG_FILE" 2>&1
+          unset ACTIONS_ID_TOKEN_REQUEST_URL ACTIONS_ID_TOKEN_REQUEST_TOKEN
           node "$TRUSTED_DIR/scripts/manage-run-status.js" end || true
         env:
           RUN_STATUS_TARGET: ${{ needs.detect-image.outputs.target_repo }}
@@ -1145,6 +1180,7 @@ jobs:
         continue-on-error: true
         run: |
           set +e
+          unset ACTIONS_ID_TOKEN_REQUEST_URL ACTIONS_ID_TOKEN_REQUEST_TOKEN
           : "${LOG_FILE:=/var/log/the-intern-run.log}"
           STDERR_FILE="$(mktemp)"
           # Setup never ran = no target code ran: the workspace copy is safe.
