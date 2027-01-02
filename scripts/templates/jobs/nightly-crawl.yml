@@ -5,7 +5,9 @@ name: nightly crawl
 #  2. dependabot sweep — one claude review agent per Dependabot PR; safe
 #     security updates merge at once, safe regular updates merge 2 days after
 #     a recorded confirmation, suspicious ones are flagged and never merged.
-#  3. report — comment on a static open issue in this repo (GitHub emails the
+#  3. agent-run cleanup — deletes completed runs of the agent workflows (issue
+#     #425), so private-repo content in their logs lives about a day at most.
+#  4. report — comment on a static open issue in this repo (GitHub emails the
 #     @-mentioned owner), plus Telegram.
 # State (verdicts, confirmation clocks, conflict dedupe) lives on the
 # `state/nightly-crawl` branch of the-intern-data (scripts/manage-nightly-crawl-state.js).
@@ -220,8 +222,44 @@ jobs:
           RUN_LOG_STATUS: ${{ job.status }}
           DATA_REPO_TOKEN: ${{ secrets.DATA_REPO_TOKEN }}
 
+  # Issue #425: delete completed runs of the agent workflows (allowlist in
+  # scripts/cleanup-agent-runs.js). Its own job on purpose: the only one with
+  # actions: write, no secret besides its GITHUB_TOKEN, and no agent code.
+  cleanup-runs:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      actions: __PERMISSION_ACTIONS__
+      contents: read
+    steps:
+      - name: Checkout agent-infra
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install root dependencies (agentic.yaml parser)
+        run: npm ci --omit=dev --include=prod --ignore-scripts --no-audit --no-fund
+
+      - name: Delete completed agent workflow runs
+        run: node scripts/cleanup-agent-runs.js
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          DRY_RUN: ${{ github.event.inputs.dry_run == 'true' && 'true' || 'false' }}
+          RUN_CLEANUP_FILE: run-cleanup.json
+
+      - name: Upload cleanup counts for the act job
+        if: always()
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: run-cleanup-${{ github.run_id }}
+          path: run-cleanup.json
+          if-no-files-found: ignore
+          retention-days: 7
+
   act:
-    needs: [plan, review]
+    needs: [plan, review, cleanup-runs]
     # Runs whether reviews ran, were skipped (nothing to review), or partly
     # failed — a PR whose review job died simply has no verdict tonight.
     if: always() && needs.plan.result == 'success'
@@ -253,6 +291,12 @@ jobs:
           path: verdicts
           merge-multiple: true
 
+      - name: Download agent-run cleanup counts
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: run-cleanup-${{ github.run_id }}
+
       - name: Merge / confirm / flag reviewed Dependabot PRs
         run: node scripts/nightly-crawl.js act
         env:
@@ -262,6 +306,7 @@ jobs:
           DRY_RUN: ${{ github.event.inputs.dry_run == 'true' && 'true' || 'false' }}
           PLAN_FILE: plan.json
           VERDICTS_DIR: verdicts
+          RUN_CLEANUP_FILE: run-cleanup.json
           EVENTS_FILE: report-events.json
 
       - name: Send report to the owner
@@ -290,8 +335,8 @@ jobs:
           retention-days: 30
 
   notify-failure:
-    needs: [plan, act]
-    if: always() && (needs.plan.result == 'failure' || needs.act.result == 'failure')
+    needs: [plan, cleanup-runs, act]
+    if: always() && (needs.plan.result == 'failure' || needs.cleanup-runs.result == 'failure' || needs.act.result == 'failure')
     runs-on: ubuntu-latest
     permissions: {}
     steps:
@@ -310,4 +355,5 @@ jobs:
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           FAILED_JOBS: >-
             ${{ needs.plan.result == 'failure' && 'plan' || '' }}
+            ${{ needs.cleanup-runs.result == 'failure' && 'cleanup-runs' || '' }}
             ${{ needs.act.result == 'failure' && 'act' || '' }}

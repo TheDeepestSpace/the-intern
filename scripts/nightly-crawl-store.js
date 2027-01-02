@@ -574,8 +574,12 @@ function buildReport(events, { runUrl = '', date = new Date() } = {}) {
   const ciRetriggered = events.ciRetriggered || [];
   const ciNeverStarted = events.ciNeverStarted || [];
   const noCiExpected = events.noCiExpected || [];
+  const cleanup = events.runCleanup || null;
+  // A clean deletion pass is routine and never sends a report by itself; a
+  // failing one does.
+  const cleanupTrouble = Boolean(cleanup) && (cleanup.failed > 0 || cleanup.listErrors > 0 || cleanup.rateLimited === true);
   const dateLabel = new Date(date).toISOString().slice(0, 10);
-  const shouldSend = merged.length + flagged.length + confirmed.length + conflicts.length + rebases.length + ciFixes.length + ciRetriggered.length + ciNeverStarted.length > 0;
+  const shouldSend = cleanupTrouble || merged.length + flagged.length + confirmed.length + conflicts.length + rebases.length + ciFixes.length + ciRetriggered.length + ciNeverStarted.length > 0;
   const flagOnly = flagged.length > 0 && merged.length + confirmed.length + conflicts.length + rebases.length + ciFixes.length + ciRetriggered.length + ciNeverStarted.length === 0;
 
   const subjectParts = [];
@@ -624,6 +628,8 @@ function buildReport(events, { runUrl = '', date = new Date() } = {}) {
   if (errors.length) {
     sections.push(`❌ Errors (${errors.length})\n${errors.map((e) => `- ${e.key}: ${e.reason}`).join('\n')}`);
   }
+  const cleanupLine = formatRunCleanup(cleanup);
+  if (cleanupLine) sections.push(cleanupLine);
   const footer = runUrl ? `\nRun: ${runUrl}` : '';
   const text = `${subject}\n\n${sections.join('\n\n')}${footer}\n`;
 
@@ -638,10 +644,27 @@ function buildReport(events, { runUrl = '', date = new Date() } = {}) {
     ciRetriggered.length ? `♻️ CI retriggered: ${ciRetriggered.map((c) => c.key).join(', ')}` : null,
     ciNeverStarted.length ? `🚨 CI never started after retrigger: ${ciNeverStarted.map((c) => c.key).join(', ')}` : null,
     errors.length ? `❌ errors: ${errors.length}` : null,
+    cleanup ? `🧹 agent runs ${cleanup.dryRun ? 'to delete' : 'deleted'}: ${cleanup.deleted || 0}${cleanupTrouble ? ` (failed ${cleanup.failed || 0}${cleanup.listErrors ? `, ${cleanup.listErrors} list error(s)` : ''}${cleanup.rateLimited ? ', rate limited' : ''})` : ''}` : null,
     runUrl ? `Run: ${runUrl}` : null,
   ].filter(Boolean).join('\n');
 
   return { subject, text, html: `<pre>${escapeHtml(text)}</pre>`, telegram, shouldSend, flagOnly };
+}
+
+// Agent-run cleanup counts (issue #425): totals plus one entry per workflow
+// that had anything deleted or failing. Counts only, never run titles.
+function formatRunCleanup(cleanup) {
+  if (!cleanup) return '';
+  const verb = cleanup.dryRun ? 'would be deleted' : 'deleted';
+  const per = Object.entries(cleanup.workflows || {})
+    .filter(([, c]) => c.deleted || c.failed || c.error)
+    .map(([w, c]) => `- ${w.replace(/\.ya?ml$/, '')}: ${c.deleted || 0}${c.failed ? `, ${c.failed} failed` : ''}${c.error ? ', listing failed' : ''}`);
+  const notes = [];
+  if (cleanup.failed) notes.push(`${cleanup.failed} failed`);
+  if (cleanup.listErrors) notes.push(`${cleanup.listErrors} workflow(s) could not be listed`);
+  if (cleanup.rateLimited) notes.push('stopped early: rate limited');
+  const head = `🧹 Agent workflow runs ${verb} (${cleanup.deleted || 0})${notes.length ? ` — ${notes.join(', ')}` : ''}`;
+  return [head, ...per].join('\n');
 }
 
 function escapeHtml(str) {
@@ -715,6 +738,7 @@ module.exports = {
   markFlagged,
   pruneState,
   buildReport,
+  formatRunCleanup,
   confirmationComment,
   suspiciousComment,
 };
