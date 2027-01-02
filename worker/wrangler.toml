@@ -14,6 +14,11 @@ AGENT_INFRA_REPO = "the-intern"
 # (500) without them: WEBHOOK_SECRET, ALLOWED_USERS, TG_WEBHOOK_SECRET,
 # ALLOWED_TG_USER_ID. Optional: ALLOWED_TG_CHAT_ID. See README.
 
+# Hourly tick for repo-schedules.yml (GitHub's own cron runs hours apart);
+# see the-intern/docs/repo-schedules.md. Off the :07 GitHub cron on purpose.
+[triggers]
+crons = ["2 * * * *"]
+
 # no-op change to trigger deploy-worker.yml after Node 22 fix (#27)
 
 [[kv_namespaces]]

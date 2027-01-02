@@ -7,7 +7,8 @@ declaring repo.
 **Status.** Implemented: schema + planner (`scripts/lib/repo-schedules.js`,
 pure), collector (`scripts/repo-schedules.js`), state branch I/O
 (`scripts/manage-repo-schedules-state.js`), hourly workflow
-(`.github/workflows/repo-schedules.yml`), the `repo_schedules` allowlist and the
+(`.github/workflows/repo-schedules.yml`), ticked by the worker's Cron Trigger
+with the GitHub cron as backup, the `repo_schedules` allowlist and the
 `github-actions[bot]` dispatch caller in `agentic.yaml`. Owner decisions on the
 original open questions are folded in below.
 
@@ -38,6 +39,19 @@ the nightly crawl. Reasons: the crawl runs once a day (04:30), so jobs could
 only fire daily and a missed/failed crawl would also drop every job; the crawl
 has a 30m job budget and its own concurrency group; failures here shouldn't
 block Dependabot sweeps. Hourly matches the "at most hourly" cron rule.
+
+**Tick source.** GitHub's cron is unreliable in practice (runs observed
+5–8.5h apart, so jobs crossed the 6h lateness cutoff and were recorded
+`missed`). The Cloudflare worker therefore fires the tick: a Cron Trigger
+(`worker/wrangler.toml`, `2 * * * *`) runs its `scheduled()` handler, which
+mints an App installation token for this repo and calls `workflow_dispatch` on
+`repo-schedules.yml` at `main`. The GitHub cron stays as a backup. Duplicate
+ticks are safe: the concurrency group serializes them and a slot whose
+`lastFire` is recorded is never picked up again. A failed dispatch (token mint,
+install lookup or the API call) is logged with `console.error` and rethrown,
+so the Cron Event shows as failed in the Cloudflare dashboard (Workers ->
+the-intern-bot-relay -> Logs / Cron Events). The App needs **Actions: write**
+on this repo for the dispatch.
 
 Per tick:
 1. Take the allowlist `agentic.yaml` `repo_schedules.repos` (aliases or
